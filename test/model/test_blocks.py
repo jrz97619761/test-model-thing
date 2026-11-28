@@ -73,7 +73,7 @@ AUX = {'vocab': 257}
 
 @pytest.mark.parametrize(('blocktype', 'expected'), [
     (Block, ((), ())),
-    (TMT0Block, (('states', ), ('decaytrace', 'embedtrace'))),
+    (TMT0Block, (('states', ), ('decaytrace', 'embedids', 'embedrows'))),
     (MatrixCache, (('matrix', 'cache'), ('history', ))),
 ], ids = ['base', 'tmt0', 'matrixcache'])
 def test_block_fields(blocktype, expected):
@@ -103,7 +103,7 @@ def test_block_lazy_validation(operation):
                 block.restore({
                     'states': mx.zeros((2, )),
                     'decaytrace': mx.zeros_like(block.decaytrace),
-                    'embedtrace': mx.zeros_like(block.embedtrace)
+                    'embedids': mx.zeros((0, ), dtype = mx.int32), 'embedrows': mx.zeros((0, 4))
                 })
 
     with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'): check()
@@ -174,7 +174,10 @@ def test_block_step_reset(block, model_init, model_snapshot):
     # train
 
     model.train_step((65, 66, False))
-    if block == 'tmt0': assert mx.sum(model.blocks[0].embedtrace[65]).item() > 0.0
+    if block == 'tmt0':
+        layer = model.blocks[0]
+        assert layer.embedids.tolist() == [65]
+        assert mx.all(layer.embedrows[0] == 1.0).item()
 
     fields = {name for layer in model.blocks for name in layer.statefields}
     saved = model.snapshot()
