@@ -62,7 +62,7 @@ DEFAULT_GRID: dict[str, list[Any]] = {
     'seed': [11, 22]
 }
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 
 # config handling
 
@@ -122,7 +122,7 @@ def validate_headers(path: validation.FilePath) -> tuple[blocks.Config, tokenize
     validation.instance(raw_config.get('model'), dict, 'checkpoint model config')
 
     validation.instance(raw_config.get('version'), int, 'checkpoint version')
-    validation.require(raw_config.get('version') == CONFIG_VERSION, 'checkpoint version is not 2')
+    validation.require(raw_config.get('version') == CONFIG_VERSION, f'checkpoint version is not {CONFIG_VERSION}')
 
     validation.instance(raw_config.get('tokenizer'), dict, 'tokenizer metadata')
 
@@ -261,9 +261,26 @@ def load(path: validation.FilePath) -> tuple[model.Model, blocks.Config]:
         with validation.trycatch(Exception, 'invalid checkpoint', True):
             tensors = mx.load(path)
 
-        validation.arrays_match(tensors, expected, 'checkpoint tensors')
+        dynamic = {
+            f'm.blocks.{index}.{name}'
+            for index, block in enumerate(m.blocks)
+            for name in block.dynamicfields
+        }
+
+        validation.key_difference(tensors, expected, 'checkpoint tensors')
+        for key, value in expected.items():
+            if key in dynamic:
+                validation.array_shape(tensors[key], (None, *value.shape[1:]), value.dtype, f'checkpoint tensors: {key}')
+            else:
+                validation.array_match(tensors[key], value, f'checkpoint tensors: {key}')
+
+        runtime = [
+            {name: tensors[f'm.blocks.{index}.{name}'] for name in block.fields()}
+            for index, block in enumerate(m.blocks)
+        ]
 
         m.update(unflatten(tensors, 'm'))
+        m.restore(runtime)
         m.optimizer.opt.state = unflatten(tensors, 'o')
         m.optimizer.compiled = None
 
