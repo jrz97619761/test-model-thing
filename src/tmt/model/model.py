@@ -178,6 +178,17 @@ class Model(nn.Module):
                 validation.array_match(aux['encoder'], grads['encoder']['embed']['weight'], 'encoder gradient')
                 grads['encoder']['embed']['weight'] += aux['encoder']
 
+            ids, rows = aux.get('encoder_ids'), aux.get('encoder_rows')
+            if ids is not None or rows is not None:
+                weight = grads['encoder']['embed']['weight']
+
+                validation.array(ids)
+                validation.array(rows)
+                validation.require(ids.ndim == 1 and ids.dtype == mx.int32, 'sparse encoder gradient ids should be a 1D int32 array')
+                validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'sparse encoder gradient rows')
+
+                grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
+
             block.commit(states[i], traces)
 
         self.evaluate()

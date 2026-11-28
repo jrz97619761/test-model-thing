@@ -374,14 +374,16 @@ def test_block_invalid_fwd(monkeypatch, fault, model_init):
     with pytest.raises(ValidationError, match = 'block'): model.step(mx.array(65), frozen = True)
 
 @pytest.mark.parametrize('fault', [
-    'missing', 'shape', 'dtype', 'nonarray', 'encoder', 'trace'
+    'missing', 'shape', 'dtype', 'nonarray', 'encoder', 'trace', 'sparseids', 'sparserows'
 ], ids = [
     'missing-gradient',
     'gradient-shape',
     'gradient-dtype',
     'non-array-gradient',
     'encoder-gradient',
-    'trace-shape'
+    'trace-shape',
+    'sparse-ids-dtype',
+    'sparse-rows-shape'
 ])
 def test_block_invalid_bwd(monkeypatch, fault, forbid_call, model_init):
     class Invalid(MatrixCache):
@@ -395,6 +397,8 @@ def test_block_invalid_bwd(monkeypatch, fault, forbid_call, model_init):
                 case 'nonarray': grads['proj']['weight'] = None
                 case 'encoder': enc = {'encoder': mx.zeros((1, ))}
                 case 'trace': traces = {'history': mx.zeros((2, ))}
+                case 'sparseids': enc = {'encoder_ids': mx.array([65.0]), 'encoder_rows': mx.zeros((1, 4))}
+                case 'sparserows': enc = {'encoder_ids': mx.array([65], dtype = mx.int32), 'encoder_rows': mx.zeros((1, 3))}
 
             return grads, traces, enc
 
@@ -402,7 +406,8 @@ def test_block_invalid_bwd(monkeypatch, fault, forbid_call, model_init):
     model: Model = model_init(MODEL_OVERRIDES('invalid'))
     
     message = {
-        'encoder': 'encoder gradient', 'trace': 'history', 'nonarray': 'array should be of type'
+        'encoder': 'encoder gradient', 'trace': 'history', 'nonarray': 'array should be of type',
+        'sparseids': 'sparse encoder gradient ids', 'sparserows': 'sparse encoder gradient rows'
     }.get(fault, 'adjusted gradient')
 
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
