@@ -50,16 +50,13 @@ class Optimizer:
             self.opt.update(model, grads)
             self.evaluate(model)
 
-            state = [model.state, self.opt.state]
+            def update(params, gradients):
+                return self.opt.apply_gradients(gradients, params)
 
-            def update(gradients):
-                self.opt.update(model, gradients)
-                return self.opt.state['step']
-
-            self.compiled = mx.compile(update, inputs = state, outputs = state)
+            self.compiled = mx.compile(update, inputs = [self.opt.state], outputs = [self.opt.state])
 
         else:
-            self.compiled(grads)
+            model.update(self.compiled(model.trainable_parameters(), grads))
             self.evaluate(model)
 
     def evaluate(self, model: Model) -> None: mx.eval(model.parameters(), self.opt.state)
