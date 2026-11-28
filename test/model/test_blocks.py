@@ -11,6 +11,8 @@ from tmt.util.validation import ValidationError
 
 from typing import Any
 
+import math
+
 # fixtures
 
 class MatrixCache(Block):
@@ -462,3 +464,150 @@ def test_validation_array_shape_wildcard():
     for shape, dtype in [((None, 5), mx.float32), ((None, ), mx.float32), ((None, 4), mx.int32)]:
         with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'):
             array_shape(mx.zeros((3, 4)), shape, dtype, 'x')
+
+# compact tmt0 trace
+
+class DenseTMT0Block(Block):
+    def __init__(self, config: Config, aux: Config) -> None:
+        super().__init__(config, aux)
+
+        # decay
+        halflives = mx.exp(mx.linspace(0.0, math.log(float(config['spread'])), config['dim']))
+        retention = mx.exp(-math.log(2.0) / halflives)
+        self.decay = mx.log(retention) - mx.log1p(-retention)
+
+        # states and traces
+        self.states = mx.zeros((config['dim'],))
+        self.decaytrace = mx.zeros((config['dim'],))
+        self.embedtrace = mx.zeros((aux['vocab'], config['dim']))
+
+        self.freezeall()
+
+        # modules
+        self.norm = nn.LayerNorm(config['dim'])
+        self.weights = nn.Linear(config['dim'], config['dim'], bias = False)
+        self.silu = nn.SiLU()
+    
+    @property
+    def statefields(self) -> FieldNames: return ('states', )
+
+    @property
+    def tracefields(self) -> FieldNames: return ('decaytrace', 'embedtrace')
+
+    def probe(self) -> mx.array: return mx.zeros_like(self.states)
+
+    def features(self, x: mx.array) -> mx.array: return self.states
+
+    def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput:
+        decay = mx.sigmoid(self.decay)
+        state = (decay * self.states) + inputs['enc'] + probe
+        pred = inputs['x'] + self.silu(self.weights(self.norm(state)))
+
+        return pred, {'states': state}, {'decay': decay}
+
+    def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        decay = output[2]['decay']
+
+        c_range = (mx.arange(self.aux['vocab']) == output[0])[:, None].astype(mx.float32)
+        decay_embedtrace = self.embedtrace * decay
+
+        embedtrace = decay_embedtrace + c_range
+        decaytrace = (decay * self.decaytrace) + (decay * (1.0 - decay) * self.states)
+
+        grads['decay'] = probegrad * decaytrace
+        return grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, {'encoder': probegrad * decay_embedtrace}
+
+def test_tmt0_compact_matches_dense(monkeypatch, model_init):
+    monkeypatch.setitem(BLOCKS, 'tmt0dense', DenseTMT0Block)
+
+    compact: Model = model_init({'block': 'tmt0', 'layers': 2})
+    dense: Model = model_init({'block': 'tmt0dense', 'layers': 2})
+
+    def check():
+        for tree in (lambda m: m.trainable_parameters(), lambda m: m.optimizer.opt.state):
+            left, right = dict(util.tree_flatten(tree(compact))), dict(util.tree_flatten(tree(dense)))
+            assert left.keys() == right.keys()
+            for name in left: assert mx.array_equal(left[name], right[name]).item(), name
+
+        for index, (c, d) in enumerate(zip(compact.blocks, dense.blocks)):
+            for name in ('states', 'decaytrace'):
+                assert mx.array_equal(getattr(c, name), getattr(d, name)).item(), f'layer {index} {name}'
+            assert mx.array_equal(c.dense_embedtrace(), d.embedtrace).item(), f'layer {index} embedtrace'
+
+    check()
+
+    for sequence in ([65, 66, 65, 67, 68, 65, 66], [70, 70, 71]):
+        compact.reset()
+        dense.reset()
+
+        for index, (current, target) in enumerate(zip(sequence, sequence[1:])):
+            end = index == len(sequence) - 2
+            compact.train_step((current, target, end), {})
+            dense.train_step((current, target, end), {})
+            check()
+
+    assert compact.blocks[0].embedids.tolist() == [70]
+    assert int(compact.optimizer.opt.state['step'].item()) == 8
+
+def test_tmt0_reset_empties_rows(model_init):
+    model: Model = model_init(MODEL_OVERRIDES('tmt0'))
+    for current, target in [(65, 66), (66, 67), (67, 65)]: model.train_step((current, target, False))
+
+    for layer in model.blocks: assert layer.embedids.shape == (3, )
+    model.reset()
+
+    for layer in model.blocks:
+        assert layer.embedids.shape == (0, )
+        assert layer.embedids.dtype == mx.int32
+        assert layer.embedrows.shape == (0, model.config['dim'])
+        assert len(layer._slots) == 0
+
+def test_tmt0_restore_rebuilds_slots(model_init, model_snapshot):
+    model: Model = model_init(MODEL_OVERRIDES('tmt0'))
+    reference: Model = model_init(MODEL_OVERRIDES('tmt0'))
+
+    for current, target in [(65, 66), (66, 67), (67, 68)]:
+        model.train_step((current, target, False))
+        reference.train_step((current, target, False))
+
+    snap = model.snapshot()
+    model.reset()
+    model.restore(snap)
+
+    for layer in model.blocks: assert layer._slots == {65: 0, 66: 1, 67: 2}
+
+    model.train_step((66, 65, False))
+    reference.train_step((66, 65, False))
+
+    for layer in model.blocks: assert layer.embedids.shape == (3, )
+    assert model_snapshot(model) == model_snapshot(reference)
+
+def test_tmt0_failed_grad_validation_keeps_slots(monkeypatch, model_init):
+    import tmt.model.model as model_module
+
+    model: Model = model_init(MODEL_OVERRIDES('tmt0'))
+    for current, target in [(65, 66), (66, 67)]: model.train_step((current, target, False))
+
+    before = [(layer.embedids.tolist(), dict(layer._slots)) for layer in model.blocks]
+
+    original = model_module.validation.arrays_match
+    calls = []
+
+    def fail_once(*args, **kwargs):
+        calls.append(None)
+        if len(calls) == 1: raise ValidationError('injected')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model_module.validation, 'arrays_match', fail_once)
+    with pytest.raises(ValidationError, match = 'injected'): model.train_step((68, 69, False))
+
+    for layer, (ids, slots) in zip(model.blocks, before):
+        assert layer.embedids.tolist() == ids
+        assert layer._slots == slots
+        assert len(layer._slots) == layer.embedids.shape[0] == layer.embedrows.shape[0]
+        assert all(layer._slots[value] == index for index, value in enumerate(layer.embedids.tolist()))
+
+    model.train_step((68, 69, False))
+    for layer in model.blocks:
+        assert layer.embedids.tolist() == [65, 66, 68]
+        assert layer._slots == {65: 0, 66: 1, 68: 2}

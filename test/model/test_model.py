@@ -127,3 +127,46 @@ def test_optimizer_traces_once(monkeypatch, model_init):
 
     assert int(optimizer.state['step'].item()) == 20
     assert len(calls) <= 2
+
+@pytest.mark.parametrize('loss', ['tmt0', 'ceonly'])
+@pytest.mark.parametrize('merges', [None, [[65, 66], [257, 67]]], ids = ['byte', 'bpe'])
+def test_tmt0_trace_gradient_matches_bptt(monkeypatch, model_settings, merges, loss):
+    from mlx.utils import tree_flatten
+    from tmt.runtime.checkpoint import preserve_seed, seed
+
+    with preserve_seed():
+        seed(3)
+        model = Model({**model_settings, 'loss': loss, 'layers': 2}, merges)
+
+    tokens = model.tokenizer.encode(b'ABCABDAB')
+    if merges is not None: assert tokens == [258, 257, 68, 257]
+
+    captured = []
+    monkeypatch.setattr(model.optimizer, 'apply', lambda m, grads: captured.append(grads))
+
+    model.reset()
+    for current, target in zip(tokens, tokens[1:]): model.train_step((current, target, False))
+
+    trace = dict(tree_flatten(captured[-1]))
+    params = model.trainable_parameters()
+
+    def reference(params):
+        model.update(params)
+        for block in model.blocks: block.states = mx.zeros_like(block.states)
+
+        for token in tokens[:-1]:
+            (x, states, _), (output, _) = model.step(mx.array(token))
+            for block, state in zip(model.blocks, states): block.states = state['states']
+
+        tgt = mx.array(tokens[-1])
+        return model.loss.loss({
+            'x': x, 'output': output,
+            'target': tgt, 'target_emb': mx.stop_gradient(model.encoder(tgt))
+        }, {})
+
+    expected = dict(tree_flatten(mx.grad(reference)(params)))
+    assert trace.keys() == expected.keys()
+
+    for name, ref in expected.items():
+        error = mx.max(mx.abs(trace[name] - ref)).item() / (mx.max(mx.abs(ref)).item() + 1e-12)
+        assert error < 1e-5, (name, error)
