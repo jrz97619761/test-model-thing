@@ -23,7 +23,7 @@ type BwdOutput = tuple[GradTree, Fields, Fields]
 type ConfigValue = int | float | bool | tuple[ConfigValue, ...]
 type Config = dict[str, ConfigValue]
 
-type BlockSchema = dict[str, tuple[tuple[int, ...], mx.Dtype]]
+type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
 
 # base classes
 
@@ -42,6 +42,9 @@ class Block(nn.Module):
     @property
     def tracefields(self) -> FieldNames: return ()
 
+    @property
+    def dynamicfields(self) -> FieldNames: return ()
+
     def probe(self) -> mx.array: return mx.array(0.0)
 
     def features(self, x: mx.array) -> mx.array: return x
@@ -51,6 +54,8 @@ class Block(nn.Module):
     def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
         return grads, {}, {}
 
+    def validate_runtime(self, fields: Fields) -> None: return None
+
     # field handling
 
     def fields(self) -> FieldNames: return self.statefields + self.tracefields
@@ -59,7 +64,12 @@ class Block(nn.Module):
         self.freeze(keys = list(self.fields()), recurse = False)
 
     def reset(self) -> None:
-        for field in self.fields(): setattr(self, field, mx.zeros_like(getattr(self, field)))
+        if self.schema is None: self.create_schema()
+
+        for field in self.fields():
+            shape, dtype = self.schema[field]
+            if field in self.dynamicfields: setattr(self, field, mx.zeros((0, *shape[1:]), dtype = dtype))
+            else: setattr(self, field, mx.zeros_like(getattr(self, field)))
 
     def snapshot(self) -> Fields:
         saved: Fields = {field: mx.array(getattr(self, field)) for field in self.fields()}
@@ -94,6 +104,9 @@ class Block(nn.Module):
 
         validation.require(len(set(self.fields())) == len(self.fields()), 'duplicate block fields should not exist')
 
+        validation.instance(self.dynamicfields, tuple, 'block dynamic fields')
+        validation.require(set(self.dynamicfields) <= set(self.tracefields), 'dynamic fields must be trace fields')
+
         self.schema = {}
         trainable = dict(util.tree_flatten(self.trainable_parameters()))
 
@@ -103,7 +116,11 @@ class Block(nn.Module):
             validation.instance(value, mx.array, f'block field \'{name!r}\'')
             validation.require(name not in trainable, f'block field \'{name!r}\' must be frozen')
 
-            self.schema[name] = (value.shape, value.dtype)
+            shape = value.shape
+            if name in self.dynamicfields:
+                validation.require(len(shape) >= 1, f'dynamic block field \'{name!r}\' needs at least one axis')
+                shape = (None, *shape[1:])
+            self.schema[name] = (shape, value.dtype)
 
         return self.schema
 

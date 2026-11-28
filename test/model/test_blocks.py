@@ -434,3 +434,23 @@ def test_block_init_step_pure(model_init, model_snapshot):
     candidate.step(mx.array(65))
 
     assert model_snapshot(candidate) == before
+
+def test_block_dynamic_field_must_be_trace(monkeypatch, model_init):
+    class DynamicState(MatrixCache):
+        @property
+        def dynamicfields(self) -> FieldNames:
+            return ('cache', )
+
+    monkeypatch.setitem(BLOCKS, 'invalid', DynamicState)
+
+    with pytest.raises(ValidationError, match = 'dynamic fields must be trace fields'):
+        model_init(MODEL_OVERRIDES('invalid'))
+
+def test_validation_array_shape_wildcard():
+    from tmt.util.validation import array_shape
+
+    array_shape(mx.zeros((3, 4)), (None, 4), mx.float32, 'x')
+
+    for shape, dtype in [((None, 5), mx.float32), ((None, ), mx.float32), ((None, 4), mx.int32)]:
+        with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'):
+            array_shape(mx.zeros((3, 4)), shape, dtype, 'x')
