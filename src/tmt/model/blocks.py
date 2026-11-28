@@ -122,6 +122,8 @@ class Block(nn.Module):
         self.validate(self.statefields, states)
 
 class Loss:
+    nll: str | None = None  # name of the metric that holds next-token cross-entropy in nats, or None
+
     def __init__(self, config: Config, aux: Config) -> None:
         self.config = config
         self.aux = aux
@@ -181,6 +183,8 @@ class TMT0Block(Block):
         return grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, {'encoder': probegrad * decay_embedtrace}
 
 class CEOnlyLoss(Loss):
+    nll = 'ce'
+
     def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array:
@@ -192,6 +196,8 @@ class CEOnlyLoss(Loss):
         return metrics['ce']
 
 class TMT0Loss(Loss):
+    nll = 'crossentropy'
+
     def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array:
