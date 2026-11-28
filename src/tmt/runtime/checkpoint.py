@@ -62,7 +62,7 @@ DEFAULT_GRID: dict[str, list[Any]] = {
     'seed': [11, 22]
 }
 
-CONFIG_VERSION = 3
+CONFIG_VERSION = 2
 
 # config handling
 
@@ -122,7 +122,7 @@ def validate_headers(path: validation.FilePath) -> tuple[blocks.Config, tokenize
     validation.instance(raw_config.get('model'), dict, 'checkpoint model config')
 
     validation.instance(raw_config.get('version'), int, 'checkpoint version')
-    validation.require(raw_config.get('version') == CONFIG_VERSION, f'checkpoint version is not {CONFIG_VERSION}')
+    validation.require(raw_config.get('version') == CONFIG_VERSION, 'checkpoint version is not 2')
 
     validation.instance(raw_config.get('tokenizer'), dict, 'tokenizer metadata')
 

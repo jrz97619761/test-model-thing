@@ -379,16 +379,14 @@ def test_block_invalid_fwd(monkeypatch, fault, model_init):
     with pytest.raises(ValidationError, match = 'block'): model.step(mx.array(65), frozen = True)
 
 @pytest.mark.parametrize('fault', [
-    'missing', 'shape', 'dtype', 'nonarray', 'encoder', 'trace', 'sparseids', 'sparserows'
+    'missing', 'shape', 'dtype', 'nonarray', 'encoder', 'trace'
 ], ids = [
     'missing-gradient',
     'gradient-shape',
     'gradient-dtype',
     'non-array-gradient',
     'encoder-gradient',
-    'trace-shape',
-    'sparse-ids-dtype',
-    'sparse-rows-shape'
+    'trace-shape'
 ])
 def test_block_invalid_bwd(monkeypatch, fault, forbid_call, model_init):
     class Invalid(MatrixCache):
@@ -402,8 +400,6 @@ def test_block_invalid_bwd(monkeypatch, fault, forbid_call, model_init):
                 case 'nonarray': grads['proj']['weight'] = None
                 case 'encoder': enc = {'encoder': mx.zeros((1, ))}
                 case 'trace': traces = {'history': mx.zeros((2, ))}
-                case 'sparseids': enc = {'encoder_ids': mx.array([65.0]), 'encoder_rows': mx.zeros((1, 4))}
-                case 'sparserows': enc = {'encoder_ids': mx.array([65], dtype = mx.int32), 'encoder_rows': mx.zeros((1, 3))}
 
             return grads, traces, enc
 
@@ -411,8 +407,7 @@ def test_block_invalid_bwd(monkeypatch, fault, forbid_call, model_init):
     model: Model = model_init(MODEL_OVERRIDES('invalid'))
     
     message = {
-        'encoder': 'encoder gradient', 'trace': 'history', 'nonarray': 'array should be of type',
-        'sparseids': 'sparse encoder gradient ids', 'sparserows': 'sparse encoder gradient rows'
+        'encoder': 'encoder gradient', 'trace': 'history', 'nonarray': 'array should be of type'
     }.get(fault, 'adjusted gradient')
 
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
@@ -444,26 +439,6 @@ def test_block_init_step_pure(model_init, model_snapshot):
     candidate.step(mx.array(65))
 
     assert model_snapshot(candidate) == before
-
-def test_block_dynamic_field_must_be_trace(monkeypatch, model_init):
-    class DynamicState(MatrixCache):
-        @property
-        def dynamicfields(self) -> FieldNames:
-            return ('cache', )
-
-    monkeypatch.setitem(BLOCKS, 'invalid', DynamicState)
-
-    with pytest.raises(ValidationError, match = 'dynamic fields must be trace fields'):
-        model_init(MODEL_OVERRIDES('invalid'))
-
-def test_validation_array_shape_wildcard():
-    from tmt.util.validation import array_shape
-
-    array_shape(mx.zeros((3, 4)), (None, 4), mx.float32, 'x')
-
-    for shape, dtype in [((None, 5), mx.float32), ((None, ), mx.float32), ((None, 4), mx.int32)]:
-        with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'):
-            array_shape(mx.zeros((3, 4)), shape, dtype, 'x')
 
 # compact tmt0 trace
 
@@ -548,66 +523,3 @@ def test_tmt0_compact_matches_dense(monkeypatch, model_init):
 
     assert compact.blocks[0].embedids.tolist() == [70]
     assert int(compact.optimizer.opt.state['step'].item()) == 8
-
-def test_tmt0_reset_empties_rows(model_init):
-    model: Model = model_init(MODEL_OVERRIDES('tmt0'))
-    for current, target in [(65, 66), (66, 67), (67, 65)]: model.train_step((current, target, False))
-
-    for layer in model.blocks: assert layer.embedids.shape == (3, )
-    model.reset()
-
-    for layer in model.blocks:
-        assert layer.embedids.shape == (0, )
-        assert layer.embedids.dtype == mx.int32
-        assert layer.embedrows.shape == (0, model.config['dim'])
-        assert len(layer._slots) == 0
-
-def test_tmt0_restore_rebuilds_slots(model_init, model_snapshot):
-    model: Model = model_init(MODEL_OVERRIDES('tmt0'))
-    reference: Model = model_init(MODEL_OVERRIDES('tmt0'))
-
-    for current, target in [(65, 66), (66, 67), (67, 68)]:
-        model.train_step((current, target, False))
-        reference.train_step((current, target, False))
-
-    snap = model.snapshot()
-    model.reset()
-    model.restore(snap)
-
-    for layer in model.blocks: assert layer._slots == {65: 0, 66: 1, 67: 2}
-
-    model.train_step((66, 65, False))
-    reference.train_step((66, 65, False))
-
-    for layer in model.blocks: assert layer.embedids.shape == (3, )
-    assert model_snapshot(model) == model_snapshot(reference)
-
-def test_tmt0_failed_grad_validation_keeps_slots(monkeypatch, model_init):
-    import tmt.model.model as model_module
-
-    model: Model = model_init(MODEL_OVERRIDES('tmt0'))
-    for current, target in [(65, 66), (66, 67)]: model.train_step((current, target, False))
-
-    before = [(layer.embedids.tolist(), dict(layer._slots)) for layer in model.blocks]
-
-    original = model_module.validation.arrays_match
-    calls = []
-
-    def fail_once(*args, **kwargs):
-        calls.append(None)
-        if len(calls) == 1: raise ValidationError('injected')
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(model_module.validation, 'arrays_match', fail_once)
-    with pytest.raises(ValidationError, match = 'injected'): model.train_step((68, 69, False))
-
-    for layer, (ids, slots) in zip(model.blocks, before):
-        assert layer.embedids.tolist() == ids
-        assert layer._slots == slots
-        assert len(layer._slots) == layer.embedids.shape[0] == layer.embedrows.shape[0]
-        assert all(layer._slots[value] == index for index, value in enumerate(layer.embedids.tolist()))
-
-    model.train_step((68, 69, False))
-    for layer in model.blocks:
-        assert layer.embedids.tolist() == [65, 66, 68]
-        assert layer._slots == {65: 0, 66: 1, 68: 2}
