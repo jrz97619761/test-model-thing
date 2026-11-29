@@ -307,3 +307,114 @@ def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch, fault, message):
         def reject_update(*args, **kwargs): pytest.fail('installed invalid tensors')
         monkeypatch.setattr(checkpoint.model.Model, 'update', reject_update)
     with pytest.raises(ValidationError, match = message): checkpoint.load(path)
+
+
+@pytest.mark.parametrize('exists', [False, True], ids = ['new', 'existing'])
+@pytest.mark.parametrize('failure', ['write', 'interrupt', 'fsync', 'replace'])
+def test_checkpoint_atomic_failure(saved_checkpoint, monkeypatch, exists, failure):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    original_path, model, _, _ = saved_checkpoint
+    path = original_path if exists else original_path.with_name('new.safetensors')
+    original = path.read_bytes() if exists else None
+    entries = set(path.parent.iterdir())
+    error = KeyboardInterrupt if failure == 'interrupt' else OSError
+    def fail(*args, **kwargs): raise error('injected failure')
+    def fail_write(destination, *args, **kwargs):
+        Path(destination).write_bytes(b'partial')
+        fail()
+    if failure in ('write', 'interrupt'): monkeypatch.setattr(mx, 'save_safetensors', fail_write)
+    else: monkeypatch.setattr(checkpoint.os, failure, fail)
+    with pytest.raises(error): checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
+    assert set(path.parent.iterdir()) == entries
+    assert path.read_bytes() == original if exists else not path.exists()
+
+
+@pytest.mark.parametrize('mode', [0o200, 0o600, 0o640, 0o644, 0o660])
+def test_checkpoint_replaces_file(saved_checkpoint, model_snapshot, mode):
+    import stat
+    from tmt.runtime import checkpoint
+
+    path, model, _, _ = saved_checkpoint
+    original = path.read_bytes()
+    path.chmod(mode)
+    model.train_step((65, 66, False))
+    checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+    path.chmod(0o600)
+    assert path.read_bytes() != original
+    loaded, _ = checkpoint.load(path)
+    assert model_snapshot(loaded) == model_snapshot(model)
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_checkpoint_chmod_failure(saved_checkpoint, monkeypatch):
+    import stat
+    from tmt.runtime import checkpoint
+
+    path, model, _, _ = saved_checkpoint
+    path.chmod(0o640)
+    original, entries = path.read_bytes(), set(path.parent.iterdir())
+    def fail(*args, **kwargs): raise PermissionError('injected chmod failure')
+    monkeypatch.setattr(checkpoint.os, 'chmod', fail)
+    with pytest.raises(PermissionError, match = 'chmod failure'):
+        checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
+    assert path.read_bytes() == original
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert set(path.parent.iterdir()) == entries
+
+
+@pytest.mark.parametrize('failure', [None, 'constructor', 'read', 'validation', 'interrupt'])
+def test_checkpoint_load_rng(saved_checkpoint, monkeypatch, failure):
+    import random
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    path, _, tensors, metadata = saved_checkpoint
+    if failure == 'constructor':
+        create = checkpoint.model.Model
+        def fail(*args, **kwargs):
+            create(*args, **kwargs)
+            raise ValueError('injected constructor failure')
+        monkeypatch.setattr(checkpoint.model, 'Model', fail)
+    if failure in ('read', 'interrupt'):
+        def fail(*args, **kwargs):
+            raise (KeyboardInterrupt if failure == 'interrupt' else ValueError)('injected read failure')
+        monkeypatch.setattr(mx, 'load', fail)
+    if failure == 'validation':
+        tensors.pop(next(iter(tensors)))
+        mx.save_safetensors(path, tensors, metadata = metadata)
+    random.seed(817)
+    random.random()
+    python_state = random.getstate()
+    expected_python = random.random()
+    random.setstate(python_state)
+    mx.random.seed(913)
+    pending = mx.random.uniform(shape = (3,))
+    mlx_state = mx.array(mx.random.state[0])
+    mx.eval(mlx_state)
+    expected = mx.random.normal(shape = (5,))
+    mx.random.state[0][...] = mlx_state
+    if failure is None: checkpoint.load(path)
+    else:
+        with pytest.raises(KeyboardInterrupt if failure == 'interrupt' else (ValueError if failure == 'constructor' else ValidationError)): checkpoint.load(path)
+    assert random.getstate() == python_state
+    assert mx.array_equal(mx.random.state[0], mlx_state).item()
+    assert random.random() == expected_python
+    assert mx.array_equal(mx.random.normal(shape = (5,)), expected).item()
+    pending_expected = mx.random.uniform(shape = (3,), key = mx.random.split(mx.random.key(913))[1])
+    assert mx.array_equal(pending, pending_expected).item()
+
+
+def test_checkpoint_load_compiled_rng(saved_checkpoint):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    path, _, _, _ = saved_checkpoint
+    draw = mx.compile(lambda: mx.random.uniform(shape = (5,)), inputs = [mx.random.state], outputs = [mx.random.state])
+    mx.random.seed(817)
+    expected = draw().tolist()
+    mx.random.seed(817)
+    checkpoint.load(path)
+    assert draw().tolist() == expected
