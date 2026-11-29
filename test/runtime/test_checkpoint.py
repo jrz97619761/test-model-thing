@@ -152,3 +152,50 @@ def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call
     monkeypatch.setattr(mx.random, 'seed', forbid_call)
     with pytest.raises(ValidationError, match = 'seed'):
         seed(value)
+
+
+def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, monkeypatch):
+    import json
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+    from tmt.model.model import Model
+    from tmt.runtime.checkpoint import load, preserve_seed, save, seed
+
+    merges = [[97, 98]]
+    with preserve_seed():
+        seed(11)
+        model = Model(model_settings, merges)
+
+    assert model.encoder.embed.weight.shape == (258, 4)
+    assert model.decoder.decode.weight.shape == (258, 4)
+    before = mx.array(model.encoder.embed.weight[257])
+    mx.eval(before)
+    gradients = []
+    apply = model.optimizer.apply
+
+    def capture(model, grads):
+        gradients.append(dict(tree_flatten(grads))['encoder.embed.weight'][257].tolist())
+        apply(model, grads)
+
+    monkeypatch.setattr(model.optimizer, 'apply', capture)
+    model.train_step((257, 257, False))
+    assert any(value != 0 for value in gradients[0])
+    assert not mx.array_equal(before, model.encoder.embed.weight[257]).item()
+    assert 257 in model.blocks[0].embedids.tolist()
+    assert mx.any(model.blocks[0].dense_embedtrace()[257] != 0).item()
+    model.train_step((257, 256, True))
+
+    path = tmp_path / 'bpe.safetensors'
+    save(path, model, model.config, model.tokenizer.mergelist())
+    _, metadata = mx.load(path, return_metadata = True)
+    assert json.loads(metadata['tmt'])['tokenizer']['merges'] == merges
+    loaded, config = load(path)
+    assert config == model.config
+    assert loaded.tokenizer.mergelist() == [(97, 98)]
+    assert loaded.tokenizer.encode(b'abab') == [257, 257]
+    assert model_snapshot(loaded) == model_snapshot(model)
+
+    model.train_step((257, 97, False))
+    loaded.train_step((257, 97, False))
+    assert model_snapshot(loaded) == model_snapshot(model)
+    assert loaded.optimizer.opt.state['step'].item() == 3
