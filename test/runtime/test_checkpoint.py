@@ -66,3 +66,89 @@ def test_config_reject_invalid(tmp_path, contents, message):
 
     with pytest.raises(ValidationError, match = message):
         load_config(path)
+
+
+@pytest.mark.parametrize(('group', 'key', 'value', 'message'), [
+    ('dimensions', 'dim', True, 'type mismatch.*dim'),
+    ('dimensions', 'layers', 1.5, 'type mismatch.*layers'),
+    ('dimensions', 'spread', '4', 'type mismatch.*spread'),
+    ('dimensions', 'dim', 0, 'positive'),
+    ('dimensions', 'layers', -1, 'positive'),
+    ('dimensions', 'spread', 0, 'positive'),
+    ('modules', 'block', 'missing-block', 'unknown key.*missing-block'),
+    ('modules', 'loss', 'missing-loss', 'unknown key.*missing-loss'),
+    ('modules', 'block', 1, 'type mismatch.*block'),
+    ('hparams', 'temp', 1, 'type mismatch.*temp'),
+    ('hparams', 'temp', -0.1, 'positive'),
+    ('hparams', 'temp', float('nan'), 'positive'),
+    ('hparams', 'temp', float('inf'), 'finite'),
+    ('hparams', 'temp', float('-inf'), 'positive'),
+    ('opt', 'lower', -1, 'positive'),
+    ('opt', 'upper', -1, 'positive'),
+    ('opt', 'rate', -0.1, 'positive'),
+    ('opt', 'rate', float('nan'), 'positive'),
+    ('opt', 'rate', float('inf'), 'finite'),
+    ('opt', 'rate', float('-inf'), 'positive'),
+    ('opt', 'lower', 120000, 'invalid learning rate bounds'),
+], ids = [
+    'dim-bool', 'layers-float', 'spread-string', 'dim-zero', 'layers-negative', 'spread-zero',
+    'unknown-block', 'unknown-loss', 'block-type', 'temp-type', 'temp-negative', 'temp-nan',
+    'temp-inf', 'temp-negative-inf', 'lower-negative', 'upper-negative', 'rate-negative',
+    'rate-nan', 'rate-inf', 'rate-negative-inf', 'equal-bounds'
+])
+def test_config_rejects_invalid_values(tmp_path, group, key, value, message):
+    data = group_config(DEFAULT_CONFIG)
+    target = data['hparams'] if group == 'hparams' else (
+        data['hparams']['opt'] if group == 'opt' else data['core'][group]
+    )
+    target[key] = value
+    path = tmp_path / 'model.json'
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValidationError, match = message):
+        load_config(path)
+
+
+def test_config_accepts_zero_rate_and_temperature(tmp_path):
+    data = group_config(DEFAULT_CONFIG)
+    data['hparams']['temp'] = 0.0
+    data['hparams']['opt'] = {'lower': 0, 'upper': 1, 'rate': 0.0}
+    path = tmp_path / 'model.json'
+    path.write_text(json.dumps(data))
+    config = load_config(path)
+    assert config['temp'] == 0.0
+    assert config['lr'] == (0, 1, 0.0)
+
+
+@pytest.mark.parametrize(('group', 'key'), [
+    ('modules', 'extra'), ('dimensions', 'extra'), ('opt', 'extra')
+])
+def test_config_rejects_extra_group_fields(tmp_path, group, key):
+    data = group_config(DEFAULT_CONFIG)
+    target = data['hparams']['opt'] if group == 'opt' else data['core'][group]
+    target[key] = 1
+    path = tmp_path / 'model.json'
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValidationError, match = 'extra keys.*extra'):
+        load_config(path)
+
+
+@pytest.mark.parametrize('key', ['dim', 'block', 'temp', 'lr'])
+def test_config_rejects_custom_base_collision(tmp_path, key):
+    data = group_config(DEFAULT_CONFIG)
+    data['custom'][key] = 'override'
+    path = tmp_path / 'model.json'
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValidationError, match = 'custom model config attempts to override'):
+        load_config(path)
+
+
+@pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11'])
+def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call):
+    import random
+    import mlx.core as mx
+    from tmt.runtime.checkpoint import seed
+
+    monkeypatch.setattr(random, 'seed', forbid_call)
+    monkeypatch.setattr(mx.random, 'seed', forbid_call)
+    with pytest.raises(ValidationError, match = 'seed'):
+        seed(value)
