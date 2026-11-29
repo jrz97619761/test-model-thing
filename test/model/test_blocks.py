@@ -11,6 +11,8 @@ from tmt.util.validation import ValidationError
 
 from typing import Any
 
+import math
+
 # fixtures
 
 class MatrixCache(Block):
@@ -73,7 +75,7 @@ AUX = {'vocab': 257}
 
 @pytest.mark.parametrize(('blocktype', 'expected'), [
     (Block, ((), ())),
-    (TMT0Block, (('states', ), ('decaytrace', 'embedtrace'))),
+    (TMT0Block, (('states', ), ('decaytrace', 'embedids', 'embedrows'))),
     (MatrixCache, (('matrix', 'cache'), ('history', ))),
 ], ids = ['base', 'tmt0', 'matrixcache'])
 def test_block_fields(blocktype, expected):
@@ -103,7 +105,7 @@ def test_block_lazy_validation(operation):
                 block.restore({
                     'states': mx.zeros((2, )),
                     'decaytrace': mx.zeros_like(block.decaytrace),
-                    'embedtrace': mx.zeros_like(block.embedtrace)
+                    'embedids': mx.zeros((0, ), dtype = mx.int32), 'embedrows': mx.zeros((0, 4))
                 })
 
     with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'): check()
@@ -174,7 +176,10 @@ def test_block_step_reset(block, model_init, model_snapshot):
     # train
 
     model.train_step((65, 66, False))
-    if block == 'tmt0': assert mx.sum(model.blocks[0].embedtrace[65]).item() > 0.0
+    if block == 'tmt0':
+        layer = model.blocks[0]
+        assert layer.embedids.tolist() == [65]
+        assert mx.all(layer.embedrows[0] == 1.0).item()
 
     fields = {name for layer in model.blocks for name in layer.statefields}
     saved = model.snapshot()
@@ -434,3 +439,87 @@ def test_block_init_step_pure(model_init, model_snapshot):
     candidate.step(mx.array(65))
 
     assert model_snapshot(candidate) == before
+
+# compact tmt0 trace
+
+class DenseTMT0Block(Block):
+    def __init__(self, config: Config, aux: Config) -> None:
+        super().__init__(config, aux)
+
+        # decay
+        halflives = mx.exp(mx.linspace(0.0, math.log(float(config['spread'])), config['dim']))
+        retention = mx.exp(-math.log(2.0) / halflives)
+        self.decay = mx.log(retention) - mx.log1p(-retention)
+
+        # states and traces
+        self.states = mx.zeros((config['dim'],))
+        self.decaytrace = mx.zeros((config['dim'],))
+        self.embedtrace = mx.zeros((aux['vocab'], config['dim']))
+
+        self.freezeall()
+
+        # modules
+        self.norm = nn.LayerNorm(config['dim'])
+        self.weights = nn.Linear(config['dim'], config['dim'], bias = False)
+        self.silu = nn.SiLU()
+    
+    @property
+    def statefields(self) -> FieldNames: return ('states', )
+
+    @property
+    def tracefields(self) -> FieldNames: return ('decaytrace', 'embedtrace')
+
+    def probe(self) -> mx.array: return mx.zeros_like(self.states)
+
+    def features(self, x: mx.array) -> mx.array: return self.states
+
+    def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput:
+        decay = mx.sigmoid(self.decay)
+        state = (decay * self.states) + inputs['enc'] + probe
+        pred = inputs['x'] + self.silu(self.weights(self.norm(state)))
+
+        return pred, {'states': state}, {'decay': decay}
+
+    def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        decay = output[2]['decay']
+
+        c_range = (mx.arange(self.aux['vocab']) == output[0])[:, None].astype(mx.float32)
+        decay_embedtrace = self.embedtrace * decay
+
+        embedtrace = decay_embedtrace + c_range
+        decaytrace = (decay * self.decaytrace) + (decay * (1.0 - decay) * self.states)
+
+        grads['decay'] = probegrad * decaytrace
+        return grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, {'encoder': probegrad * decay_embedtrace}
+
+def test_tmt0_compact_matches_dense(monkeypatch, model_init):
+    monkeypatch.setitem(BLOCKS, 'tmt0dense', DenseTMT0Block)
+
+    compact: Model = model_init({'block': 'tmt0', 'layers': 2})
+    dense: Model = model_init({'block': 'tmt0dense', 'layers': 2})
+
+    def check():
+        for tree in (lambda m: m.trainable_parameters(), lambda m: m.optimizer.opt.state):
+            left, right = dict(util.tree_flatten(tree(compact))), dict(util.tree_flatten(tree(dense)))
+            assert left.keys() == right.keys()
+            for name in left: assert mx.array_equal(left[name], right[name]).item(), name
+
+        for index, (c, d) in enumerate(zip(compact.blocks, dense.blocks)):
+            for name in ('states', 'decaytrace'):
+                assert mx.array_equal(getattr(c, name), getattr(d, name)).item(), f'layer {index} {name}'
+            assert mx.array_equal(c.dense_embedtrace(), d.embedtrace).item(), f'layer {index} embedtrace'
+
+    check()
+
+    for sequence in ([65, 66, 65, 67, 68, 65, 66], [70, 70, 71]):
+        compact.reset()
+        dense.reset()
+
+        for index, (current, target) in enumerate(zip(sequence, sequence[1:])):
+            end = index == len(sequence) - 2
+            compact.train_step((current, target, end), {})
+            dense.train_step((current, target, end), {})
+            check()
+
+    assert compact.blocks[0].embedids.tolist() == [70]
+    assert int(compact.optimizer.opt.state['step'].item()) == 8

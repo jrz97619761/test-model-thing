@@ -124,9 +124,14 @@ def array(arr: Any) -> None:
     import mlx.core as mx
     instance(arr, mx.array, 'array')
 
-def array_shape(arr: Any, shape: tuple[int, ...], dtype: Any, name: str) -> None:
+def array_shape(arr: Any, shape: tuple[int | None, ...], dtype: Any, name: str) -> None:
     array(arr)
-    require(arr.shape == shape and arr.dtype == dtype, f'array \'{name}\' has non-matching shape and/or dtype')
+    require(
+        len(arr.shape) == len(shape)
+        and all(expected is None or actual == expected for actual, expected in zip(arr.shape, shape))
+        and arr.dtype == dtype,
+        f'array \'{name}\' has non-matching shape and/or dtype'
+    )
 
 def array_match(arr: Any, expected: Any, name: str) -> None:
     array(expected)

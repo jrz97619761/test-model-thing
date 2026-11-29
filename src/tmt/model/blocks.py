@@ -23,7 +23,7 @@ type BwdOutput = tuple[GradTree, Fields, Fields]
 type ConfigValue = int | float | bool | tuple[ConfigValue, ...]
 type Config = dict[str, ConfigValue]
 
-type BlockSchema = dict[str, tuple[tuple[int, ...], mx.Dtype]]
+type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
 
 # base classes
 
@@ -42,6 +42,9 @@ class Block(nn.Module):
     @property
     def tracefields(self) -> FieldNames: return ()
 
+    @property
+    def dynamicfields(self) -> FieldNames: return ()
+
     def probe(self) -> mx.array: return mx.array(0.0)
 
     def features(self, x: mx.array) -> mx.array: return x
@@ -51,6 +54,8 @@ class Block(nn.Module):
     def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
         return grads, {}, {}
 
+    def validate_runtime(self, fields: Fields) -> None: return None
+
     # field handling
 
     def fields(self) -> FieldNames: return self.statefields + self.tracefields
@@ -59,7 +64,12 @@ class Block(nn.Module):
         self.freeze(keys = list(self.fields()), recurse = False)
 
     def reset(self) -> None:
-        for field in self.fields(): setattr(self, field, mx.zeros_like(getattr(self, field)))
+        if self.schema is None: self.create_schema()
+
+        for field in self.fields():
+            shape, dtype = self.schema[field]
+            if field in self.dynamicfields: setattr(self, field, mx.zeros((0, *shape[1:]), dtype = dtype))
+            else: setattr(self, field, mx.zeros_like(getattr(self, field)))
 
     def snapshot(self) -> Fields:
         saved: Fields = {field: mx.array(getattr(self, field)) for field in self.fields()}
@@ -94,6 +104,9 @@ class Block(nn.Module):
 
         validation.require(len(set(self.fields())) == len(self.fields()), 'duplicate block fields should not exist')
 
+        validation.instance(self.dynamicfields, tuple, 'block dynamic fields')
+        validation.require(set(self.dynamicfields) <= set(self.tracefields), 'dynamic fields must be trace fields')
+
         self.schema = {}
         trainable = dict(util.tree_flatten(self.trainable_parameters()))
 
@@ -103,7 +116,11 @@ class Block(nn.Module):
             validation.instance(value, mx.array, f'block field \'{name!r}\'')
             validation.require(name not in trainable, f'block field \'{name!r}\' must be frozen')
 
-            self.schema[name] = (value.shape, value.dtype)
+            shape = value.shape
+            if name in self.dynamicfields:
+                validation.require(len(shape) >= 1, f'dynamic block field \'{name!r}\' needs at least one axis')
+                shape = (None, *shape[1:])
+            self.schema[name] = (shape, value.dtype)
 
         return self.schema
 
@@ -122,6 +139,8 @@ class Block(nn.Module):
         self.validate(self.statefields, states)
 
 class Loss:
+    nll: str | None = None  # name of the metric that holds next-token cross-entropy in nats, or None
+
     def __init__(self, config: Config, aux: Config) -> None:
         self.config = config
         self.aux = aux
@@ -142,7 +161,11 @@ class TMT0Block(Block):
         # states and traces
         self.states = mx.zeros((config['dim'],))
         self.decaytrace = mx.zeros((config['dim'],))
-        self.embedtrace = mx.zeros((aux['vocab'], config['dim']))
+        self.embedids = mx.zeros((0,), dtype = mx.int32)
+        self.embedrows = mx.zeros((0, config['dim']))
+
+        self._slots: dict[int, int] = {}
+        self._pending: int | None = None
 
         self.freezeall()
 
@@ -155,7 +178,10 @@ class TMT0Block(Block):
     def statefields(self) -> FieldNames: return ('states', )
 
     @property
-    def tracefields(self) -> FieldNames: return ('decaytrace', 'embedtrace')
+    def tracefields(self) -> FieldNames: return ('decaytrace', 'embedids', 'embedrows')
+
+    @property
+    def dynamicfields(self) -> FieldNames: return ('embedids', 'embedrows')
 
     def probe(self) -> mx.array: return mx.zeros_like(self.states)
 
@@ -169,18 +195,70 @@ class TMT0Block(Block):
         return pred, {'states': state}, {'decay': decay}
 
     def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        token = int(output[0].item())   # output[0] is the input token array built from a Python int: no GPU wait
         decay = output[2]['decay']
 
-        c_range = (mx.arange(self.aux['vocab']) == output[0])[:, None].astype(mx.float32)
-        decay_embedtrace = self.embedtrace * decay
+        decayed = self.embedrows * decay
+        enc_rows = probegrad * decayed
 
-        embedtrace = decay_embedtrace + c_range
+        slot = self._slots.get(token)
+        if slot is None:
+            ids = mx.concatenate([self.embedids, mx.array([token], dtype = mx.int32)])
+            rows = mx.concatenate([decayed, mx.ones((1, decayed.shape[1]), dtype = decayed.dtype)])
+        else:
+            ids = self.embedids
+            rows = decayed.at[slot].add(1.0)
+
         decaytrace = (decay * self.decaytrace) + (decay * (1.0 - decay) * self.states)
-
         grads['decay'] = probegrad * decaytrace
-        return grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, {'encoder': probegrad * decay_embedtrace}
+
+        self._pending = token
+        return (
+            grads,
+            {'decaytrace': decaytrace, 'embedids': ids, 'embedrows': rows},
+            {'encoder_ids': self.embedids, 'encoder_rows': enc_rows}
+        )
+
+    def commit(self, states: Fields, traces: Fields) -> None:
+        super().commit(states, traces)
+
+        if traces:
+            token, self._pending = self._pending, None
+            if token is not None and token not in self._slots: self._slots[token] = len(self._slots)
+
+            validation.require(
+                len(self._slots) == self.embedids.shape[0] == self.embedrows.shape[0],
+                'tmt0 embedding trace rows and token slots are out of sync'
+            )
+
+    def reset(self) -> None:
+        super().reset()
+        self._slots = {}
+        self._pending = None
+
+    def validate_runtime(self, fields: Fields) -> None:
+        ids, rows = fields['embedids'], fields['embedrows']
+        validation.require(ids.shape[0] == rows.shape[0], 'tmt0 embedding trace ids and rows differ in length')
+
+        values = ids.tolist()
+        validation.require(len(set(values)) == len(values), 'tmt0 embedding trace ids are not unique')
+        validation.require(all(0 <= value < self.aux['vocab'] for value in values), 'tmt0 embedding trace id outside vocabulary')
+
+    def restore(self, fields: Fields) -> None:
+        self.validate(self.fields(), fields)
+        self.validate_runtime(fields)
+
+        super().restore(fields)
+
+        self._slots = {value: index for index, value in enumerate(self.embedids.tolist())}
+        self._pending = None
+
+    def dense_embedtrace(self) -> mx.array:
+        return mx.zeros((self.aux['vocab'], self.embedrows.shape[1])).at[self.embedids].add(self.embedrows)
 
 class CEOnlyLoss(Loss):
+    nll = 'ce'
+
     def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array:
@@ -192,6 +270,8 @@ class CEOnlyLoss(Loss):
         return metrics['ce']
 
 class TMT0Loss(Loss):
+    nll = 'crossentropy'
+
     def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array:

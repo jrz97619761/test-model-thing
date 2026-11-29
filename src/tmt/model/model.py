@@ -50,16 +50,13 @@ class Optimizer:
             self.opt.update(model, grads)
             self.evaluate(model)
 
-            state = [model.state, self.opt.state]
+            def update(params, gradients):
+                return self.opt.apply_gradients(gradients, params)
 
-            def update(gradients):
-                self.opt.update(model, gradients)
-                return self.opt.state['step']
-
-            self.compiled = mx.compile(update, inputs = state, outputs = state)
+            self.compiled = mx.compile(update, inputs = [self.opt.state], outputs = [self.opt.state])
 
         else:
-            self.compiled(grads)
+            model.update(self.compiled(model.trainable_parameters(), grads))
             self.evaluate(model)
 
     def evaluate(self, model: Model) -> None: mx.eval(model.parameters(), self.opt.state)
@@ -110,7 +107,9 @@ class Model(nn.Module):
     def restore(self, snapshot: list[blocks.Fields]):
         validation.iterable_length(snapshot, self.blocks, 'model snapshot')
 
-        for block, fields in zip(self.blocks, snapshot): block.validate(block.fields(), fields)
+        for block, fields in zip(self.blocks, snapshot):
+            block.validate(block.fields(), fields)
+            block.validate_runtime(fields)
         for block, fields in zip(self.blocks, snapshot): block.restore(fields)
 
     # train and inference
@@ -178,6 +177,17 @@ class Model(nn.Module):
             if aux.get('encoder') is not None:
                 validation.array_match(aux['encoder'], grads['encoder']['embed']['weight'], 'encoder gradient')
                 grads['encoder']['embed']['weight'] += aux['encoder']
+
+            ids, rows = aux.get('encoder_ids'), aux.get('encoder_rows')
+            if ids is not None or rows is not None:
+                weight = grads['encoder']['embed']['weight']
+
+                validation.array(ids)
+                validation.array(rows)
+                validation.require(ids.ndim == 1 and ids.dtype == mx.int32, 'sparse encoder gradient ids should be a 1D int32 array')
+                validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'sparse encoder gradient rows')
+
+                grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
 
             block.commit(states[i], traces)
 

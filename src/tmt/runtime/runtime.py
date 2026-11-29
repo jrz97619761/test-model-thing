@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import itertools
+import math
 import time
 import threading
 import signal
@@ -190,6 +191,8 @@ class TrainingRun:
         self.initial_opt_step = self.opt_step
 
         self.loss = self.loss_sum = 0.0
+        self.nll_sum = 0.0
+        self.nll_bytes = 0
         self.loss_components = {}
 
         self.stamp = (checkpoint.stamp('iso'), checkpoint.stamp('file'))
@@ -237,6 +240,8 @@ class TrainingRun:
                 name: value / interval
                 for name, value in self.loss_components.items()
             },
+            'train_bpb': self.nll_sum / (math.log(2.0) * self.nll_bytes) if self.nll_bytes else None,
+            'train_scored_bytes': self.nll_bytes,
 
             'interval': interval,
             'elapsed': now - self.start,
@@ -248,6 +253,8 @@ class TrainingRun:
 
         self.loss_sum = 0.0
         self.loss_components.clear()
+        self.nll_sum = 0.0
+        self.nll_bytes = 0
 
     def report_sample(self) -> None:
         sampled = sample(self.model, self.sample_prompt, self.sample_length, self.sample_seed)
@@ -315,10 +322,8 @@ class TrainingRun:
                 end = (index == len(data) - 1)
                 components: dict[str, float] = {}
 
-                loss, (_, _) = self.model.train_step(
-                    (data[index], 256 if end else data[index + 1], end),
-                    components
-                )
+                target = 256 if end else data[index + 1]
+                loss, (_, _) = self.model.train_step((data[index], target, end), components)
 
                 self.completed += 1
 
@@ -328,6 +333,11 @@ class TrainingRun:
                 for name, value in components.items():
                     total = self.loss_components.get(name, 0.0)
                     self.loss_components[name] = total + value
+
+                name = self.model.loss.nll
+                if name is not None and target != 256 and name in components:
+                    self.nll_sum += components[name]
+                    self.nll_bytes += len(self.model.tokenizer.decode(target))
 
                 self.check_intervals()
 

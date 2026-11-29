@@ -109,3 +109,21 @@ def test_model_train_step(monkeypatch, model_init):
 
     assert math.isfinite(float(loss.item()))
     assert int(model.optimizer.opt.state['step'].item()) == 2
+def test_optimizer_traces_once(monkeypatch, model_init):
+    model: Model = model_init()
+    optimizer = model.optimizer.opt
+
+    calls = []
+    original = optimizer.apply_gradients
+
+    def counted(*args, **kwargs):
+        calls.append(None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(optimizer, 'apply_gradients', counted)
+
+    model.reset()
+    for i in range(20): model.train_step((65 + i, 66 + i, False))
+
+    assert int(optimizer.state['step'].item()) == 20
+    assert len(calls) <= 2

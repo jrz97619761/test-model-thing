@@ -261,9 +261,26 @@ def load(path: validation.FilePath) -> tuple[model.Model, blocks.Config]:
         with validation.trycatch(Exception, 'invalid checkpoint', True):
             tensors = mx.load(path)
 
-        validation.arrays_match(tensors, expected, 'checkpoint tensors')
+        dynamic = {
+            f'm.blocks.{index}.{name}'
+            for index, block in enumerate(m.blocks)
+            for name in block.dynamicfields
+        }
+
+        validation.key_difference(tensors, expected, 'checkpoint tensors')
+        for key, value in expected.items():
+            if key in dynamic:
+                validation.array_shape(tensors[key], (None, *value.shape[1:]), value.dtype, f'checkpoint tensors: {key}')
+            else:
+                validation.array_match(tensors[key], value, f'checkpoint tensors: {key}')
+
+        runtime = [
+            {name: tensors[f'm.blocks.{index}.{name}'] for name in block.fields()}
+            for index, block in enumerate(m.blocks)
+        ]
 
         m.update(unflatten(tensors, 'm'))
+        m.restore(runtime)
         m.optimizer.opt.state = unflatten(tensors, 'o')
         m.optimizer.compiled = None
 
