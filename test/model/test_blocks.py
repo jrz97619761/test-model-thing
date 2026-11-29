@@ -61,12 +61,15 @@ class NoWeights(Block):
     def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput:
         return inputs['x'] + mx.tanh(inputs['enc']), {}, {}
 
-pytestmark = pytest.mark.usefixtures('blocks')
-
 @pytest.fixture
-def blocks(monkeypatch):
+def block_init(monkeypatch, model_init):
     monkeypatch.setitem(BLOCKS, 'matrixcache', MatrixCache)
     monkeypatch.setitem(BLOCKS, 'noweights', NoWeights)
+
+    def create(block, **overrides):
+        return model_init({'block': block, 'layers': 2, **overrides})
+
+    return create
 
 # tests
 
@@ -111,13 +114,11 @@ def test_block_lazy_validation(operation):
     with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'): check()
     assert block.schema is not None
 
-MODEL_OVERRIDES = lambda block, options = {}: {'block': block, 'layers': 2, **options}
-
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache', 'noweights'])
-def test_block_training(block, monkeypatch, model_init, model_snapshot):
+def test_block_training(block, monkeypatch, block_init, model_snapshot):
     # init
 
-    model: Model = model_init(MODEL_OVERRIDES(block))
+    model: Model = block_init(block)
     initial: dict[str, Any] = model_snapshot(model)
 
     # parameter count
@@ -170,8 +171,8 @@ def test_block_training(block, monkeypatch, model_init, model_snapshot):
     )
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache', 'noweights'])
-def test_block_step_reset(block, model_init, model_snapshot):
-    model: Model = model_init(MODEL_OVERRIDES(block))
+def test_block_step_reset(block, block_init, model_snapshot):
+    model: Model = block_init(block)
 
     # train
 
@@ -217,10 +218,10 @@ def test_block_step_reset(block, model_init, model_snapshot):
     assert mx.array_equal(first, again).item()
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache'])
-def test_block_eval_freeze(block, monkeypatch, model_init, model_snapshot):
+def test_block_eval_freeze(block, monkeypatch, block_init, model_snapshot):
     from tmt.runtime.benchmark import bpb_score
 
-    model: Model = model_init(MODEL_OVERRIDES(block))
+    model: Model = block_init(block)
     model.train_step((65, 66, False))
     before: dict[str, Any] = model_snapshot(model)
 
@@ -235,7 +236,7 @@ def test_block_eval_freeze(block, monkeypatch, model_init, model_snapshot):
     assert model_snapshot(model) == before
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache'])
-def test_block_restore_state_rng(block, monkeypatch, model_init, model_snapshot):
+def test_block_restore_state_rng(block, monkeypatch, block_init, model_snapshot):
     from tmt.runtime.runtime import sample
 
     def next_random(seed):
@@ -253,7 +254,7 @@ def test_block_restore_state_rng(block, monkeypatch, model_init, model_snapshot)
 
         return value
 
-    model: Model = model_init(MODEL_OVERRIDES(block, {'loss': 'ceonly'}))
+    model: Model = block_init(block, loss = 'ceonly')
     model.train_step((65, 66, False))
     model.train_step((66, 67, True))
     assert model.optimizer.compiled is not None
@@ -299,13 +300,13 @@ def test_block_restore_state_rng(block, monkeypatch, model_init, model_snapshot)
     assert model_snapshot(model) == reset
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache'])
-def test_block_checkpoint(block, tmp_path, model_init, model_snapshot):
+def test_block_checkpoint(block, tmp_path, block_init, model_snapshot):
     from tmt.runtime.checkpoint import save, load
     from tmt.runtime.benchmark import cola_rollout
 
     # train
 
-    model: Model = model_init(MODEL_OVERRIDES(block))
+    model: Model = block_init(block)
     model.train_step((65, 66, False))
     model.train_step((66, 67, False))
 
@@ -350,7 +351,7 @@ def test_block_invalid_def(monkeypatch, blocktype, message, model_init):
     monkeypatch.setitem(BLOCKS, 'invalid', blocktype)
 
     with pytest.raises(ValidationError, match = message):
-        model_init(MODEL_OVERRIDES('invalid', {'layers': 16, 'spread': 32}))
+        model_init({'block': 'invalid'})
 
 @pytest.mark.parametrize('fault', [
     'missing', 'shape', 'dtype', 'output'
@@ -374,7 +375,7 @@ def test_block_invalid_fwd(monkeypatch, fault, model_init):
             return output, state, aux
 
     monkeypatch.setitem(BLOCKS, 'invalid', Invalid)
-    model: Model = model_init(MODEL_OVERRIDES('invalid', {'spread': 32}))
+    model: Model = model_init({'block': 'invalid'})
 
     with pytest.raises(ValidationError, match = 'block'): model.step(mx.array(65), frozen = True)
 
@@ -404,7 +405,7 @@ def test_block_invalid_bwd(monkeypatch, fault, forbid_call, model_init):
             return grads, traces, enc
 
     monkeypatch.setitem(BLOCKS, 'invalid', Invalid)
-    model: Model = model_init(MODEL_OVERRIDES('invalid'))
+    model: Model = model_init({'block': 'invalid', 'layers': 2})
     
     message = {
         'encoder': 'encoder gradient', 'trace': 'history', 'nonarray': 'array should be of type'
@@ -413,15 +414,15 @@ def test_block_invalid_bwd(monkeypatch, fault, forbid_call, model_init):
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
     with pytest.raises(ValidationError, match = message): model.train_step((65, 66, False))
 
-def test_block_feature_shape(monkeypatch, model_init):
+def test_block_feature_shape(monkeypatch, block_init):
     from tmt.runtime.benchmark import cola_rollout
 
-    model: Model = model_init(MODEL_OVERRIDES('matrixcache', {'spread': 32}))
+    model: Model = block_init('matrixcache')
     monkeypatch.setattr(model.blocks[-1], 'features', lambda _: mx.zeros((4, 4)))
 
     with pytest.raises(ValidationError, match = 'feature'): cola_rollout(model, b'ABC')
 
-def test_block_init_step_pure(model_init, model_snapshot):
+def test_block_init_step_pure(block_init, model_snapshot):
     def shared(model: Model):
         return {
             name: value
@@ -429,8 +430,8 @@ def test_block_init_step_pure(model_init, model_snapshot):
             if name.startswith(('parameters.encoder.', 'parameters.decoder.'))
         }
 
-    reference: Model = model_init(MODEL_OVERRIDES('tmt0', {'layers': 2}))
-    candidate: Model = model_init(MODEL_OVERRIDES('matrixcache', {'layers': 2}))
+    reference: Model = block_init('tmt0')
+    candidate: Model = block_init('matrixcache')
 
     assert shared(reference)
     assert shared(candidate) == shared(reference)
