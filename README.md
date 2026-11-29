@@ -1,8 +1,10 @@
 # Test-Model-Thing (TMT)
 
-[YouTube Video (Nov '26)](https://youtu.be/QdUGeTN_ouM)
+[Architectural Video (Nov '26)](https://youtu.be/nh9-oOiwhsM)
 
-[Old YouTube Video (Sep '26)](https://youtu.be/9UERVVwpNew)
+[Decentralization Video (Nov '26)](https://youtu.be/QdUGeTN_ouM)
+
+[Original Video (Sep '26)](https://youtu.be/9UERVVwpNew)
 
 ## Overview
 
