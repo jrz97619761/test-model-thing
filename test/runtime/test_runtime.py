@@ -26,29 +26,10 @@ def test_run_manifest():
                 'max_bytes': 1024
             }
         },
-        'training': {
-            'seed': 11,
-            'updates': 0,
-            'resume': False,
-        },
-        'intervals': {
-            'log': 5,
-            'save': 10,
-            'eval': 15,
-            'sample': 20
-        },
-        'sampling': {
-            'prompt': 'The ',
-            'seed': 11,
-            'length': 8
-        },
-        'progress': {
-            'completed': 0,
-            'opt': {
-                'initial': 0,
-                'current': 0
-            }
-        },
+        'training': {'seed': 11, 'updates': 0, 'resume': False},
+        'intervals': {'log': 5, 'save': 10, 'eval': 15, 'sample': 20},
+        'sampling': {'prompt': 'The ', 'seed': 11, 'length': 8},
+        'progress': {'completed': 0, 'opt': {'initial': 0, 'current': 0}},
         'run': {
             'start': 'Start Time',
             'checkpoint': 'runs/run/model.safetensors',
@@ -87,25 +68,10 @@ def test_sweep_manifest():
                 'max_bytes': 1024
             }
         },
-        'training': {
-            'seed': 11,
-            'updates': 0
-        },
-        'intervals': {
-            'log': 5,
-            'save': 10,
-            'eval': 15,
-            'sample': 20
-        },
-        'sampling': {
-            'prompt': 'The ',
-            'seed': 11,
-            'length': 8
-        },
-        'progress': {
-            'completed': 0,
-            'current': 0
-        },
+        'training': {'seed': 11, 'updates': 0},
+        'intervals': {'log': 5, 'save': 10, 'eval': 15, 'sample': 20},
+        'sampling': {'prompt': 'The ', 'seed': 11, 'length': 8},
+        'progress': {'completed': 0, 'current': 0},
         'run': {
             'start': 'Start Time',
             'status': 'running',
