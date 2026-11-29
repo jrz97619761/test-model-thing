@@ -1,4 +1,4 @@
-# Agent guide for TMT
+# AGENTS.md
 
 TMT is an experimental MLX language model and CLI. Use [README.md](README.md) for setup, [the command manual](src/tmt/commands.md) for CLI behavior, and [examples/](examples/README.md) for a small end-to-end run.
 
