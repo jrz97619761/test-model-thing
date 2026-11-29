@@ -199,3 +199,111 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, mon
     loaded.train_step((257, 97, False))
     assert model_snapshot(loaded) == model_snapshot(model)
     assert loaded.optimizer.opt.state['step'].item() == 3
+
+
+@pytest.fixture
+def saved_checkpoint(tmp_path, model_init):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    model = model_init()
+    path = tmp_path / 'model.safetensors'
+    checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
+    tensors = dict(mx.load(path))
+    metadata = {'tmt': checkpoint.dump_headers(model.config, model.tokenizer.mergelist())}
+    return path, model, tensors, metadata
+
+
+@pytest.mark.parametrize(('payload', 'message'), [
+    (b'', 'truncated checkpoint header length'),
+    ((0).to_bytes(8, 'little'), 'invalid checkpoint header length'),
+    ((100).to_bytes(8, 'little') + b'{}', 'invalid checkpoint header length'),
+    ((1).to_bytes(8, 'little') + b'{', 'failed to decode checkpoint header'),
+    ((2).to_bytes(8, 'little') + b'[]', 'checkpoint header'),
+    ((2).to_bytes(8, 'little') + b'{}', 'checkpoint header object'),
+    ((7).to_bytes(8, 'little') + b'{"x":1}', 'checkpoint metadata'),
+], ids = ['empty', 'zero-length', 'truncated', 'json', 'list', 'empty-object', 'metadata'])
+def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch, forbid_call, payload, message):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    path = tmp_path / 'bad.safetensors'
+    path.write_bytes(payload)
+    monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
+    monkeypatch.setattr(mx, 'load', forbid_call)
+    with pytest.raises(ValidationError, match = message):
+        checkpoint.load(path)
+
+
+@pytest.mark.parametrize(('mutation', 'message'), [
+    ('no-tensors', 'no tensors'), ('bad-json', 'invalid json'),
+    ('version', 'version'), ('model', 'model config'), ('tokenizer', 'tokenizer metadata'),
+    ('block', "unknown key 'unknown'.*'tmt0'"), ('loss', "unknown key 'unknown'.*'ceonly'"),
+], ids = ['no-tensors', 'json', 'version', 'model', 'tokenizer', 'block', 'loss'])
+def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monkeypatch, forbid_call, mutation, message):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    path, _, _, metadata = saved_checkpoint
+    config = json.loads(metadata['tmt'])
+    if mutation == 'version': config['version'] = 1
+    if mutation == 'model': config['model'] = None
+    if mutation == 'tokenizer': config['tokenizer'] = None
+    if mutation in ('block', 'loss'): config['model'][mutation] = 'unknown'
+    meta = '{' if mutation == 'bad-json' else json.dumps(config)
+    envelope = {'__metadata__': {'tmt': meta}}
+    if mutation != 'no-tensors': envelope['dummy'] = {}
+    raw = json.dumps(envelope).encode()
+    path.write_bytes(len(raw).to_bytes(8, 'little') + raw)
+    monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
+    monkeypatch.setattr(mx, 'load', forbid_call)
+    with pytest.raises(ValidationError, match = message): checkpoint.load(path)
+
+
+@pytest.mark.parametrize(('fault', 'message'), [
+    ('missing', 'missing keys.*decoder.decode.weight'),
+    ('extra', 'extra keys.*m.unexpected'),
+    ('shape', 'decoder.decode.weight.*non-matching shape and/or dtype'),
+    ('dtype', 'decoder.decode.weight.*non-matching shape and/or dtype'),
+    ('optimizer-dtype', 'o.decoder.decode.weight.m.*non-matching shape and/or dtype'),
+    ('truncated', 'invalid checkpoint'),
+    ('trace-rank', 'embedids.*non-matching shape and/or dtype'),
+    ('trace-shape', 'embedrows.*non-matching shape and/or dtype'),
+    ('trace-dtype', 'embedids.*non-matching shape and/or dtype'),
+    ('trace-length', 'ids and rows differ in length'),
+    ('trace-duplicate', 'ids are not unique'),
+    ('trace-range', 'id outside vocabulary'),
+], ids = [
+    'missing', 'extra', 'shape', 'dtype', 'optimizer-dtype', 'truncated',
+    'trace-rank', 'trace-shape', 'trace-dtype', 'trace-length', 'trace-duplicate', 'trace-range',
+])
+def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch, fault, message):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    path, _, tensors, metadata = saved_checkpoint
+    key = 'm.decoder.decode.weight'
+    optimizer_key = 'o.decoder.decode.weight.m'
+    ids, rows = 'm.blocks.0.embedids', 'm.blocks.0.embedrows'
+    trace_values = {'trace-length': [0], 'trace-duplicate': [0, 0], 'trace-range': [257]}
+    match fault:
+        case 'missing': tensors.pop(key)
+        case 'extra': tensors['m.unexpected'] = mx.array([1])
+        case 'shape': tensors[key] = mx.zeros((1, ), dtype = tensors[key].dtype)
+        case 'dtype': tensors[key] = tensors[key].astype(mx.int32)
+        case 'optimizer-dtype': tensors[optimizer_key] = tensors[optimizer_key].astype(mx.int32)
+        case 'trace-rank': tensors[ids] = mx.zeros((1, 1), dtype = tensors[ids].dtype)
+        case 'trace-shape':
+            tensors[rows] = mx.zeros((1, tensors[rows].shape[1] + 1), dtype = tensors[rows].dtype)
+        case 'trace-dtype': tensors[ids] = tensors[ids].astype(mx.float32)
+        case 'trace-length' | 'trace-duplicate' | 'trace-range':
+            values = trace_values[fault]
+            tensors[ids] = mx.array(values, dtype = tensors[ids].dtype)
+            count = 0 if fault == 'trace-length' else len(values)
+            tensors[rows] = mx.zeros((count, tensors[rows].shape[1]), dtype = tensors[rows].dtype)
+    mx.save_safetensors(path, tensors, metadata = metadata)
+    if fault == 'truncated': path.write_bytes(path.read_bytes()[:-1])
+    if fault not in trace_values:
+        def reject_update(*args, **kwargs): pytest.fail('installed invalid tensors')
+        monkeypatch.setattr(checkpoint.model.Model, 'update', reject_update)
+    with pytest.raises(ValidationError, match = message): checkpoint.load(path)
