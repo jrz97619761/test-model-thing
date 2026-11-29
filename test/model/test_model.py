@@ -10,10 +10,8 @@ from tmt.model.model import Model
 from tmt.model.blocks import LOSSES, Loss
 
 def test_model_recurrence(model_init):
-    model: Model = model_init()
+    model: Model = model_init({'block': 'tmt0'})
     model.reset()
-
-    if model.config['block'] != 'tmt0': pytest.skip('model recurrence test only applies to tmt0')
 
     layer = model.blocks[0]
     byte = mx.array(65)
@@ -39,17 +37,15 @@ def test_model_loss(model_init):
 
     mx.eval(x, output, target)
 
-    model_components: dict[str, mx.array] = {}
-    model_loss = model.loss.loss({
+    fields = {
         'x': x, 'output': output,
         'target': target, 'target_emb': mx.stop_gradient(model.encoder(target))
-    }, model_components)
+    }
+    model_components: dict[str, mx.array] = {}
+    model_loss = model.loss.loss(fields.copy(), model_components)
 
     loss_components: dict[str, mx.array] = {}
-    loss = lossfn.loss({
-        'x': x, 'output': output,
-        'target': target, 'target_emb': mx.stop_gradient(model.encoder(target))
-    }, loss_components)
+    loss = lossfn.loss(fields.copy(), loss_components)
 
     assert model_components.keys() == loss_components.keys()
 
@@ -84,31 +80,18 @@ def test_model_train_step(monkeypatch, model_init):
     def trigger(*args, **kwargs): pytest.fail('model.sample called')
     monkeypatch.setattr(model, 'sample', trigger)
 
-    # seed 23
+    cases = [((97, 98, False), 23), ((98, 99, True), 29)]
+    for step, (inputs, seed) in enumerate(cases, start = 1):
+        mx.random.seed(seed)
+        expected = mx.random.uniform(shape = (1, )).item()
+        mx.random.seed(seed)
 
-    mx.random.seed(23)
-    expected = mx.random.uniform(shape = (1, )).item()
-    mx.random.seed(23)
+        loss, (output, stop) = model.train_step(inputs)
+        assert mx.random.uniform(shape = (1, )).item() == expected
+        assert (output.shape, stop.shape) == ((257, ), (1, ))
+        assert math.isfinite(float(loss.item()))
+        assert int(model.optimizer.opt.state['step'].item()) == step
 
-    loss, (output, stop) = model.train_step((97, 98, False))
-    assert mx.random.uniform(shape = (1, )).item() == expected
-
-    assert (output.shape, stop.shape) == ((257, ), (1, ))
-
-    assert math.isfinite(float(loss.item()))
-    assert int(model.optimizer.opt.state['step'].item()) == 1
-
-    # seed 29
-
-    mx.random.seed(29)
-    expected = mx.random.uniform(shape = (1, )).item()
-    mx.random.seed(29)
-
-    loss, (output, stop) = model.train_step((98, 99, True))
-    assert mx.random.uniform(shape = (1, )).item() == expected
-
-    assert math.isfinite(float(loss.item()))
-    assert int(model.optimizer.opt.state['step'].item()) == 2
 def test_optimizer_traces_once(monkeypatch, model_init):
     model: Model = model_init()
     optimizer = model.optimizer.opt
