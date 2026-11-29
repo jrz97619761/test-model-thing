@@ -13,7 +13,7 @@ def forbid_call():
 @pytest.fixture
 def model_settings():
     from tmt.runtime.checkpoint import DEFAULT_CONFIG
-    return {**DEFAULT_CONFIG, **{'dim': 4, 'layers': 1, 'spread': 4}}
+    return {**DEFAULT_CONFIG, 'dim': 4, 'layers': 1, 'spread': 4}
 
 @pytest.fixture
 def model_init(model_settings):
