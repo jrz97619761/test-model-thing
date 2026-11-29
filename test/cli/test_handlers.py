@@ -287,3 +287,21 @@ def test_benchmark_invalid_epochs_leaves_no_output(workspace, saved_model, run_c
     code, _, stderr = run_cli('benchmark', str(saved_model), 'score.json', '--seed', '11', '--epochs', '0')
     assert code == 1 and 'epochs' in stderr
     assert not (workspace / 'score.json').exists()
+
+
+def test_sweep_argument_dispatch(workspace, run_cli, monkeypatch):
+    from tmt.cli import handlers
+    calls = []
+    monkeypatch.setattr(handlers.runtime, 'sweep', lambda *args: calls.append(args))
+    code, _, stderr = run_cli(
+        'sweep', 'grid.json', 'results', '--data', 'train.bin', '--eval-data', 'eval.bin',
+        '--dev-data', 'dev.bin', '--config', 'model.json', '--name', 'candidate',
+        '--seed', '7', '--updates', '3', '--max-bytes', '9', '--log-interval', '2',
+        '--save-interval', '3', '--eval-interval', '4', '--sample-interval', '5',
+        '--sample-prompt', 'abc', '--sample-seed', '8', '--sample-length', '6',
+    )
+    assert code == 0, stderr
+    assert calls == [(
+        'train.bin', 'eval.bin', 'dev.bin', 'grid.json', 'model.json', 'results',
+        'candidate', 7, 3, (2, 3, 4, 5), ('abc', 8, 6), 9,
+    )]
