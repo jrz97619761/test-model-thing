@@ -31,37 +31,25 @@ class ScriptedModel:
         return mx.array(next(self.tokens))
 
 
-def test_generation_and_sample_truncate_decoded_bytes():
-    model = ScriptedModel([257, 257, 257])
-    assert runtime.generate(model, 'ab', 3, 11, temp = 0.75) == b'aba'
-    assert model.state == [257, 257, 257, 257]
+@pytest.mark.parametrize((
+    'length', 'generate_tokens', 'sample_tokens', 'expected', 'generate_state', 'sample_state'
+), [
+    (3, [257, 257, 257], [257, 257], b'aba', [257, 257, 257, 257], [42]),
+    (0, [], [], b'', [257], [257]),
+    (9, [256], [256], b'', [257], [42]),
+    (9, [257, 256], [257, 256], b'ab', [257, 257], [42]),
+], ids = ['truncate', 'zero', 'stop-first', 'stop-later'])
+def test_generation_and_sample_limits(length, generate_tokens, sample_tokens, expected, generate_state, sample_state):
+    model = ScriptedModel(generate_tokens)
+    assert runtime.generate(model, 'ab', length, 11, temp = 0.75) == expected
+    assert model.state == generate_state
+    assert model.calls == len(generate_tokens)
 
-    model = ScriptedModel([257, 257])
-    assert runtime.sample(model, 'ab', 3, 11) == b'aba'
-    assert model.state == [42]
-    assert model.calls == 2
-
-    model = ScriptedModel([])
-    assert runtime.generate(model, 'ab', 0, 11, temp = 0.75) == b''
-    assert model.calls == 0
-    assert runtime.sample(model, 'ab', 0, 11) == b''
-    assert model.state == [257]
-
-
-@pytest.mark.parametrize(('tokens', 'expected', 'steps'), [
-    ([256], b'', [257]),
-    ([257, 256], b'ab', [257, 257]),
-], ids = ['immediate', 'later'])
-def test_stop_ends_generation_and_sample(tokens, expected, steps):
-    model = ScriptedModel(tokens)
-    assert runtime.generate(model, 'ab', 9, 11, temp = 0.75) == expected
-    assert model.state == steps
-    assert model.calls == len(tokens)
-
-    model = ScriptedModel(tokens)
-    assert runtime.sample(model, 'ab', 9, 11) == expected
-    assert model.state == [42]
-    assert model.calls == len(tokens)
+    model = ScriptedModel(sample_tokens)
+    model.state = sample_state.copy()
+    assert runtime.sample(model, 'ab', length, 11) == expected
+    assert model.state == sample_state
+    assert model.calls == len(sample_tokens)
 
 
 @pytest.mark.parametrize(('prompt', 'steps', 'seed', 'temp', 'message'), [
