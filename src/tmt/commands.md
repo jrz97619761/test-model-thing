@@ -72,7 +72,7 @@ tmt sweep GRID OUTPUT_DIR --seed SEED [--config PATH] [--dev-data GLOB] [TRAIN_O
 
 Supply a JSON object whose keys are model settings such as `dim`, `layers`, or `loss`. Each key maps to a nonempty array of candidate values. A `seed` axis overrides the required CLI seed for those candidates. TMT runs the Cartesian product sequentially in byte mode, starting each model from scratch. The default base config is `model.json`.
 
-Use the shared train options and provide separate development data with `--dev-data` (default `data/dev/**`). Each candidate trains against the train and held-out inputs and is scored on the development data. `OUTPUT_DIR` must be new or empty. It receives a `sweep.json` manifest, a `results.jsonl` row per completed candidate, and directories such as `model_0001/`. Each result row's `eval` field contains the development score. `--name` changes the candidate prefix.
+Use the shared train options and provide separate development data with `--dev-data` (default `data/dev/**`). Each candidate trains on `--data`. TMT reports held-out BPB on `--eval-data` during the run and scores the finished candidate on `--dev-data`. `OUTPUT_DIR` must be new or empty. It receives a `sweep.json` manifest, a `results.jsonl` row per completed candidate, and directories such as `model_0001/`. Each result row's `eval` field contains the development score. `--name` changes the candidate prefix.
 
 ## evaluate
 

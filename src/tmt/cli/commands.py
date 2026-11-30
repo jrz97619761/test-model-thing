@@ -156,7 +156,7 @@ TRAIN_BASE: Arguments = {
     '--sample-length': {
         'type': int,
         'default': 256,
-        'help': 'positive sample token count; default: 256'
+        'help': 'positive byte limit per sample (default 256)'
     }
 }
 
@@ -267,7 +267,7 @@ GENERATE: Arguments = {
     '--temperature': {
         'type': float,
         'default': -1.0,
-        'help': 'finite nonnegative sampler temperature; effective minimum: 0.1; default: checkpoint value'
+        'help': 'pass a finite, nonnegative temperature explicitly (effective minimum 0.1)'
     }
 }
 
@@ -282,7 +282,7 @@ SWEEP: Arguments = {
         'help': 'JSON object with nonempty arrays of model values or seed'
     },
     'output': {
-        'help': 'sweep folder for run-NNNN and results.jsonl'
+        'help': 'output directory for sweep.json, results.jsonl, and candidate runs'
     },
 
     '--dev-data': {
