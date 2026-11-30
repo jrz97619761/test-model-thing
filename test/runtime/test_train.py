@@ -15,53 +15,62 @@ def rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def make_run(tmp_path, model_settings, *, name='run', data=b'abcdef', updates=3,
-             intervals=(2, 100, 100, 100), resume=False, seed=11, max_bytes=4):
-    train = tmp_path / 'train.bin'
-    held = tmp_path / 'held.bin'
-    if not train.exists(): train.write_bytes(data)
-    if not held.exists(): held.write_bytes(b'WXYZ')
-    path = tmp_path / name / 'model.safetensors'
-    return runtime.TrainingRun(path, str(train), str(held), None if resume else model_settings,
-                               None, seed, updates, intervals, ('A', 7, 2), resume, max_bytes)
+@pytest.fixture
+def make_run(tmp_path, model_settings):
+    def create(*, name = 'run', data = b'abcdef', updates = 3,
+               intervals = (2, 100, 100, 100), resume = False, seed = 11, max_bytes = 4):
+        train = tmp_path / 'train.bin'
+        held = tmp_path / 'held.bin'
+        if not train.exists(): train.write_bytes(data)
+        if not held.exists(): held.write_bytes(b'WXYZ')
+        path = tmp_path / name / 'model.safetensors'
+        return runtime.TrainingRun(
+            path, str(train), str(held), None if resume else model_settings,
+            None, seed, updates, intervals, ('A', 7, 2), resume, max_bytes
+        )
+
+    return create
 
 
 def manifest(run):
     return json.loads((run.manifest_dir / 'manifest.json').read_text())
 
 
-def test_byte_pairs_resume_and_archives(tmp_path, monkeypatch, model_settings, model_snapshot):
-    first = make_run(tmp_path, model_settings, data=bytes((0, 255, 65, 10)), updates=4)
-    seen = []
-    original = first.model.train_step
-    def capture(inputs, metrics=None):
-        seen.append(inputs)
+def train_inputs(run, monkeypatch):
+    inputs_seen = []
+    original = run.model.train_step
+
+    def capture(inputs, metrics = None):
+        inputs_seen.append(inputs)
         return original(inputs, metrics)
-    monkeypatch.setattr(first.model, 'train_step', capture)
-    first.run()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run.model, 'train_step', capture)
+        run.run()
+
+    return inputs_seen
+
+
+def test_byte_pairs_resume_and_archives(make_run, monkeypatch, model_snapshot):
+    first = make_run(data = bytes((0, 255, 65, 10)), updates = 4)
+    seen = train_inputs(first, monkeypatch)
     assert seen == [(0, 255, False), (255, 65, False), (65, 10, False), (10, 256, True)]
     prior = manifest(first)
     prior_rows = rows(first.manifest_dir / 'loss.jsonl')
-    reference = make_run(tmp_path, model_settings, name='reference', updates=4)
+    reference = make_run(name = 'reference', updates = 4)
     reference.run()
     assert model_snapshot(first.model) == model_snapshot(reference.model)
 
-    resumed = make_run(tmp_path, model_settings, updates=2, resume=True)
-    seen_resume = []
-    original_resume = resumed.model.train_step
-    def capture_resume(inputs, metrics=None):
-        seen_resume.append(inputs)
-        return original_resume(inputs, metrics)
-    monkeypatch.setattr(resumed.model, 'train_step', capture_resume)
-    resumed.run()
+    resumed = make_run(updates = 2, resume = True)
+    seen_resume = train_inputs(resumed, monkeypatch)
     assert seen_resume == seen[:2]
     assert [json.loads(p.read_text()) for p in resumed.manifest_dir.glob('manifest_old_*.json')] == [prior]
     assert rows(resumed.manifest_dir / 'loss.jsonl')[:len(prior_rows)] == prior_rows
     assert manifest(resumed)['progress'] == {'completed': 2, 'opt': {'initial': 4, 'current': 6}}
 
 
-def test_save_cadence_and_manifest(tmp_path, monkeypatch, model_settings):
-    run = make_run(tmp_path, model_settings, updates=5, intervals=(3, 2, 100, 100))
+def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settings):
+    run = make_run(updates = 5, intervals = (3, 2, 100, 100))
     records = []
     original_write = checkpoint.write_json
     def capture(path, value):
@@ -85,8 +94,8 @@ def test_save_cadence_and_manifest(tmp_path, monkeypatch, model_settings):
     assert final['run']['error'] is None and run.checkpoint.is_file()
 
 
-def test_resume_order_uses_local_seed(tmp_path, model_settings):
-    run = make_run(tmp_path, model_settings, updates=1)
+def test_resume_order_uses_local_seed(make_run, tmp_path):
+    run = make_run(updates = 1)
     run.run()
     data = tmp_path / 'files'; data.mkdir()
     for i in range(8): (data / f'{i}.bin').write_bytes(b'ab')
@@ -106,8 +115,8 @@ def test_resume_order_uses_local_seed(tmp_path, model_settings):
         random.setstate(state)
 
 
-def test_worker_thread_does_not_register_signals(tmp_path, monkeypatch, model_settings):
-    run = make_run(tmp_path, model_settings, updates=1)
+def test_worker_thread_does_not_register_signals(make_run, monkeypatch):
+    run = make_run(updates = 1)
     def forbidden(*args): pytest.fail('worker registered signal handler')
     monkeypatch.setattr(signal, 'signal', forbidden)
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -116,12 +125,12 @@ def test_worker_thread_does_not_register_signals(tmp_path, monkeypatch, model_se
 
 
 @pytest.mark.parametrize(('error', 'resume'), [(OSError, False), (KeyboardInterrupt, True)], ids=['failure', 'interrupt'])
-def test_failed_run_finalizes_progress(tmp_path, monkeypatch, model_settings, error, resume):
+def test_failed_run_finalizes_progress(make_run, monkeypatch, error, resume):
     if resume:
-        initial = make_run(tmp_path, model_settings, updates=2)
+        initial = make_run(updates = 2)
         initial.run()
         saved = initial.checkpoint.read_bytes()
-    run = make_run(tmp_path, model_settings, updates=3, resume=resume)
+    run = make_run(updates = 3, resume = resume)
     original = run.model.train_step
     calls = 0
     def fail(inputs, metrics=None):
@@ -143,27 +152,20 @@ def test_failed_run_finalizes_progress(tmp_path, monkeypatch, model_settings, er
     else: assert not run.checkpoint.exists()
 
 
-def test_empty_and_one_byte_documents(tmp_path, monkeypatch, model_settings):
-    empty = make_run(tmp_path, model_settings, data=b'', updates=1)
+def test_empty_and_one_byte_documents(make_run, tmp_path, monkeypatch):
+    empty = make_run(data = b'', updates = 1)
     with pytest.raises(ValidationError, match='failed to locate valid training targets'): empty.run()
     assert manifest(empty)['run']['status'] == 'failed'
     assert manifest(empty)['progress']['completed'] == 0
     assert not empty.checkpoint.exists()
     (tmp_path / 'train.bin').write_bytes(b'x')
-    single = make_run(tmp_path, model_settings, name='single', updates=1)
-    calls = []
-    original = single.model.train_step
-    def capture(inputs, metrics=None):
-        calls.append(inputs)
-        return original(inputs, metrics)
-    monkeypatch.setattr(single.model, 'train_step', capture)
-    single.run()
-    assert calls == [(120, 256, True)]
+    single = make_run(name = 'single', updates = 1)
+    assert train_inputs(single, monkeypatch) == [(120, 256, True)]
     assert single.opt_step == 1
 
 
-def test_actions_follow_each_update(tmp_path, monkeypatch, model_settings):
-    run = make_run(tmp_path, model_settings, updates=2, intervals=(1, 1, 1, 1))
+def test_actions_follow_each_update(make_run, monkeypatch):
+    run = make_run(updates = 2, intervals = (1, 1, 1, 1))
     events = []
     for name in ('report_loss', 'report_eval', 'report_sample', 'save'):
         original = getattr(run, name)
@@ -178,9 +180,9 @@ def test_actions_follow_each_update(tmp_path, monkeypatch, model_settings):
     assert max(i for i, e in enumerate(events) if e[1] == 1) < min(i for i, e in enumerate(events) if e[1] == 2)
 
 
-def test_sampling_and_evaluation_schedule_preserve_training(tmp_path, model_settings, model_snapshot):
-    monitored = make_run(tmp_path, model_settings, updates=3, intervals=(10, 100, 2, 2))
-    plain = make_run(tmp_path, model_settings, name='plain', updates=3, intervals=(10, 100, 100, 100))
+def test_sampling_and_evaluation_schedule_preserve_training(make_run, model_snapshot):
+    monitored = make_run(updates = 3, intervals = (10, 100, 2, 2))
+    plain = make_run(name = 'plain', updates = 3, intervals = (10, 100, 100, 100))
     monitored.run(); plain.run()
     assert model_snapshot(monitored.model) == model_snapshot(plain.model)
     samples = rows(monitored.manifest_dir / 'samples.jsonl')
@@ -191,7 +193,7 @@ def test_sampling_and_evaluation_schedule_preserve_training(tmp_path, model_sett
     assert [r['completed'] for r in evaluations] == [2, 3]
     direct = runtime.benchmark.bpb_score(monitored.model, [b'WXYZ'])
     assert evaluations[-1]['full']['bpb'] == pytest.approx(direct['full']['bpb'])
-    resumed = make_run(tmp_path, model_settings, updates=1, intervals=(10, 100, 1, 1), resume=True)
+    resumed = make_run(updates = 1, intervals = (10, 100, 1, 1), resume = True)
     resumed.run()
     assert [(r['completed'], r['opt_step']) for r in rows(resumed.manifest_dir / 'samples.jsonl')] == [(2, 2), (1, 4)]
     assert [r['completed'] for r in rows(resumed.manifest_dir / 'eval.jsonl')] == [2, 3, 1]
