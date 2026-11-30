@@ -54,15 +54,16 @@ def test_train_resume_workflow(workspace, run_cli, use_bpe):
     assert len((workspace / 'sample.bin').read_bytes()) <= 3
 
 
-def test_benchmark_workflow(workspace, run_cli, monkeypatch, model_init):
-    saved = workspace / 'model.safetensors'
-    model = model_init()
-    checkpoint.save(saved, model, model.config, None)
-    (workspace / 'cola.tsv').write_text('toy\t1\t\tWe run.\ntoy\t0\t\tRuns we.\n')
+@pytest.fixture
+def benchmark_args(saved_model, monkeypatch):
     monkeypatch.setattr(benchmark, 'BPB_SENTENCES', (b'ABC', ))
     monkeypatch.setattr(benchmark, 'BPB_WINDOWS', (1, ))
+    return ('benchmark', str(saved_model), 'benchmark.json', '--seed', '11')
 
-    code, _, stderr = run_cli('benchmark', str(saved), 'benchmark.json', '--seed', '11', '--cola-data', 'cola.tsv')
+
+def test_benchmark_workflow(workspace, run_cli, benchmark_args):
+    (workspace / 'cola.tsv').write_text('toy\t1\t\tWe run.\ntoy\t0\t\tRuns we.\n')
+    code, _, stderr = run_cli(*benchmark_args, '--cola-data', 'cola.tsv')
     assert code == 0, stderr
     result = json.loads((workspace / 'benchmark.json').read_text())
     assert result['bpb']['full']['scored_bytes'] == 2
@@ -130,15 +131,9 @@ else:
     assert model_snapshot(loaded) == model_snapshot(expected)
 
 
-def test_benchmark_rejects_bad_cola_without_output(workspace, run_cli, monkeypatch, model_init):
-    saved = workspace / 'model.safetensors'
-    model = model_init()
-    checkpoint.save(saved, model, model.config, None)
+def test_benchmark_rejects_bad_cola_without_output(workspace, run_cli, benchmark_args):
     (workspace / 'bad.tsv').write_text('toy\t2\t\tWe run.\n')
-    monkeypatch.setattr(benchmark, 'BPB_SENTENCES', (b'ABC', ))
-    monkeypatch.setattr(benchmark, 'BPB_WINDOWS', (1, ))
-
-    code, _, stderr = run_cli('benchmark', str(saved), 'benchmark.json', '--seed', '11', '--cola-data', 'bad.tsv')
+    code, _, stderr = run_cli(*benchmark_args, '--cola-data', 'bad.tsv')
     assert code == 1
     assert 'CoLA row 1 has invalid label' in stderr
     assert 'Traceback' not in stderr

@@ -3,6 +3,8 @@ import json
 import pytest
 
 
+# invocation
+
 @pytest.fixture
 def run_cli(tmp_path, monkeypatch, capsys):
     from tmt.cli.cli import main
@@ -21,6 +23,8 @@ def run_cli(tmp_path, monkeypatch, capsys):
     return run
 
 
+# workspace
+
 @pytest.fixture
 def workspace(tmp_path, model_settings):
     from tmt.runtime.checkpoint import group_config
@@ -30,3 +34,13 @@ def workspace(tmp_path, model_settings):
     for name, data in (('train', b'abcd'), ('eval', b'efgh'), ('dev', b'ijkl')):
         (tmp_path / f'{name}.bin').write_bytes(data)
     return tmp_path
+
+
+@pytest.fixture
+def saved_model(workspace, model_init):
+    from tmt.runtime.checkpoint import save
+
+    model = model_init()
+    path = workspace / 'model.safetensors'
+    save(path, model, model.config, model.tokenizer.mergelist())
+    return path

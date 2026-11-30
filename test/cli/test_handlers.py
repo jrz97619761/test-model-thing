@@ -5,16 +5,6 @@ from pathlib import Path
 import pytest
 
 
-@pytest.fixture
-def saved_model(workspace, model_init):
-    from tmt.runtime.checkpoint import save
-
-    model = model_init()
-    path = workspace / 'model.safetensors'
-    save(path, model, model.config, model.tokenizer.mergelist())
-    return path
-
-
 def test_init_templates_and_examples(tmp_path, run_cli):
     from tmt.runtime import checkpoint
 
