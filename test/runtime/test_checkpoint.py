@@ -296,26 +296,49 @@ def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch, fault, message):
     with pytest.raises(ValidationError, match = message): checkpoint.load(path)
 
 
-@pytest.mark.parametrize('exists', [False, True], ids = ['new', 'existing'])
-@pytest.mark.parametrize('failure', ['write', 'interrupt', 'fsync', 'replace'])
+@pytest.mark.parametrize(('exists', 'failure'), [
+    (False, 'write'), (True, 'write'),
+    (False, 'interrupt'), (True, 'interrupt'),
+    (False, 'fsync'), (True, 'fsync'),
+    (False, 'replace'), (True, 'replace'),
+    (True, 'chmod'),
+], ids = [
+    'write-new', 'write-existing', 'interrupt-new', 'interrupt-existing',
+    'fsync-new', 'fsync-existing', 'replace-new', 'replace-existing', 'chmod-existing'
+])
 def test_checkpoint_atomic_failure(saved_checkpoint, monkeypatch, exists, failure):
+    import stat
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
     original_path, model, _, _ = saved_checkpoint
     path = original_path if exists else original_path.with_name('new.safetensors')
+    if failure == 'chmod':
+        path.chmod(0o640)
     original = path.read_bytes() if exists else None
     entries = set(path.parent.iterdir())
-    error = KeyboardInterrupt if failure == 'interrupt' else OSError
-    def fail(*args, **kwargs): raise error('injected failure')
+    error = {'interrupt': KeyboardInterrupt, 'chmod': PermissionError}.get(failure, OSError)
+    message = 'injected chmod failure' if failure == 'chmod' else 'injected failure'
+
+    def fail(*args, **kwargs):
+        raise error(message)
+
     def fail_write(destination, *args, **kwargs):
         Path(destination).write_bytes(b'partial')
         fail()
-    if failure in ('write', 'interrupt'): monkeypatch.setattr(mx, 'save_safetensors', fail_write)
-    else: monkeypatch.setattr(checkpoint.os, failure, fail)
-    with pytest.raises(error): checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
+
+    with monkeypatch.context() as patch:
+        if failure in ('write', 'interrupt'):
+            patch.setattr(mx, 'save_safetensors', fail_write)
+        else:
+            patch.setattr(checkpoint.os, failure, fail)
+        with pytest.raises(error, match = message):
+            checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
+
     assert set(path.parent.iterdir()) == entries
     assert path.read_bytes() == original if exists else not path.exists()
+    if failure == 'chmod':
+        assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 
 @pytest.mark.parametrize('mode', [0o200, 0o600, 0o640, 0o644, 0o660])
@@ -334,22 +357,6 @@ def test_checkpoint_replaces_file(saved_checkpoint, model_snapshot, mode):
     loaded, _ = checkpoint.load(path)
     assert model_snapshot(loaded) == model_snapshot(model)
     assert list(path.parent.iterdir()) == [path]
-
-
-def test_checkpoint_chmod_failure(saved_checkpoint, monkeypatch):
-    import stat
-    from tmt.runtime import checkpoint
-
-    path, model, _, _ = saved_checkpoint
-    path.chmod(0o640)
-    original, entries = path.read_bytes(), set(path.parent.iterdir())
-    def fail(*args, **kwargs): raise PermissionError('injected chmod failure')
-    monkeypatch.setattr(checkpoint.os, 'chmod', fail)
-    with pytest.raises(PermissionError, match = 'chmod failure'):
-        checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
-    assert path.read_bytes() == original
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
-    assert set(path.parent.iterdir()) == entries
 
 
 @pytest.mark.parametrize('failure', [None, 'constructor', 'read', 'validation', 'interrupt'])
