@@ -39,37 +39,45 @@ class EvaluationModel:
 
 @pytest.fixture
 def evaluation_model():
-    from tmt.model.tokenizers import Tokenizer
-    return EvaluationModel(Tokenizer())
+    from tmt.model.tokenizers import BPE, Tokenizer
+
+    def create(merges = None, vocab_size = 256, uniform = False):
+        tokenizer = Tokenizer() if merges is None else BPE(merges)
+        return EvaluationModel(tokenizer, vocab_size, uniform)
+
+    return create
 
 
-@pytest.mark.parametrize(('documents', 'windows', 'message'), [
-    ([b'ab'], (0,), 'window <= 0'),
-    ([b'ab'], (1, 0), 'window <= 0'),
-    ([], (), 'at least 1 byte pair'),
-    ([b''], (), 'at least 1 byte pair'),
-    ([b'a', b'b'], (), 'at least 1 byte pair'),
-], ids=['zero-window', 'mixed-windows', 'no-documents', 'empty', 'single-bytes'])
-def test_bpb_rejects_invalid_before_model_work(evaluation_model, documents, windows, message, monkeypatch, forbid_call):
+@pytest.mark.parametrize(('documents', 'windows', 'merges', 'message'), [
+    ([b'ab'], (0,), None, 'window <= 0'),
+    ([b'ab'], (1, 0), None, 'window <= 0'),
+    ([], (), None, 'at least 1 byte pair'),
+    ([b''], (), None, 'at least 1 byte pair'),
+    ([b'a', b'b'], (), None, 'at least 1 byte pair'),
+    ([b'ab'], (), [[97, 98]], 'at least 1 byte pair'),
+], ids = ['zero-window', 'mixed-windows', 'no-documents', 'empty', 'single-bytes', 'one-merged-token'])
+def test_bpb_rejects_invalid_before_model_work(evaluation_model, documents, windows, merges, message,
+                                               monkeypatch, forbid_call):
     from tmt.runtime.benchmark import bpb_score
     from tmt.util.validation import ValidationError
 
-    monkeypatch.setattr(evaluation_model, 'snapshot', forbid_call)
-    monkeypatch.setattr(evaluation_model, 'step', forbid_call)
-    with pytest.raises(ValidationError, match=message):
-        bpb_score(evaluation_model, documents, windows)
+    model = evaluation_model(merges)
+    monkeypatch.setattr(model, 'snapshot', forbid_call)
+    monkeypatch.setattr(model, 'step', forbid_call)
+    with pytest.raises(ValidationError, match = message):
+        bpb_score(model, documents, windows)
 
 
 def test_bpb_uniform_byte_score(evaluation_model):
     from tmt.runtime.benchmark import bpb_score
 
-    evaluation_model.uniform = True
-    score = bpb_score(evaluation_model, [b'aa'])
+    model = evaluation_model(uniform = True)
+    score = bpb_score(model, [b'aa'])
     assert score['inputs'] == 2
     assert score['full'] == {'targets': 1, 'scored_bytes': 1, 'bpb': pytest.approx(8.0, abs=1e-6)}
     assert score['common'] is None
     assert score['windows'] == []
-    assert evaluation_model.state == 91
+    assert model.state == 91
 
 
 def test_bpb_context_scores(evaluation_model):
@@ -90,7 +98,8 @@ def test_bpb_context_scores(evaluation_model):
             if not common or index >= max(windows)
         )
 
-    score = bpb_score(evaluation_model, documents, windows)
+    model = evaluation_model()
+    score = bpb_score(model, documents, windows)
     assert score['inputs'] == 13
     assert (score['full']['targets'], score['full']['scored_bytes']) == (9, 9)
     assert (score['common']['targets'], score['common']['scored_bytes']) == (5, 5)
@@ -104,13 +113,13 @@ def test_bpb_context_scores(evaluation_model):
         assert item['bpb'] == approx(total(window) / (9 * math.log(2)))
         assert item['bpb_common'] == approx(common)
         assert item['bpb_delta'] == approx(common - baseline)
-    assert evaluation_model.state == 91
+    assert model.state == 91
 
 
 def test_bpb_short_context(evaluation_model):
     from tmt.runtime.benchmark import bpb_score
 
-    score = bpb_score(evaluation_model, [b'ab'], (3,))
+    score = bpb_score(evaluation_model(), [b'ab'], (3,))
     assert score['full']['targets'] == score['full']['scored_bytes'] == 1
     assert math.isfinite(score['full']['bpb'])
     assert score['common'] == {'targets': 0, 'scored_bytes': 0, 'bpb': None}
@@ -118,11 +127,10 @@ def test_bpb_short_context(evaluation_model):
     assert score['windows'][0]['bpb_delta'] is None
 
 
-def test_bpe_bpb_scores_bytes_and_reencodes_context():
-    from tmt.model.tokenizers import BPE
+def test_bpe_bpb_scores_bytes_and_reencodes_context(evaluation_model):
     from tmt.runtime.benchmark import bpb_score
 
-    model = EvaluationModel(BPE([[97, 98], [99, 100]]), vocab_size=259, uniform=True)
+    model = evaluation_model([[97, 98], [99, 100]], vocab_size = 259, uniform = True)
     score = bpb_score(model, [b'abcdx'], (1, 2))
     assert model.state == 91
     assert score['inputs'] == 5
@@ -136,18 +144,6 @@ def test_bpe_bpb_scores_bytes_and_reencodes_context():
         assert window['bpb_common'] == pytest.approx(expected)
         assert window['bpb_delta'] == pytest.approx(0)
     assert model.replays == [[257, 258, 120], [98], [100], [257], [258]]
-
-
-def test_bpe_bpb_rejects_one_merged_token(monkeypatch, forbid_call):
-    from tmt.model.tokenizers import BPE
-    from tmt.runtime.benchmark import bpb_score
-    from tmt.util.validation import ValidationError
-
-    model = EvaluationModel(BPE([[97, 98]]))
-    monkeypatch.setattr(model, 'snapshot', forbid_call)
-    monkeypatch.setattr(model, 'step', forbid_call)
-    with pytest.raises(ValidationError, match='at least 1 byte pair'):
-        bpb_score(model, [b'ab'])
 
 
 def test_benchmark_real_model(tmp_path, model_init, monkeypatch):
