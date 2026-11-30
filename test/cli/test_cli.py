@@ -23,11 +23,7 @@ def test_version(monkeypatch, run_cli, tmp_path, metadata, commit):
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize('argv', [
-    ['--help'], ['-h'], ['help'], ['help', 'train'], ['help', '--help'],
-    ['--help', 'train'], ['-h', 'train'], ['train', '--help'], ['train', '-h'],
-    ['train', '--data', 'missing/*', '--help'],
-])
+@pytest.mark.parametrize('argv', [['--help'], ['-h'], ['help'], ['help', '--help']])
 def test_help_forms_need_no_setup(run_cli, tmp_path, manual, monkeypatch, forbid_call, argv):
     from tmt.runtime import checkpoint
 
@@ -44,17 +40,17 @@ def test_help_forms_need_no_setup(run_cli, tmp_path, manual, monkeypatch, forbid
         assert stdout == manual
     else:
         assert stderr == ''
-        topic = 'help' if argv[:2] == ['help', '--help'] else 'train'
-        section = manual.split(f'## {topic}\n', 1)[1].split('\n## ', 1)[0]
-        assert stdout == f'## {topic}\n{section.rstrip()}\n'
+        section = manual.split('## help\n', 1)[1].split('\n## ', 1)[0]
+        assert stdout == f'## help\n{section.rstrip()}\n'
     assert list(tmp_path.iterdir()) == []
 
 
-def test_manual_topics(run_cli, manual):
+def test_manual_topics(run_cli, tmp_path, manual, monkeypatch, forbid_call):
     from tmt.cli import cli, commands
+    from tmt.runtime import checkpoint
 
+    monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     assert cli.manual() == manual
-    assert run_cli('help') == (0, manual, '')
     for command in commands.COMMANDS:
         topic = command.name
         section = manual.split(f'## {topic}\n', 1)[1].split('\n## ', 1)[0]
@@ -63,6 +59,7 @@ def test_manual_topics(run_cli, manual):
         for argv in (['help', topic], ['--help', topic], ['-h', topic],
                      [topic, '--help'], [topic, '-h'], [topic, '--data', 'missing/*', '--help']):
             assert run_cli(*argv) == (0, expected, '')
+            assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize(('argv', 'expected'), [
@@ -94,30 +91,28 @@ def test_primary_seed_required_before_dispatch(run_cli, tmp_path, monkeypatch, f
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize(('argv', 'accepted'), [
-    ('--seed 1 --help', ('train', 'benchmark', 'generate', 'sweep')),
-    ('--seed 1 train', ('train', 'benchmark', 'generate', 'sweep')),
-    ('--data=train.bin train', ('train', 'evaluate', 'sweep')),
-    ('--resume train model', ('train',)),
-    ('--windows 2 evaluate model', ('evaluate',)),
-])
-def test_command_option_before_command(run_cli, tmp_path, argv, accepted):
+@pytest.mark.parametrize(('argv', 'code', 'accepted'), [
+    ('--seed 1 --help', 2, ('train', 'benchmark', 'generate', 'sweep')),
+    ('--seed 1 train', 2, ('train', 'benchmark', 'generate', 'sweep')),
+    ('--data=train.bin train', 2, ('train', 'evaluate', 'sweep')),
+    ('--resume train model', 2, ('train',)),
+    ('--windows 2 evaluate model', 2, ('evaluate',)),
+    ('--vers', 0, None),
+    ('--bogus train', 2, None),
+    ('-- train', 2, None),
+    ('unknown', 2, None),
+], ids = ['seed-help', 'seed-train', 'data', 'resume', 'windows',
+          'version-abbrev', 'unknown-option', 'delimiter', 'unknown-command'])
+def test_leading_options(run_cli, tmp_path, argv, code, accepted):
     args = shlex.split(argv)
-    code, stdout, stderr = run_cli(*args)
-    assert (code, stdout) == (2, '')
-    name = args[0].split('=')[0]
-    assert f"{name} must come after the command name, commands that accept it are: {', '.join(accepted)}" in stderr
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.parametrize(('argv', 'code'), [
-    (['--vers'], 0), (['--bogus', 'train'], 2), (['--', 'train'], 2),
-    (['unknown'], 2),
-])
-def test_other_leading_options_use_parser(run_cli, tmp_path, argv, code):
-    result = run_cli(*argv)
-    assert result[0] == code
-    assert 'must come after the command name' not in result[2]
+    actual_code, stdout, stderr = run_cli(*args)
+    assert actual_code == code
+    if accepted is None:
+        assert 'must come after the command name' not in stderr
+    else:
+        assert stdout == ''
+        name = args[0].split('=')[0]
+        assert f"{name} must come after the command name, commands that accept it are: {', '.join(accepted)}" in stderr
     assert list(tmp_path.iterdir()) == []
 
 
