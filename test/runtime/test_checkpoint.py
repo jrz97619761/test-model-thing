@@ -90,18 +90,28 @@ def test_config_reject_invalid(tmp_path, contents, message):
     ('opt', 'rate', float('inf'), 'finite'),
     ('opt', 'rate', float('-inf'), 'positive'),
     ('opt', 'lower', 120000, 'invalid learning rate bounds'),
+    ('modules', 'extra', 1, 'extra keys.*extra'),
+    ('dimensions', 'extra', 1, 'extra keys.*extra'),
+    ('opt', 'extra', 1, 'extra keys.*extra'),
+    ('custom', 'dim', 'override', 'custom model config attempts to override'),
+    ('custom', 'block', 'override', 'custom model config attempts to override'),
+    ('custom', 'temp', 'override', 'custom model config attempts to override'),
+    ('custom', 'lr', 'override', 'custom model config attempts to override'),
 ], ids = [
     'dim-bool', 'layers-float', 'spread-string', 'dim-zero', 'layers-negative', 'spread-zero',
     'unknown-block', 'unknown-loss', 'block-type', 'temp-type', 'temp-negative', 'temp-nan',
     'temp-inf', 'temp-negative-inf', 'lower-negative', 'upper-negative', 'rate-negative',
-    'rate-nan', 'rate-inf', 'rate-negative-inf', 'equal-bounds'
+    'rate-nan', 'rate-inf', 'rate-negative-inf', 'equal-bounds',
+    'extra-modules', 'extra-dimensions', 'extra-opt',
+    'custom-dim', 'custom-block', 'custom-temp', 'custom-lr'
 ])
-def test_config_rejects_invalid_values(tmp_path, group, key, value, message):
+def test_config_rejects_grouped_fields(tmp_path, group, key, value, message):
     data = group_config(DEFAULT_CONFIG)
-    target = data['hparams'] if group == 'hparams' else (
-        data['hparams']['opt'] if group == 'opt' else data['core'][group]
-    )
-    target[key] = value
+    groups = {
+        **data['core'], 'hparams': data['hparams'],
+        'opt': data['hparams']['opt'], 'custom': data['custom']
+    }
+    groups[group][key] = value
     path = tmp_path / 'model.json'
     path.write_text(json.dumps(data))
     with pytest.raises(ValidationError, match = message):
@@ -117,29 +127,6 @@ def test_config_accepts_zero_rate_and_temperature(tmp_path):
     config = load_config(path)
     assert config['temp'] == 0.0
     assert config['lr'] == (0, 1, 0.0)
-
-
-@pytest.mark.parametrize(('group', 'key'), [
-    ('modules', 'extra'), ('dimensions', 'extra'), ('opt', 'extra')
-])
-def test_config_rejects_extra_group_fields(tmp_path, group, key):
-    data = group_config(DEFAULT_CONFIG)
-    target = data['hparams']['opt'] if group == 'opt' else data['core'][group]
-    target[key] = 1
-    path = tmp_path / 'model.json'
-    path.write_text(json.dumps(data))
-    with pytest.raises(ValidationError, match = 'extra keys.*extra'):
-        load_config(path)
-
-
-@pytest.mark.parametrize('key', ['dim', 'block', 'temp', 'lr'])
-def test_config_rejects_custom_base_collision(tmp_path, key):
-    data = group_config(DEFAULT_CONFIG)
-    data['custom'][key] = 'override'
-    path = tmp_path / 'model.json'
-    path.write_text(json.dumps(data))
-    with pytest.raises(ValidationError, match = 'custom model config attempts to override'):
-        load_config(path)
 
 
 @pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11'])
