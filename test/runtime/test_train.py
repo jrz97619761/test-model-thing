@@ -81,7 +81,7 @@ def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settin
     assert final['model'] == checkpoint.group_config(model_settings)
     assert final['intervals'] == {'log': 3, 'save': 2, 'eval': 100, 'sample': 100}
     assert final['sampling'] == {'prompt': 'A', 'seed': 7, 'length': 2}
-    assert final['training'] == {'seed': 11, 'updates': 5, 'resume': False}
+    assert final['training'] == {'seed': 11, 'updates': 5, 'batch': 1, 'resume': False}
     assert final['data']['train']['files'] == [str((tmp_path / 'train.bin').resolve())]
     assert final['data']['eval']['files'] == [str((tmp_path / 'held.bin').resolve())]
     assert final['data']['eval']['max_bytes'] == 4
@@ -320,3 +320,48 @@ def test_loss_report_values(tmp_path, monkeypatch, model_settings, updates, inte
         assert row['elapsed'] == number * 2
         assert row['updates_per_sec'] == count / 2
         previous = end
+
+def test_batched_pass_interleaves_documents(tmp_path, monkeypatch, model_settings):
+    data = tmp_path / 'train'; data.mkdir()
+    for name, doc in (('a.bin', b'ABCD'), ('b.bin', b'EF'), ('c.bin', b'G')):
+        (data / name).write_bytes(doc)
+    held = tmp_path / 'held.bin'; held.write_bytes(b'WXYZ')
+    path = tmp_path / 'runs' / 'r' / 'model.safetensors'
+
+    training = runtime.TrainingRun(
+        path, str(data / '*'), str(held), model_settings, None, 11, 4,
+        (4, 10_000, 10_000, 10_000), ('A', 1, 4), max_bytes = 4, batch = 2
+    )
+    docs = [Path(name).read_bytes() for name in training.files.paths]
+
+    calls, resets = [], []
+    original_step, original_reset = training.model.batch_train_step, training.model.batch_reset
+    def step(currents, targets, weights, metrics = None):
+        result = original_step(currents, targets, weights, metrics)
+        calls.append((currents, targets, weights, result[1]))
+        return result
+    def reset(rows):
+        resets.append(list(rows))
+        original_reset(rows)
+    monkeypatch.setattr(training.model, 'batch_train_step', step)
+    monkeypatch.setattr(training.model, 'batch_reset', reset)
+    training.run()
+
+    streams = [[] for _ in range(2)]
+    for currents, targets, weights, _ in calls:
+        for row in range(2):
+            if weights[row]: streams[row].append((currents[row], targets[row]))
+    pairs = lambda doc: [(doc[i], doc[i + 1] if i + 1 < len(doc) else 256) for i in range(len(doc))]
+    assert sorted(streams) == sorted([pairs(docs[0]), pairs(docs[1]) + pairs(docs[2])]) or \
+        sorted(streams) == sorted([pairs(docs[0]) + pairs(docs[2]), pairs(docs[1])])
+    assert resets[0] == [0, 1] and sum(map(len, resets)) == 3
+    assert len(calls) == 4 and calls[-1][2] == [1.0, 0.0]
+
+    scored = [(t, n) for currents, targets, weights, nll in calls for t, w, n in zip(targets, weights, nll) if w and t != 256]
+    row, = rows(path.parent / 'manifest' / 'model' / 'loss.jsonl')
+    assert row['train_scored_bytes'] == len(scored) == 4
+    assert row['train_bpb'] == pytest.approx(sum(n for _, n in scored) / (math.log(2) * 4), rel = 1e-6)
+    assert manifest(training)['training'] == {'seed': 11, 'updates': 4, 'batch': 2, 'resume': False}
+
+    loaded, _ = checkpoint.load(path)
+    assert int(loaded.optimizer.opt.state['step'].item()) == 4

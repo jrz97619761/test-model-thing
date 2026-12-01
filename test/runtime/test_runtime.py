@@ -17,7 +17,7 @@ def test_run_manifest():
             'train': {'glob': 'data/train/**', 'files': []},
             'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024}
         },
-        'training': {'seed': 11, 'updates': 0, 'resume': False},
+        'training': {'seed': 11, 'updates': 0, 'batch': 1, 'resume': False},
         'intervals': {'log': 5, 'save': 10, 'eval': 15, 'sample': 20},
         'sampling': {'prompt': 'The ', 'seed': 11, 'length': 8},
         'progress': {'completed': 0, 'opt': {'initial': 0, 'current': 0}},
@@ -48,7 +48,7 @@ def test_sweep_manifest():
             'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024},
             'dev': {'glob': 'data/dev/**', 'files': [], 'max_bytes': 1024}
         },
-        'training': {'seed': 11, 'updates': 0},
+        'training': {'seed': 11, 'updates': 0, 'batch': 1},
         'intervals': {'log': 5, 'save': 10, 'eval': 15, 'sample': 20},
         'sampling': {'prompt': 'The ', 'seed': 11, 'length': 8},
         'progress': {'completed': 0, 'current': 0},

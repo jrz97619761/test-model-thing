@@ -122,7 +122,7 @@ def handle_train(args: argparse.Namespace, parser: argparse.ArgumentParser) -> N
         (args.log_interval, args.save_interval, args.eval_interval, args.sample_interval),
         (args.sample_prompt, args.sample_seed, args.sample_length),
 
-        args.resume, args.max_bytes, new
+        args.resume, args.max_bytes, new, args.batch
     ).run()
 
 def handle_evaluate(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
@@ -162,7 +162,7 @@ def handle_sweep(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
         args.name, args.seed, args.updates,
         
         (args.log_interval, args.save_interval, args.eval_interval, args.sample_interval),
-        (args.sample_prompt, args.sample_seed, args.sample_length), args.max_bytes
+        (args.sample_prompt, args.sample_seed, args.sample_length), args.max_bytes, args.batch
     )
 
 def handle_inspect(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:

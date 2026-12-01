@@ -117,6 +117,11 @@ TRAIN_BASE: Arguments = {
         'default': 10000,
         'help': 'target-token optimizer updates per run (default 10000)'
     },
+    '--batch': {
+        'type': int,
+        'default': 1,
+        'help': 'positive number of documents trained in parallel per update (default 1)'
+    },
     '--max-bytes': {
         'type': int,
         'default': 8192,

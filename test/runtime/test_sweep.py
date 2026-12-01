@@ -59,7 +59,8 @@ def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
     record = json.loads((output / 'sweep.json').read_text())
     assert record['grid'] == {'seed': [11, 22]}
     assert record['model'] == checkpoint.group_config(model_settings)
-    assert record['training'] == {'seed': 11, 'updates': 1}
+    assert record['training'] == {'seed': 11, 'updates': 1, 'batch': 1}
+    assert [row['training']['batch'] for row in rows] == [1, 1]
     assert record['progress'] == {'completed': 2, 'current': 2}
     assert record['run']['status'] == 'complete'
     assert record['run']['error'] is None
