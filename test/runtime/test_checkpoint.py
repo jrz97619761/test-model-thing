@@ -55,8 +55,12 @@ def test_config_save_load(tmp_path, custom):
     ({'core': {}}, 'grouped config -> core.*has missing keys'),
     ({'hparams': {'opt': {}}}, 'grouped config -> hparams.*has missing keys.*temp'),
     ({'core': []}, 'mapping should be of type'),
+    ({'custom': None}, 'custom'),
+    ({'custom': []}, 'custom'),
+    ({'custmo': {'example': 1}}, 'extra keys.*custmo'),
 ], ids = [
-    'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping'
+    'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping',
+    'custom-null', 'custom-list', 'misspelled-custom'
 ])
 def test_config_reject_invalid(tmp_path, contents, message):
     path: Path = tmp_path / 'model.json'
@@ -400,3 +404,36 @@ def test_checkpoint_load_compiled_rng(saved_checkpoint):
     mx.random.seed(817)
     checkpoint.load(path)
     assert draw().tolist() == expected
+
+@pytest.mark.parametrize(('key', 'match'), [
+    ('lower', 'invalid learning rate bounds'),
+    ('upper', "'lr upper' should be finite")
+], ids = ['lower', 'upper'])
+def test_config_rejects_overflowing_json_bound(tmp_path, key, match):
+    data = group_config(DEFAULT_CONFIG)
+    data['hparams']['opt'][key] = 'OVERFLOW'
+    path = tmp_path / 'model.json'
+    path.write_text(json.dumps(data).replace('"OVERFLOW"', '1e400'))
+    with pytest.raises(ValidationError, match = match):
+        load_config(path)
+
+def test_config_rejects_nonfinite_bound_in_checkpoint_metadata():
+    from tmt.runtime.checkpoint import validate_config
+
+    with pytest.raises(ValidationError, match = "'lr upper' should be finite"):
+        validate_config({**DEFAULT_CONFIG, 'lr': (40000, float('inf'), 0.0005)})
+
+@pytest.mark.parametrize('lr', [[1, 2], [1, 2, 0.001, 3]], ids = ['short', 'long'])
+def test_checkpoint_rejects_lr_length(saved_checkpoint, monkeypatch, forbid_call, lr):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    path, _, _, metadata = saved_checkpoint
+    config = json.loads(metadata['tmt'])
+    config['model']['lr'] = lr
+    raw = json.dumps({'__metadata__': {'tmt': json.dumps(config)}, 'dummy': {}}).encode()
+    path.write_bytes(len(raw).to_bytes(8, 'little') + raw)
+    monkeypatch.setattr(mx, 'load', forbid_call)
+    with pytest.raises(ValidationError, match = 'learning rate must have 3 entries'): checkpoint.load(path)
+    with pytest.raises(ValidationError, match = 'learning rate must have 3 entries'):
+        checkpoint.validate_config({**DEFAULT_CONFIG, 'lr': tuple(lr)})

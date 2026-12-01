@@ -130,6 +130,7 @@ def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Se
 def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int, ...] = ()) -> dict[str, Any]:
     validation.require(all(window > 0 for window in windows), 'bit-per-byte eval window <= 0')
 
+    documents = list(documents)
     encoded = [model.tokenizer.encode(document) for document in documents]
     targets = bpb_targets(model, documents, encoded)
     validation.require(targets, 'bit-per-byte eval requires at least 1 byte pair')

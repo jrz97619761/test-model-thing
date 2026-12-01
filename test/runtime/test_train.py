@@ -406,3 +406,50 @@ def test_batched_resume_resets_block_state(make_run):
     loaded, _ = checkpoint.load(resumed.checkpoint)
     assert int(loaded.optimizer.opt.state['step'].item()) == 4
     assert is_reset(loaded)
+
+def test_training_run_accepts_frozen_selection(tmp_path, model_settings):
+    train = tmp_path / 'data'
+    train.mkdir()
+    (train / 'a').write_bytes(b'abcd')
+    held = tmp_path / 'held.bin'
+    held.write_bytes(b'WXYZ')
+    frozen = checkpoint.ByteFiles(str(train / '*'))
+    (train / 'later').write_bytes(b'efgh')
+    run = runtime.TrainingRun(tmp_path / 'm' / 'model.safetensors', frozen, str(held), model_settings, None,
+                              11, 1, (1, 100, 100, 100), ('A', 7, 2), max_bytes = 4)
+    run.run()
+    assert manifest(run)['data']['train']['files'] == [str((train / 'a').resolve())]
+    assert frozen.paths == [str(train / 'a')]
+
+@pytest.mark.parametrize(('held', 'max_bytes', 'merges'), [
+    (b'x', 4, None), (b'WXYZ', 1, None), (b'ab', 4, [(97, 98)])
+], ids = ['one-byte', 'budget-cut', 'bpe-single-token'])
+def test_held_out_without_targets_rejected_before_updates(tmp_path, model_settings, monkeypatch, forbid_call, held, max_bytes, merges):
+    from tmt.model.model import Model
+
+    (tmp_path / 'train.bin').write_bytes(b'abcdef')
+    (tmp_path / 'held.bin').write_bytes(held)
+    monkeypatch.setattr(Model, 'train_step', forbid_call)
+    with pytest.raises(ValidationError, match = 'at least 1 byte pair'):
+        runtime.TrainingRun(
+            tmp_path / 'out' / 'model.safetensors', str(tmp_path / 'train.bin'), str(tmp_path / 'held.bin'),
+            model_settings, merges, 11, 1, (1, 100, 100, 100), ('A', 7, 2), False, max_bytes
+        )
+    assert not (tmp_path / 'out').exists()
+
+def test_failed_manifest_omits_unsaved_checkpoint(make_run, monkeypatch):
+    run = make_run(updates = 2)
+    def fail(*args, **kwargs): raise OSError('injected')
+    monkeypatch.setattr(run, 'single_pass', fail)
+    with pytest.raises(OSError): run.run()
+    assert manifest(run)['run']['checkpoint'] is None
+    assert not run.checkpoint.exists()
+
+@pytest.mark.parametrize('missing', blocks.BATCH_METHODS)
+def test_batched_run_rejects_partial_block(make_run, tmp_path, monkeypatch, missing):
+    methods = {name: (lambda self, *args, **kwargs: None) for name in blocks.BATCH_METHODS if name != missing}
+    partial = type('PartialBlock', (blocks.Block,), methods)
+    monkeypatch.setitem(blocks.BLOCKS, 'partial', partial)
+    with pytest.raises(ValidationError, match = 'block PartialBlock does not support batched training'):
+        make_run(batch = 2, settings = {'block': 'partial'})
+    assert not (tmp_path / 'run').exists()

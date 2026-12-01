@@ -7,7 +7,7 @@ Use `tmt help` for the whole manual and `tmt help COMMAND` for one command. The 
 - Pass data as a quoted glob so TMT expands it. Each nonempty file is one raw-byte document. Model state resets at document boundaries. Train, held-out evaluation, and sweep development data use separate globs.
 - Byte mode is the default. Token IDs 0 through 255 represent bytes. ID 256 marks stop and BPE merge IDs start at 257. A fresh train run can opt into BPE with `--bpe`. A resumed run reads its tokenizer from the checkpoint.
 - Commands that require `--seed` accept integers from 0 through `2**64 - 1`. Put command options after the command name.
-- A model JSON file has required `core.modules` (`block`, `loss`), `core.dimensions` (`dim`, `layers`, `spread`), `hparams.opt` (`lower`, `upper`, `rate`), and `hparams.temp`. Put extension settings in the optional `custom` object. The bundled block is `tmt0`, and the bundled losses are `tmt0` and `ceonly`. Use `tmt init` to see the default values.
+- A model JSON file has required `core.modules` (`block`, `loss`), `core.dimensions` (`dim`, `layers`, `spread`), `hparams.opt` (`lower`, `upper`, `rate`), and `hparams.temp`. Put extension settings in the optional `custom` object. TMT rejects any other top-level group. The bundled block is `tmt0`, and the bundled losses are `tmt0` and `ceonly`. Use `tmt init` to see the default values.
 - TMT writes version-2 Safetensors checkpoints with the resolved model config, tokenizer merges, model parameters, block state and traces, and optimizer state. Loading checks the metadata and tensor names, shapes, and dtypes. The checkpoint supplies the model and tokenizer settings for evaluation, generation, inspection, and resume.
 
 ## init
@@ -31,7 +31,7 @@ Convert a byte-level BPE merge source to a TMT JSON file with a nonempty `merges
 - `huggingface` reads a JSON object with `model.type` set to `BPE` and `model.merges` containing pairs. The converter rejects top-level `normalizer`, `pre_tokenizer`, and `added_tokens` keys.
 - `tiktoken` reads base64 token and integer rank pairs from a rank file. The file must include all 256 single bytes, and each additional token must resolve to one BPE merge.
 
-Pass the converted file to `tmt train --bpe PATH` when starting a fresh run.
+Pass the converted file to `tmt train --bpe PATH` when starting a fresh run. `--bpe` reads only a JSON object with a `merges` list, so other keys are rejected.
 
 ## train
 
@@ -39,7 +39,7 @@ Pass the converted file to `tmt train --bpe PATH` when starting a fresh run.
 tmt train [CHECKPOINT] --seed SEED [--run NAME] [--config PATH | --resume] [--bpe PATH] [TRAIN_OPTIONS]
 ```
 
-A fresh run reads `model.json` by default. Use `--config PATH` to select another grouped model config. Pass a new checkpoint path explicitly or let TMT create `runs/<run>/<name>.safetensors`. The default run directory name is a UTC timestamp. Use `--run NAME` to choose one relative directory name and `--name NAME` to change the generated checkpoint basename from `model`.
+A fresh run reads `model.json` by default. Use `--config PATH` to select another grouped model config. Pass a new checkpoint path explicitly or let TMT create `runs/<run>/<name>.safetensors`. The default run directory name is a UTC timestamp. Use `--run NAME` to choose one relative directory name and `--name NAME` to change the generated checkpoint basename from `model`. `--name` must be a plain file name with no path separators.
 
 Resume requires an explicit checkpoint and uses its model, tokenizer, runtime arrays, and optimizer state. Each invocation starts a new pass over the seeded training file order and adds `--updates` optimizer steps. The first training document resets block state and traces. A checkpoint carries no data cursor or RNG position. Resume excludes `--run`, `--config`, and `--bpe`. An explicit checkpoint path also excludes `--run` for fresh training.
 
@@ -49,7 +49,7 @@ Train and sweep share these options.
 | --- | --- | --- |
 | `--seed` | Required | Model initialization and seeded training file order. Resume uses the checkpoint weights. |
 | `--data` | `data/train/**` | Training document glob. |
-| `--eval-data` | `data/eval/**` | Required held-out document glob. Held-out scoring needs at least one next-token target within the byte budget. |
+| `--eval-data` | `data/eval/**` | Required held-out document glob. Held-out scoring needs at least one next-token target within the byte budget after tokenization. Training and sweeps check this before any update. |
 | `--updates` | `10000` | Positive number of target-token optimizer updates per run, including stop targets. |
 | `--batch` | `1` | Positive number of documents trained side by side in each update. |
 | `--max-bytes` | `8192` | Positive input-byte budget for held-out and sweep development evaluation. |
@@ -61,7 +61,7 @@ Train and sweep share these options.
 | `--sample-seed` | `11` | Seed for training samples. |
 | `--sample-length` | `256` | Positive maximum number of generated bytes in each sample. Stop can end the sample early. |
 
-With `--batch N` above 1, each update steps N document streams by one token and averages their objective, so an update covers up to N targets. A stream resets its block state and traces when it starts a document. Streams with no document left sit idle: their state resets every step and they do not count toward the loss. The per-stream state lives only in memory, so checkpoints keep the version-2 format. Each batched pass starts by resetting the single-stream block state, including after resuming a single-stream checkpoint, so every checkpoint it saves holds reset block state. Training samples and evaluation run on that reset single-stream state. A block or loss without batched support is rejected before the run writes any output. Block and output matmuls use float32. Batched tmt0 updates embedding-trace rows in float32. It stores them in float16 when `1 / (1 - sigmoid(decay))` is at most 64 for every channel, and in float32 otherwise. The default `spread` of 32 stays in float16, where a token repeated every step reads at most about 1.6% low. The check runs at the start of each batched pass, so decay that grows during a pass takes effect at the next pass. Gradients, parameters, and optimizer state use float32. Batched runs sum colliding gradient rows in GPU order, so repeated runs can differ in the last digits. Intervals and `--updates` still count updates, and `loss.jsonl` counts every scored target in `train_scored_bytes`.
+With `--batch N` above 1, each update steps N document streams by one token and averages their objective, so an update covers up to N targets. A stream resets its block state and traces when it starts a document. Streams with no document left sit idle: their state resets every step and they do not count toward the loss. The per-stream state lives only in memory, so checkpoints keep the version-2 format. Each batched pass starts by resetting the single-stream block state, including after resuming a single-stream checkpoint, so every checkpoint it saves holds reset block state. Training samples and evaluation run on that reset single-stream state. A block or loss without batched support is rejected before the run writes any output. Block and output matmuls use float32. Batched tmt0 updates embedding-trace rows in float32. It stores them in float16 when `1 / (1 - sigmoid(decay))` is at most 64 for every channel, and in float32 otherwise. The default `spread` of 32 stays in float16, where a token repeated every step reads at most about 1.6% low. The check runs at the start of each batched pass, so decay that grows during a pass takes effect at the next pass. Gradients, parameters, and optimizer state use float32. Batched runs sum colliding gradient rows in GPU order, so repeated runs can differ in the last digits. Intervals and `--updates` still count updates, and `train_scored_bytes` in `loss.jsonl` counts the bytes that non-stop targets represent, so a BPE target can count more than one.
 
 All intervals must be positive integers. A successful run saves a final checkpoint. Find the companion `manifest/<checkpoint-stem>/` next to the checkpoint. It contains `manifest.json`, `loss.jsonl`, `eval.jsonl`, and `samples.jsonl`. Generated sample files go under its `samples/` directory. Resume archives the prior manifest when present and appends to the JSONL logs.
 
@@ -75,7 +75,7 @@ tmt sweep GRID OUTPUT_DIR --seed SEED [--config PATH] [--dev-data GLOB] [TRAIN_O
 
 Supply a JSON object whose keys are model settings such as `dim`, `layers`, or `loss`. Each key maps to a nonempty array of candidate values. A `seed` axis overrides the required CLI seed for those candidates. TMT runs the Cartesian product sequentially in byte mode, starting each model from scratch. The default base config is `model.json`.
 
-Use the shared train options and provide separate development data with `--dev-data` (default `data/dev/**`). Each candidate trains on `--data`. TMT reports held-out BPB on `--eval-data` during the run and scores the finished candidate on `--dev-data`. `OUTPUT_DIR` must be new or empty. It receives a `sweep.json` manifest, a `results.jsonl` row per completed candidate, and directories such as `model_0001/`. Each result row's `eval` field contains the development score. `--name` changes the candidate prefix.
+Use the shared train options and provide separate development data with `--dev-data` (default `data/dev/**`). Each candidate trains on `--data`. TMT reports held-out BPB on `--eval-data` during the run and scores the finished candidate on `--dev-data`. `OUTPUT_DIR` must be new or empty. It receives a `sweep.json` manifest, a `results.jsonl` row per completed candidate, and directories such as `model_0001/`. Each result row's `eval` field contains the development score. `--name` changes the candidate prefix and must be a plain name with no path separators. Each candidate trains on the files matched when the sweep starts, as listed in `sweep.json`, even if `OUTPUT_DIR` lies under the data glob.
 
 ## evaluate
 
@@ -124,4 +124,4 @@ tmt --help
 tmt --version
 ```
 
-Use `tmt help` to print this manual, or add one command name to show its section. `tmt COMMAND --help` is another way to open the same section. `tmt --help` lists the top-level commands and `tmt --version` prints the installed package version.
+Use `tmt help` to print this manual, or add one command name to show its section. `tmt COMMAND --help` is another way to open the same section. `tmt --help` lists the top-level commands and `tmt --version` prints the installed package version. Arguments after a `--` terminator are positional, so a literal `--help` prompt is not a help request.

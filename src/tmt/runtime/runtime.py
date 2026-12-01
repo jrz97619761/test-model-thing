@@ -10,6 +10,7 @@ import tmt.util.validation as validation
 
 import mlx.core as mx
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -142,9 +143,15 @@ def run_manifest(
     }
 
 class TrainingRun:
+    @staticmethod
+    def select(data: validation.FilePath | checkpoint.ByteFiles) -> checkpoint.ByteFiles:
+        # a glob is expanded now; an already expanded selection is reused as is
+        if isinstance(data, (str, os.PathLike)): return checkpoint.ByteFiles(data)
+        return data.copy()
+
     def __init__(
             self,
-            path: validation.FilePath, data: validation.FilePath, eval_data: validation.FilePath,
+            path: validation.FilePath, data: validation.FilePath | checkpoint.ByteFiles, eval_data: validation.FilePath | checkpoint.ByteFiles,
             config: blocks.Config | None, merges: tokenizers.Merges | None, seed: int, updates: int,
             intervals: tuple[int, int, int, int], sampling: tuple[str, int, int],
             resume: bool = False, max_bytes: int = -1, new: bool = False, batch: int = 1
@@ -166,8 +173,8 @@ class TrainingRun:
 
         # file handling
 
-        self.files = checkpoint.ByteFiles(data).shuffle(self.seed)
-        self.eval_files = checkpoint.ByteFiles(eval_data).validate(self.max_bytes)
+        self.files = TrainingRun.select(data).shuffle(self.seed)
+        self.eval_files = TrainingRun.select(eval_data)
 
         if resume: self.model, self.config = checkpoint.load(self.path)
         else:
@@ -179,10 +186,12 @@ class TrainingRun:
                 self.model = model.Model(config, merges)
                 self.config = config
 
+        self.eval_files.validate(self.max_bytes, self.model.tokenizer)
+
         if self.batch > 1:
             for block in {type(block) for block in self.model.blocks}:
                 validation.require(
-                    block.batch_begin is not blocks.Block.batch_begin,
+                    all(getattr(block, name) is not getattr(blocks.Block, name) for name in blocks.BATCH_METHODS),
                     f'block {block.__name__} does not support batched training'
                 )
 
@@ -202,6 +211,7 @@ class TrainingRun:
         # progress
 
         self.completed = self.logged = self.evaluated = 0
+        self.saved = False
         self.initial_opt_step = self.opt_step
 
         self.loss = self.loss_sum = 0.0
@@ -300,6 +310,7 @@ class TrainingRun:
 
     def save(self) -> None:
         checkpoint.save(self.checkpoint, self.model, self.config, self.model.tokenizer.mergelist())
+        self.saved = True
 
         checkpoint.write_json(self.manifest_dir / 'manifest.json', run_manifest(
             self.config, self.files, self.eval_files,
@@ -475,7 +486,7 @@ class TrainingRun:
                     (self.sample_prompt, self.sample_seed, self.sample_length),
 
                     self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                    self.stamp[0], str(self.checkpoint.resolve()),
+                    self.stamp[0], str(self.checkpoint.resolve()) if self.resume or self.saved else None,
                     self.status, self.error_type, self.error_msg, self.batch
                 ))
 
@@ -525,7 +536,7 @@ def validate_grid(grid: Any, config: blocks.Config) -> None:
             if key == 'seed': validation.seed(value, 'sweep grid seed')
             else:
                 candidate = dict(config)
-                candidate[key] = value
+                candidate[key] = validation.tuplify(value)
                 checkpoint.validate_config(candidate)
 
 def sweep_manifest(
@@ -596,7 +607,7 @@ def sweep_candidate(index: int, seed: int, keys: list[str], values: tuple[Any, .
     run_seed = overrides.pop('seed', seed)
 
     run_config = dict(config)
-    run_config.update(overrides)
+    run_config.update({key: validation.tuplify(value) for key, value in overrides.items()})
 
     return (index, run_seed, run_config)
 
@@ -617,7 +628,7 @@ def sweep_run(
     checkpoint_dir = run_path / f'{name}_{candidate[0]:04d}.safetensors'
 
     model = TrainingRun(
-        checkpoint_dir, data.pattern, eval_data.pattern,
+        checkpoint_dir, data, eval_data,
         candidate[2], None, candidate[1],
         updates, intervals, sampling, False, max_bytes, batch = batch
     ).run()
@@ -660,6 +671,7 @@ def sweep(
     max_bytes: int = -1, batch: int = 1
 ) -> dict[str, Any]:    
     TrainingRun.validate(seed, updates, intervals, sampling, batch)
+    validation.file_name(name)
     config = checkpoint.load_config(config_path)
 
     grid = checkpoint.read_json(grid_path)

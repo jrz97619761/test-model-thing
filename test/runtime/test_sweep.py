@@ -26,7 +26,8 @@ def run_sweep(paths, grid, config, output, seed = 11):
 
 @pytest.mark.parametrize('grid', [[], {'seed': []}, {'seed': [-1]},
                                  {'seed': [2 ** 64]}, {'tokenizer': [None]},
-                                 {'dim': [0]}, {'block': ['missing']}, {'dim': 4}])
+                                 {'dim': [0]}, {'block': ['missing']}, {'dim': 4},
+                                 {'lr': [[1, 2]]}, {'lr': [[1, 2, 0.1, 3]]}, {'lr': [5]}])
 def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid):
     paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
@@ -103,3 +104,53 @@ def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeyp
     with pytest.raises(ValidationError, match = 'not empty'):
         run_sweep(paths, grid, config, output)
     assert (output / 'results.jsonl').read_bytes() == rows
+
+@pytest.mark.parametrize('name', ['', '.', '..', 'ABS', 'nested/x', 'nested\\x'],
+                         ids = ['empty', 'dot', 'dotdot', 'absolute', 'slash', 'backslash'])
+def test_sweep_rejects_path_names_before_output(tmp_path, model_settings, name):
+    paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11]})
+    old = tmp_path / 'outside_0001.safetensors'
+    old.write_bytes(b'old data')
+    name = str(tmp_path / 'outside') if name == 'ABS' else name
+    with pytest.raises(ValidationError, match = 'valid file or folder name'):
+        runtime.sweep(*(str(path) for path in paths), grid, config, tmp_path / 'out',
+                      name, 11, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
+    assert not (tmp_path / 'out').exists()
+    assert old.read_bytes() == b'old data'
+
+def test_sweep_candidates_use_frozen_selection(tmp_path, model_settings):
+    data = tmp_path / 'data'
+    data.mkdir()
+    (data / 'a').write_bytes(b'abcd')
+    (tmp_path / 'grid.json').write_text(json.dumps({'seed': [11, 22]}))
+    (tmp_path / 'model.json').write_text(json.dumps(checkpoint.group_config(model_settings)))
+    held = tmp_path / 'held.bin'
+    held.write_bytes(b'abcd')
+    out = data / 'out'
+    runtime.sweep(str(data / '**'), str(held), str(held), tmp_path / 'grid.json', tmp_path / 'model.json',
+                  out, 'run', 11, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
+    record = json.loads((out / 'sweep.json').read_text())['data']['train']['files']
+    assert record == [str((data / 'a').resolve())] or str((data / 'a').resolve()) in record
+    assert not any('out' in Path(f).relative_to(data.resolve()).parts for f in record if Path(f).is_file())
+    for index in (1, 2):
+        run = json.loads((out / f'run_{index:04d}/manifest/run_{index:04d}/manifest.json').read_text())
+        assert sorted(run['data']['train']['files']) == sorted(record)
+
+@pytest.mark.parametrize('target', ['eval', 'dev'])
+def test_sweep_rejects_held_out_without_targets_before_output(tmp_path, model_settings, target):
+    paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11]})
+    paths[('train', 'eval', 'dev').index(target)].write_bytes(b'x')
+    with pytest.raises(ValidationError, match = 'at least 1 byte pair'):
+        run_sweep(paths, grid, config, tmp_path / 'out')
+    assert not (tmp_path / 'out').exists()
+
+def test_sweep_trains_with_lr_axis(tmp_path, model_settings):
+    paths, grid, config = setup_sweep(tmp_path, model_settings, {'lr': [[10, 20, 0.001]]})
+    runtime.validate_grid({'lr': [[10, 20, 0.001]]}, model_settings)
+    output = tmp_path / 'out'
+    run_sweep(paths, grid, config, output)
+    row = json.loads((output / 'results.jsonl').read_text().splitlines()[0])
+    assert row['model']['hparams']['opt'] == {'lower': 10, 'upper': 20, 'rate': 0.001}
+    _, saved = checkpoint.load(next(output.rglob('*.safetensors')))
+    assert saved['lr'] == (10, 20, 0.001)
+    assert json.loads((output / 'sweep.json').read_text())['grid'] == {'lr': [[10, 20, 0.001]]}

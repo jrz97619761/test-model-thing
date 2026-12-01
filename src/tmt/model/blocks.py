@@ -27,6 +27,11 @@ type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
 
 # base classes
 
+# batch methods a block must override to support batched training (batch_end is optional)
+BATCH_METHODS = (
+    'batch_begin', 'batch_reset', 'batch_probe', 'batch_call', 'batch_grads', 'batch_commit', 'batch_fields'
+)
+
 class Block(nn.Module):
     def __init__(self, config: Config, aux: Config) -> None:
         super().__init__()

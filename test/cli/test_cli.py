@@ -143,3 +143,16 @@ def test_interrupt_wrapper(monkeypatch, capsys):
         cli.main(['train'])
     sys.excepthook(KeyboardInterrupt, KeyboardInterrupt(), None)
     assert capsys.readouterr().err == 'tmt: interrupted\n'
+
+@pytest.mark.parametrize('prompt', ['--help', '-h'])
+def test_help_flag_after_terminator_is_a_prompt(run_cli, tmp_path, prompt):
+    code, stdout, stderr = run_cli(
+        'generate', '--seed', '1', '--temperature', '1', 'missing.safetensors', 'out.bin', '--', prompt
+    )
+    assert code == 1
+    assert '## generate' not in stdout and 'error' in stderr
+    assert not (tmp_path / 'out.bin').exists()
+
+def test_help_before_terminator_still_routes(run_cli, manual):
+    code, stdout, _ = run_cli('generate', '--help', '--', 'x')
+    assert code == 0 and stdout.startswith('## generate')

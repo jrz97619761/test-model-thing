@@ -109,7 +109,7 @@ TRAIN_BASE: Arguments = {
 
     '--name': {
         'default': 'model',
-        'help': 'safetensors file name (default model)'
+        'help': 'safetensors file name without path separators (default model)'
     },
 
     '--updates': {

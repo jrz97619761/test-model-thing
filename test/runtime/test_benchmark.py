@@ -240,3 +240,10 @@ def test_benchmark_validates_before_freeze(tmp_path, seed, epochs, split, messag
 
     with pytest.raises(ValidationError, match=message):
         benchmark(SimpleNamespace(freeze=forbid_call), tmp_path / 'missing.tsv', seed, epochs, split)
+
+def test_bpb_accepts_one_shot_iterator(evaluation_model):
+    from tmt.runtime.benchmark import bpb_score
+
+    listed = bpb_score(evaluation_model(uniform = True), [b'ab', b'cd'])
+    streamed = bpb_score(evaluation_model(uniform = True), iter([b'ab', b'cd']))
+    assert streamed == listed and streamed['inputs'] == 4 and streamed['full']['targets'] == 2
