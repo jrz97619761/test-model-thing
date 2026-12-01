@@ -2,7 +2,6 @@ import json
 
 import pytest
 
-
 # invocation
 
 @pytest.fixture
@@ -22,7 +21,6 @@ def run_cli(tmp_path, monkeypatch, capsys):
 
     return run
 
-
 # workspace
 
 @pytest.fixture
@@ -34,7 +32,6 @@ def workspace(tmp_path, model_settings):
     for name, data in (('train', b'abcd'), ('eval', b'efgh'), ('dev', b'ijkl')):
         (tmp_path / f'{name}.bin').write_bytes(data)
     return tmp_path
-
 
 @pytest.fixture
 def saved_model(workspace, model_init):

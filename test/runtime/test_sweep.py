@@ -10,7 +10,6 @@ import pytest
 from tmt.runtime import checkpoint, runtime
 from tmt.util.validation import ValidationError
 
-
 def setup_sweep(tmp_path, model_settings, grid):
     config = tmp_path / 'model.json'
     config.write_text(json.dumps(checkpoint.group_config(model_settings)))
@@ -21,11 +20,9 @@ def setup_sweep(tmp_path, model_settings, grid):
         path.write_bytes(b'abcd')
     return paths, grid_path, config
 
-
 def run_sweep(paths, grid, config, output, seed = 11):
     return runtime.sweep(*(str(path) for path in paths), grid, config, output,
                          'run', seed, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
-
 
 @pytest.mark.parametrize('grid', [[], {'seed': []}, {'seed': [-1]},
                                  {'seed': [2 ** 64]}, {'tokenizer': [None]},
@@ -37,14 +34,12 @@ def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, m
         run_sweep(paths, grid_path, config, tmp_path / 'out')
     assert not (tmp_path / 'out').exists()
 
-
 @pytest.mark.parametrize('seed', [-1, 2 ** 64])
 def test_sweep_invalid_seed_precedes_file_access(tmp_path, monkeypatch, forbid_call, seed):
     monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
     with pytest.raises(ValidationError):
         run_sweep(['missing'] * 3, 'missing', 'missing', tmp_path / 'out', seed)
     assert not (tmp_path / 'out').exists()
-
 
 @pytest.mark.parametrize('index', [1, 2])
 def test_sweep_missing_held_out_data_precedes_output(tmp_path, model_settings, index):
@@ -53,7 +48,6 @@ def test_sweep_missing_held_out_data_precedes_output(tmp_path, model_settings, i
     with pytest.raises(ValidationError):
         run_sweep(paths, grid, config, tmp_path / 'out')
     assert not (tmp_path / 'out').exists()
-
 
 def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
     paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11, 22]})
@@ -84,7 +78,6 @@ def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
         manifest = json.loads((folder / 'manifest.json').read_text())
         assert manifest['run']['status'] == 'complete'
         assert manifest['training']['seed'] == row['training']['seed']
-
 
 @pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
 def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch, error, status):

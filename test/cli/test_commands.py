@@ -3,7 +3,6 @@ import shlex
 
 import pytest
 
-
 @pytest.mark.parametrize(('argv', 'expected'), [
     ('init', {'output': None}),
     ('tokenizer-convert tiktoken source output', {'format': 'tiktoken', 'input': 'source', 'output': 'output'}),
@@ -21,7 +20,6 @@ def test_parser_command_defaults(argv, expected):
     args = vars(cli.setup().parse_args(shlex.split(argv)))
     assert args['command'] == shlex.split(argv)[0]
     assert {name: args[name] for name in expected} == expected
-
 
 @pytest.mark.parametrize('argv', [['train'], ['sweep', 'grid.json', 'output']], ids=['train', 'sweep'])
 def test_shared_training_arguments(argv):
@@ -45,7 +43,6 @@ def test_shared_training_arguments(argv):
         'sample_seed': 33, 'sample_length': 4,
     }
     assert {key: args[key] for key in overrides} == overrides
-
 
 def test_every_command_has_handler_and_manual_section():
     from tmt.cli import cli, commands

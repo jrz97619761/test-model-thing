@@ -7,7 +7,6 @@ import pytest
 
 from tmt.runtime import benchmark, checkpoint
 
-
 @pytest.mark.parametrize('use_bpe', [False, True], ids = ['byte', 'bpe'])
 def test_train_resume_workflow(workspace, run_cli, use_bpe):
     document = b'ABABC'
@@ -53,13 +52,11 @@ def test_train_resume_workflow(workspace, run_cli, use_bpe):
     run('generate', str(saved), 'sample.bin', 'AB', '--seed', '11', '--steps', '3', '--temperature', '0.75')
     assert len((workspace / 'sample.bin').read_bytes()) <= 3
 
-
 @pytest.fixture
 def benchmark_args(saved_model, monkeypatch):
     monkeypatch.setattr(benchmark, 'BPB_SENTENCES', (b'ABC', ))
     monkeypatch.setattr(benchmark, 'BPB_WINDOWS', (1, ))
     return ('benchmark', str(saved_model), 'benchmark.json', '--seed', '11')
-
 
 def test_benchmark_workflow(workspace, run_cli, benchmark_args):
     (workspace / 'cola.tsv').write_text('toy\t1\t\tWe run.\ntoy\t0\t\tRuns we.\n')
@@ -72,7 +69,6 @@ def test_benchmark_workflow(workspace, run_cli, benchmark_args):
     for part in ('train', 'held'):
         assert sum(epoch[part][name] for name in ('tp', 'tn', 'fp', 'fn')) == 1
 
-
 def test_module_help(tmp_path):
     result = subprocess.run(
         [sys.executable, '-m', 'tmt', 'help', 'train'], cwd = tmp_path,
@@ -81,7 +77,6 @@ def test_module_help(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stdout.startswith('## train\n')
     assert list(tmp_path.iterdir()) == []
-
 
 @pytest.mark.parametrize('name', ['SIGINT', 'SIGTERM'])
 @pytest.mark.parametrize('entry', ['module', 'main'])
@@ -130,7 +125,6 @@ else:
     expected.train_step((65, 66, False))
     assert model_snapshot(loaded) == model_snapshot(expected)
 
-
 def test_benchmark_rejects_bad_cola_without_output(workspace, run_cli, benchmark_args):
     (workspace / 'bad.tsv').write_text('toy\t2\t\tWe run.\n')
     code, _, stderr = run_cli(*benchmark_args, '--cola-data', 'bad.tsv')
@@ -138,7 +132,6 @@ def test_benchmark_rejects_bad_cola_without_output(workspace, run_cli, benchmark
     assert 'CoLA row 1 has invalid label' in stderr
     assert 'Traceback' not in stderr
     assert not (workspace / 'benchmark.json').exists()
-
 
 def test_module_benchmark_interrupt(tmp_path):
     script = '''

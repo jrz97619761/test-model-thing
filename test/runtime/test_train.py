@@ -1,19 +1,19 @@
 import json
+import math
 import random
 import signal
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from tmt.runtime import checkpoint, runtime
 from tmt.util.validation import ValidationError
 
-
 def rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
-
 
 @pytest.fixture
 def make_run(tmp_path, model_settings):
@@ -31,10 +31,8 @@ def make_run(tmp_path, model_settings):
 
     return create
 
-
 def manifest(run):
     return json.loads((run.manifest_dir / 'manifest.json').read_text())
-
 
 def train_inputs(run, monkeypatch):
     inputs_seen = []
@@ -49,7 +47,6 @@ def train_inputs(run, monkeypatch):
         run.run()
 
     return inputs_seen
-
 
 def test_byte_pairs_resume_and_archives(make_run, monkeypatch, model_snapshot):
     first = make_run(data = bytes((0, 255, 65, 10)), updates = 4)
@@ -67,7 +64,6 @@ def test_byte_pairs_resume_and_archives(make_run, monkeypatch, model_snapshot):
     assert [json.loads(p.read_text()) for p in resumed.manifest_dir.glob('manifest_old_*.json')] == [prior]
     assert rows(resumed.manifest_dir / 'loss.jsonl')[:len(prior_rows)] == prior_rows
     assert manifest(resumed)['progress'] == {'completed': 2, 'opt': {'initial': 4, 'current': 6}}
-
 
 def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settings):
     run = make_run(updates = 5, intervals = (3, 2, 100, 100))
@@ -93,7 +89,6 @@ def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settin
     assert final['run']['checkpoint'] == str(run.checkpoint.resolve())
     assert final['run']['error'] is None and run.checkpoint.is_file()
 
-
 def test_resume_order_uses_local_seed(make_run, tmp_path):
     run = make_run(updates = 1)
     run.run()
@@ -114,7 +109,6 @@ def test_resume_order_uses_local_seed(make_run, tmp_path):
     finally:
         random.setstate(state)
 
-
 def test_worker_thread_does_not_register_signals(make_run, monkeypatch):
     run = make_run(updates = 1)
     def forbidden(*args): pytest.fail('worker registered signal handler')
@@ -122,7 +116,6 @@ def test_worker_thread_does_not_register_signals(make_run, monkeypatch):
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(run.run).result(timeout=30)
     assert run.opt_step == 1
-
 
 @pytest.mark.parametrize(('error', 'resume'), [(OSError, False), (KeyboardInterrupt, True)], ids=['failure', 'interrupt'])
 def test_failed_run_finalizes_progress(make_run, monkeypatch, error, resume):
@@ -151,7 +144,6 @@ def test_failed_run_finalizes_progress(make_run, monkeypatch, error, resume):
     if resume: assert run.checkpoint.read_bytes() == saved
     else: assert not run.checkpoint.exists()
 
-
 def test_empty_and_one_byte_documents(make_run, tmp_path, monkeypatch):
     empty = make_run(data = b'', updates = 1)
     with pytest.raises(ValidationError, match='failed to locate valid training targets'): empty.run()
@@ -162,7 +154,6 @@ def test_empty_and_one_byte_documents(make_run, tmp_path, monkeypatch):
     single = make_run(name = 'single', updates = 1)
     assert train_inputs(single, monkeypatch) == [(120, 256, True)]
     assert single.opt_step == 1
-
 
 def test_actions_follow_each_update(make_run, monkeypatch):
     run = make_run(updates = 2, intervals = (1, 1, 1, 1))
@@ -178,7 +169,6 @@ def test_actions_follow_each_update(make_run, monkeypatch):
         assert {(name, completed, opt) for name, completed, opt in events if completed == step} >= {
             (name, step, step) for name in ('report_loss', 'report_eval', 'report_sample', 'save')}
     assert max(i for i, e in enumerate(events) if e[1] == 1) < min(i for i, e in enumerate(events) if e[1] == 2)
-
 
 def test_sampling_and_evaluation_schedule_preserve_training(make_run, model_snapshot):
     monitored = make_run(updates = 3, intervals = (10, 100, 2, 2))
@@ -198,7 +188,6 @@ def test_sampling_and_evaluation_schedule_preserve_training(make_run, model_snap
     assert [(r['completed'], r['opt_step']) for r in rows(resumed.manifest_dir / 'samples.jsonl')] == [(2, 2), (1, 4)]
     assert [r['completed'] for r in rows(resumed.manifest_dir / 'eval.jsonl')] == [2, 3, 1]
 
-
 @pytest.mark.parametrize(('seed', 'updates', 'intervals', 'sampling'), [
     (-1, 1, (1, 1, 1, 1), ('A', 7, 1)),
     (2**64, 1, (1, 1, 1, 1), ('A', 7, 1)),
@@ -214,3 +203,120 @@ def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call
         runtime.TrainingRun(tmp_path / 'model.safetensors', 'missing', 'missing', None, None,
                             seed, updates, intervals, sampling)
     assert not list(tmp_path.iterdir())
+
+@pytest.mark.parametrize('resume', [False, True], ids = ['fresh', 'resume'])
+@pytest.mark.parametrize('phase', ['update', 'sample', 'eval', 'save'])
+def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, model_settings, model_snapshot, resume, phase):
+    train = tmp_path / 'train.bin'
+    held = tmp_path / 'eval.bin'
+    train.write_bytes(b'ABC')
+    held.write_bytes(b'ABC')
+    saved = tmp_path / 'model.safetensors'
+    expected = model_init()
+    if resume:
+        expected.train_step((65, 66, False))
+        checkpoint.save(saved, expected, expected.config, None)
+        expected.reset()
+    expected.train_step((65, 66, False))
+
+    intervals = (5, 1 if phase == 'save' else 5, 1 if phase == 'eval' else 5, 1 if phase == 'sample' else 5)
+    training = runtime.TrainingRun(
+        saved, str(train), str(held), None if resume else model_settings, None, 11, 3,
+        intervals, ('A', 11, 1), resume = resume, max_bytes = 8
+    )
+    target, name = {
+        'update': (training.model, 'train_step'), 'sample': (training, 'report_sample'),
+        'eval': (training, 'report_eval'), 'save': (training, 'save')
+    }[phase]
+    original = getattr(target, name)
+    interrupted = False
+
+    def trigger(*args, **kwargs):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            signal.raise_signal(signal.SIGINT)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, trigger)
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    with pytest.raises(KeyboardInterrupt): training.run()
+    assert interrupted
+    assert all(signal.getsignal(sig) is handler for sig, handler in handlers.items())
+
+    manifest = json.loads((tmp_path / 'manifest/model/manifest.json').read_text())
+    assert manifest['run']['status'] == 'interrupted'
+    step = 2 if resume else 1
+    assert manifest['progress'] == {'completed': 1, 'opt': {'initial': step - 1, 'current': step}}
+    losses = [json.loads(line) for line in (tmp_path / 'manifest/model/loss.jsonl').read_text().splitlines()]
+    assert [row['opt_step'] for row in losses] == [step]
+    loaded, _ = checkpoint.load(saved)
+    assert model_snapshot(loaded) == model_snapshot(expected)
+
+@pytest.mark.parametrize(('docs', 'merges', 'updates', 'scored_bytes', 'targets'), [
+    ([b'ABCD', b'EFG'], None, 7, 5, None),
+    ([b'ABABC'], [[65, 66]], 3, 3, [257, 67, 256]),
+], ids = ['byte', 'bpe'])
+def test_train_bpb(tmp_path, monkeypatch, model_settings, docs, merges, updates, scored_bytes, targets):
+    data = tmp_path / 'train'; data.mkdir()
+    for i, doc in enumerate(docs): (data / f'{i:03d}.bin').write_bytes(doc)
+    held = tmp_path / 'eval'; held.mkdir(); (held / 'a.bin').write_bytes(b'ABC')
+    path = tmp_path / 'runs' / 'r' / 'model.safetensors'
+
+    training = runtime.TrainingRun(
+        path, str(data / '*'), str(held / '*'), model_settings, merges, 11, updates,
+        (updates, 10_000, 10_000, 10_000), ('A', 1, 4), max_bytes = 64
+    )
+
+    calls = []
+    original = training.model.train_step
+    def spy(inputs, metrics = None):
+        result = original(inputs, metrics)
+        calls.append((inputs[1], dict(metrics)))
+        return result
+
+    monkeypatch.setattr(training.model, 'train_step', spy)
+    training.run()
+
+    rows = [json.loads(row) for row in (path.parent / 'manifest' / 'model' / 'loss.jsonl').read_text().splitlines()]
+    if targets is not None: assert [t for t, _ in calls] == targets
+    assert len(rows) == 1
+    assert rows[0]['train_scored_bytes'] == scored_bytes
+    assert rows[0]['train_bpb'] == pytest.approx(
+        sum(c['crossentropy'] for t, c in calls if t != 256) / (math.log(2) * scored_bytes), rel = 1e-12
+    )
+
+@pytest.mark.parametrize(('updates', 'interval', 'ends'), [
+    (1, 2, [1]), (2, 2, [2]), (5, 2, [2, 4, 5]),
+], ids=['partial', 'exact', 'multiple'])
+def test_loss_report_values(tmp_path, monkeypatch, model_settings, updates, interval, ends):
+    data = tmp_path / 'train.bin'; data.write_bytes(b'abcdef')
+    held = tmp_path / 'held.bin'; held.write_bytes(b'WXYZ')
+    run = runtime.TrainingRun(tmp_path / 'model.safetensors', str(data), str(held), model_settings, None,
+                      11, updates, (interval, 100, 100, 100), ('A', 7, 1), max_bytes=4)
+    losses, components = [], []
+    original = run.model.train_step
+    def capture(inputs, metrics=None):
+        result = original(inputs, metrics)
+        losses.append(float(result[0].item()))
+        components.append(dict(metrics))
+        return result
+    monkeypatch.setattr(run.model, 'train_step', capture)
+    ticks = iter(range(2, 2 * len(ends) + 1, 2))
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(perf_counter=lambda: next(ticks)))
+    run.start = run.last_report = 0
+    run.run()
+    records = [json.loads(line) for line in (run.manifest_dir / 'loss.jsonl').read_text().splitlines()]
+    assert [r['completed'] for r in records] == ends
+    previous = 0
+    for number, row in enumerate(records, 1):
+        end = row['completed']; count = end - previous
+        assert row['opt_step'] == end and row['interval'] == count
+        assert row['loss'] == pytest.approx(losses[end - 1])
+        assert row['loss_mean'] == pytest.approx(sum(losses[previous:end]) / count)
+        assert set(row['loss_components']) == set(components[0])
+        for name, value in row['loss_components'].items():
+            assert value == pytest.approx(sum(c[name] for c in components[previous:end]) / count)
+        assert row['elapsed'] == number * 2
+        assert row['updates_per_sec'] == count / 2
+        previous = end

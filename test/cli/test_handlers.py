@@ -4,8 +4,7 @@ from pathlib import Path
 
 import pytest
 
-
-def test_init_templates_and_examples(tmp_path, run_cli):
+def test_init_templates(tmp_path, run_cli):
     from tmt.runtime import checkpoint
 
     code, _, stderr = run_cli('init')
@@ -27,14 +26,6 @@ def test_init_templates_and_examples(tmp_path, run_cli):
     assert json.loads((tmp_path / 'custom/model.json').read_text()) == model
     assert list((tmp_path / 'custom').iterdir()) == [tmp_path / 'custom/model.json']
 
-    examples = Path(__file__).resolve().parents[2] / 'examples'
-    tiny = checkpoint.load_config(examples / 'tiny-model.json')
-    assert (tiny['dim'], tiny['layers'], tiny['spread']) == (4, 1, 4)
-    grid = checkpoint.read_json(examples / 'tiny-grid.json')
-    from tmt.runtime.runtime import validate_grid
-    validate_grid(grid, tiny)
-
-
 @pytest.mark.parametrize('args', [('init',), ('init', '--output', 'model.json')])
 def test_init_preserves_existing_files(tmp_path, run_cli, args):
     (tmp_path / 'model.json').write_bytes(b'existing')
@@ -44,7 +35,6 @@ def test_init_preserves_existing_files(tmp_path, run_cli, args):
     assert (tmp_path / 'model.json').read_bytes() == b'existing'
     assert set(tmp_path.iterdir()) == {tmp_path / 'model.json'}
 
-
 def test_init_conflict_after_first_template_preserves_conflicting_file(tmp_path, run_cli):
     (tmp_path / 'grid.json').write_bytes(b'existing')
     code, _, _ = run_cli('init')
@@ -52,7 +42,6 @@ def test_init_conflict_after_first_template_preserves_conflicting_file(tmp_path,
     assert (tmp_path / 'grid.json').read_bytes() == b'existing'
     assert (tmp_path / 'model.json').is_file()
     assert not (tmp_path / 'run.example.json').exists()
-
 
 @pytest.mark.parametrize('format', ['huggingface', 'tiktoken'])
 def test_tokenizer_convert_and_exclusive_output(tmp_path, run_cli, format):
@@ -72,7 +61,6 @@ def test_tokenizer_convert_and_exclusive_output(tmp_path, run_cli, format):
     assert code == 1 and 'exist' in stderr.lower()
     assert output.read_bytes() == before
 
-
 @pytest.mark.parametrize(('format', 'contents'), [
     ('huggingface', '{"model": {"type": "WordPiece", "merges": ["a b"]}}'),
     ('huggingface', '{"model": {"type": "BPE", "merges": []}}'),
@@ -83,7 +71,6 @@ def test_tokenizer_convert_rejects_invalid_source(tmp_path, run_cli, format, con
     code, _, _ = run_cli('tokenizer-convert', format, 'bad', 'out.json')
     assert code in (1, 2)
     assert not (tmp_path / 'out.json').exists()
-
 
 @pytest.mark.parametrize('args', [
     ('model.safetensors', '--run', 'name'),
@@ -98,13 +85,11 @@ def test_train_argument_conflicts(workspace, run_cli, args):
     assert code == 2
     assert {p: p.read_bytes() for p in workspace.rglob('*') if p.is_file()} == before
 
-
 @pytest.mark.parametrize('name', ['', '.', '..', '/absolute', 'nested/name', 'nested\\name'])
 def test_train_rejects_invalid_run_name(workspace, run_cli, name):
     code, _, stderr = run_cli('train', '--seed', '11', '--data', 'train.bin', '--run', name)
     assert code == 1 and 'valid file or folder name' in stderr
     assert not (workspace / 'runs').exists()
-
 
 @pytest.mark.parametrize(('option', 'value', 'fragment'), [
     ('--seed', '-1', 'seed'), ('--seed', str(2**64), 'seed'),
@@ -122,7 +107,6 @@ def test_train_invalid_values_before_model(workspace, run_cli, monkeypatch, forb
     assert code == 1 and fragment in stderr
     assert not (workspace / 'runs').exists()
 
-
 def test_fresh_train_preserves_existing_checkpoint(workspace, run_cli, monkeypatch, forbid_call):
     from tmt.cli import handlers
     path = workspace / 'existing.safetensors'
@@ -132,7 +116,6 @@ def test_fresh_train_preserves_existing_checkpoint(workspace, run_cli, monkeypat
     assert code == 1 and 'exists' in stderr
     assert path.read_bytes() == b'original checkpoint'
     assert not (workspace / 'manifest').exists()
-
 
 @pytest.mark.parametrize('which', ['train', 'eval'])
 def test_train_input_failure_then_retry(workspace, run_cli, which):
@@ -148,7 +131,6 @@ def test_train_input_failure_then_retry(workspace, run_cli, which):
     manifest = json.loads((root / 'manifest/model/manifest.json').read_text())
     assert manifest['run']['status'] == 'complete'
     assert manifest['progress']['completed'] == 1
-
 
 @pytest.mark.parametrize(('extra', 'expected', 'new'), [
     (('--run', 'named'), Path('runs/named/model.safetensors'), True),
@@ -173,7 +155,6 @@ def test_train_dispatch_paths(workspace, run_cli, monkeypatch, extra, expected, 
     assert args[5:7] == (13, 2)
     assert args[-3:] == (False, 8192, new)
 
-
 def test_inspect_checkpoint_and_manifest(workspace, saved_model, run_cli):
     from tmt.runtime.checkpoint import group_config, load
     code, stdout, stderr = run_cli('inspect', str(saved_model))
@@ -189,7 +170,6 @@ def test_inspect_checkpoint_and_manifest(workspace, saved_model, run_cli):
     assert code == 0, stderr
     assert json.loads(stdout)['run'] == {'status': 'complete', 'seed': 17, 'completed': 23}
 
-
 @pytest.mark.parametrize('record', ['{', '[]', '{}', '{"run": {}, "training": [], "progress": {}}'])
 def test_inspect_rejects_invalid_manifest(workspace, saved_model, run_cli, record):
     manifest = workspace / 'manifest/model/manifest.json'
@@ -198,12 +178,10 @@ def test_inspect_rejects_invalid_manifest(workspace, saved_model, run_cli, recor
     code, stdout, stderr = run_cli('inspect', str(saved_model))
     assert code == 1 and not stdout and 'error' in stderr
 
-
 def test_inspect_invalid_checkpoint(workspace, run_cli):
     (workspace / 'invalid.safetensors').write_bytes(b'invalid')
     code, stdout, stderr = run_cli('inspect', 'invalid.safetensors')
     assert code == 1 and not stdout and 'error' in stderr
-
 
 def test_evaluate_output_and_no_target(workspace, saved_model, run_cli):
     code, _, stderr = run_cli('evaluate', str(saved_model), 'score.json', '--data', 'eval.bin', '--max-bytes', '2', '--windows', '1')
@@ -217,7 +195,6 @@ def test_evaluate_output_and_no_target(workspace, saved_model, run_cli):
     assert code == 1 and 'byte pair' in stderr
     assert not (workspace / 'missing.json').exists()
 
-
 @pytest.mark.parametrize(('extra', 'fragment'), [
     (('--max-bytes', '0'), 'max bytes'), (('--windows', '0'), 'window'),
 ])
@@ -225,7 +202,6 @@ def test_evaluate_invalid_options(workspace, saved_model, run_cli, extra, fragme
     code, _, stderr = run_cli('evaluate', str(saved_model), 'score.json', '--data', 'eval.bin', *extra)
     assert code == 1 and fragment in stderr
     assert not (workspace / 'score.json').exists()
-
 
 @pytest.mark.parametrize(('extra', 'fragment'), [
     (('--steps', '-1'), 'negative generation'), (('--temperature=-1',), 'temperature'),
@@ -237,7 +213,6 @@ def test_generate_invalid_options(workspace, saved_model, run_cli, extra, fragme
     assert code == 1 and fragment in stderr
     assert not (workspace / 'out.bin').exists()
 
-
 def test_generate_output_and_validation(workspace, saved_model, run_cli):
     code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '--seed', '11', '--steps', '3', '--temperature', '0.75')
     assert code == 0, stderr
@@ -248,7 +223,6 @@ def test_generate_output_and_validation(workspace, saved_model, run_cli):
     code, _, stderr = run_cli('generate', str(saved_model), 'missing/out.bin', 'x', '--seed', '11', '--temperature', '0.75')
     assert code == 1 and 'parent folder' in stderr
 
-
 @pytest.mark.parametrize('command', ['generate', 'benchmark'])
 @pytest.mark.parametrize('seed', ['-1', str(2**64)])
 def test_seed_rejected_before_checkpoint_load(workspace, run_cli, monkeypatch, forbid_call, command, seed):
@@ -258,7 +232,6 @@ def test_seed_rejected_before_checkpoint_load(workspace, run_cli, monkeypatch, f
     code, _, stderr = run_cli(*args, '--seed', seed)
     assert code == 1 and 'seed' in stderr
     assert not (workspace / 'out').exists()
-
 
 def test_benchmark_dispatch_and_output(workspace, saved_model, run_cli, monkeypatch):
     from tmt.cli import handlers
@@ -272,12 +245,10 @@ def test_benchmark_dispatch_and_output(workspace, saved_model, run_cli, monkeypa
     assert calls == [('cola.tsv', 7, 2, 0.25)]
     assert json.loads((workspace / 'score.json').read_text()) == {'bpb': {'full': {'bpb': 1}}, 'cola': []}
 
-
 def test_benchmark_invalid_epochs_leaves_no_output(workspace, saved_model, run_cli):
     code, _, stderr = run_cli('benchmark', str(saved_model), 'score.json', '--seed', '11', '--epochs', '0')
     assert code == 1 and 'epochs' in stderr
     assert not (workspace / 'score.json').exists()
-
 
 def test_sweep_argument_dispatch(workspace, run_cli, monkeypatch):
     from tmt.cli import handlers

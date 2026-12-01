@@ -78,7 +78,7 @@ cd workspace
 tmt init
 ```
 
-Add your training and evaluation files to `data/train/` and `data/eval/`. Sweeps also use `data/dev/`, and the benchmark expects a CoLA TSV at `data/cola/dev.tsv`. To try the commands with tiny inputs first, see the [example workflow](examples/README.md).
+Add your training and evaluation files to `data/train/` and `data/eval/`. Sweeps also use `data/dev/`, and the benchmark expects a CoLA TSV at `data/cola/dev.tsv`.
 
 Some example TMT commands below:
 ```bash

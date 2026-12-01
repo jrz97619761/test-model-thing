@@ -1,29 +1,11 @@
 # AGENTS.md
 
-TMT is an experimental MLX language model and CLI. Use [README.md](README.md) for setup, [the command manual](src/tmt/commands.md) for CLI behavior, and [examples/](examples/README.md) for a small end-to-end run.
-
-## Source map
-
-Paths in this table are relative to `src/tmt/`.
-
-| Path | Responsibility |
-| --- | --- |
-| `model/blocks.py` | Block and loss registries, recurrent state and traces, and gradient hooks |
-| `model/model.py` | Encoder, decoder, model steps, optimizer, and token sampling |
-| `model/tokenizers.py` | Byte mode, BPE merge application, and tokenizer conversion |
-| `runtime/checkpoint.py` | Model defaults, grouped config, checkpoint validation and atomic saves, and byte file selection |
-| `runtime/runtime.py` | Training, generation, sampling, inspection, manifests, and sweeps |
-| `runtime/benchmark.py` | Frozen BPB evaluation and CoLA classification |
-| `cli/commands.py`, `cli/handlers.py`, `cli/cli.py` | Command arguments, handlers, dispatch, and help |
-| `util/validation.py` | Shared input and array checks |
-| `commands.md` | Packaged manual read by `tmt help` |
-
-`test/model/` exercises model, block, and tokenizer behavior. `test/cli/` covers parsing, help, handlers, and command workflows. `test/runtime/` covers config, checkpoints, byte-file selection, training and reports, generation, benchmarks, and sweeps. `test/conftest.py` supplies shared fixtures.
+TMT is an experimental MLX language model and CLI. Use [README.md](README.md) for setup and [the command manual](src/tmt/commands.md) for CLI behavior. Read `src/tmt/` and `test/` to find the code and tests you need; the layout changes often, so this file does not map it.
 
 ## Working rules
 
 - Check `git status --short`, preserve existing work, and keep changes within the task. Preserve the author's voice in the README and vision.
-- Use the implementation and active tests to resolve documentation discrepancies. When changing flags, config fields, or output paths, update the manual, runnable examples, and affected regression tests in the same change.
+- Use the implementation and active tests to resolve documentation discrepancies. When changing flags, config fields, or output paths, update the manual and affected regression tests in the same change.
 - Keep command sections under the exact `## <command>` headings. The help loader matches those headings and reads the bundled lowercase `commands.md` resource.
 - Use a fresh temporary workspace and small synthetic inputs for smoke checks. Record the seed, config, data selection, and byte budget when comparing experiment results.
 
@@ -42,4 +24,4 @@ Use a Python 3.12 through 3.14 environment with working MLX. Install pytest and 
 - Use `model_init` for small seeded models and `model_snapshot` to compare parameters, optimizer state, and runtime fields. Keep shared fixture imports inside fixtures and group fixtures under short section comments in `conftest.py`.
 - Use `monkeypatch` for registries and injected failures, `tmp_path` for files, and `pytest.raises(ValidationError, match = '...')` for validation. Use `forbid_call` when a test must prove a protected call stays behind validation.
 - Use the CLI-local `run_cli` fixture for in-process checks of exit codes, output, and files. Use a subprocess for module entry-point and process signal checks.
-- Run targeted tests, then `python -m pytest -q`. For docs or CLI changes, check affected help topics and run the published examples in a fresh workspace. For packaging changes, verify `tmt --version` and `tmt help` from an installed package outside the checkout.
+- Run targeted tests, then `python -m pytest -q`. For docs or CLI changes, check affected help topics and run the affected commands in a fresh `tmt init` workspace. For packaging changes, verify `tmt --version` and `tmt help` from an installed package outside the checkout.

@@ -67,7 +67,6 @@ def test_config_reject_invalid(tmp_path, contents, message):
     with pytest.raises(ValidationError, match = message):
         load_config(path)
 
-
 @pytest.mark.parametrize(('group', 'key', 'value', 'message'), [
     ('dimensions', 'dim', True, 'type mismatch.*dim'),
     ('dimensions', 'layers', 1.5, 'type mismatch.*layers'),
@@ -117,7 +116,6 @@ def test_config_rejects_grouped_fields(tmp_path, group, key, value, message):
     with pytest.raises(ValidationError, match = message):
         load_config(path)
 
-
 def test_config_accepts_zero_rate_and_temperature(tmp_path):
     data = group_config(DEFAULT_CONFIG)
     data['hparams']['temp'] = 0.0
@@ -127,7 +125,6 @@ def test_config_accepts_zero_rate_and_temperature(tmp_path):
     config = load_config(path)
     assert config['temp'] == 0.0
     assert config['lr'] == (0, 1, 0.0)
-
 
 @pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11'])
 def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call):
@@ -139,7 +136,6 @@ def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call
     monkeypatch.setattr(mx.random, 'seed', forbid_call)
     with pytest.raises(ValidationError, match = 'seed'):
         seed(value)
-
 
 def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, monkeypatch):
     import json
@@ -187,7 +183,6 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, mon
     assert model_snapshot(loaded) == model_snapshot(model)
     assert loaded.optimizer.opt.state['step'].item() == 3
 
-
 @pytest.fixture
 def saved_checkpoint(tmp_path, model_init):
     import mlx.core as mx
@@ -199,7 +194,6 @@ def saved_checkpoint(tmp_path, model_init):
     tensors = dict(mx.load(path))
     metadata = {'tmt': checkpoint.dump_headers(model.config, model.tokenizer.mergelist())}
     return path, model, tensors, metadata
-
 
 @pytest.mark.parametrize(('payload', 'message'), [
     (b'', 'truncated checkpoint header length'),
@@ -220,7 +214,6 @@ def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch, 
     monkeypatch.setattr(mx, 'load', forbid_call)
     with pytest.raises(ValidationError, match = message):
         checkpoint.load(path)
-
 
 @pytest.mark.parametrize(('mutation', 'message'), [
     ('no-tensors', 'no tensors'), ('bad-json', 'invalid json'),
@@ -245,7 +238,6 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monke
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     monkeypatch.setattr(mx, 'load', forbid_call)
     with pytest.raises(ValidationError, match = message): checkpoint.load(path)
-
 
 @pytest.mark.parametrize(('fault', 'message'), [
     ('missing', 'missing keys.*decoder.decode.weight'),
@@ -295,7 +287,6 @@ def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch, fault, message):
         monkeypatch.setattr(checkpoint.model.Model, 'update', reject_update)
     with pytest.raises(ValidationError, match = message): checkpoint.load(path)
 
-
 @pytest.mark.parametrize(('exists', 'failure'), [
     (False, 'write'), (True, 'write'),
     (False, 'interrupt'), (True, 'interrupt'),
@@ -340,7 +331,6 @@ def test_checkpoint_atomic_failure(saved_checkpoint, monkeypatch, exists, failur
     if failure == 'chmod':
         assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
-
 @pytest.mark.parametrize('mode', [0o200, 0o600, 0o640, 0o644, 0o660])
 def test_checkpoint_replaces_file(saved_checkpoint, model_snapshot, mode):
     import stat
@@ -357,7 +347,6 @@ def test_checkpoint_replaces_file(saved_checkpoint, model_snapshot, mode):
     loaded, _ = checkpoint.load(path)
     assert model_snapshot(loaded) == model_snapshot(model)
     assert list(path.parent.iterdir()) == [path]
-
 
 @pytest.mark.parametrize('failure', [None, 'constructor', 'read', 'validation', 'interrupt'])
 def test_checkpoint_load_rng(saved_checkpoint, monkeypatch, failure):
@@ -399,7 +388,6 @@ def test_checkpoint_load_rng(saved_checkpoint, monkeypatch, failure):
     assert mx.array_equal(mx.random.normal(shape = (5,)), expected).item()
     pending_expected = mx.random.uniform(shape = (3,), key = mx.random.split(mx.random.key(913))[1])
     assert mx.array_equal(pending, pending_expected).item()
-
 
 def test_checkpoint_load_compiled_rng(saved_checkpoint):
     import mlx.core as mx

@@ -2,7 +2,6 @@ import math
 
 import pytest
 
-
 class EvaluationModel:
     def __init__(self, tokenizer, vocab_size=256, uniform=False):
         self.tokenizer = tokenizer
@@ -36,7 +35,6 @@ class EvaluationModel:
             logits[token] = self.state / 5
         return ((None, [], []), (mx.array(logits), None))
 
-
 @pytest.fixture
 def evaluation_model():
     from tmt.model.tokenizers import BPE, Tokenizer
@@ -46,7 +44,6 @@ def evaluation_model():
         return EvaluationModel(tokenizer, vocab_size, uniform)
 
     return create
-
 
 @pytest.mark.parametrize(('documents', 'windows', 'merges', 'message'), [
     ([b'ab'], (0,), None, 'window <= 0'),
@@ -67,7 +64,6 @@ def test_bpb_rejects_invalid_before_model_work(evaluation_model, documents, wind
     with pytest.raises(ValidationError, match = message):
         bpb_score(model, documents, windows)
 
-
 def test_bpb_uniform_byte_score(evaluation_model):
     from tmt.runtime.benchmark import bpb_score
 
@@ -78,7 +74,6 @@ def test_bpb_uniform_byte_score(evaluation_model):
     assert score['common'] is None
     assert score['windows'] == []
     assert model.state == 91
-
 
 def test_bpb_context_scores(evaluation_model):
     from tmt.runtime.benchmark import bpb_score
@@ -115,7 +110,6 @@ def test_bpb_context_scores(evaluation_model):
         assert item['bpb_delta'] == approx(common - baseline)
     assert model.state == 91
 
-
 def test_bpb_short_context(evaluation_model):
     from tmt.runtime.benchmark import bpb_score
 
@@ -125,7 +119,6 @@ def test_bpb_short_context(evaluation_model):
     assert score['common'] == {'targets': 0, 'scored_bytes': 0, 'bpb': None}
     assert score['windows'][0]['bpb_common'] is None
     assert score['windows'][0]['bpb_delta'] is None
-
 
 def test_bpe_bpb_scores_bytes_and_reencodes_context(evaluation_model):
     from tmt.runtime.benchmark import bpb_score
@@ -144,7 +137,6 @@ def test_bpe_bpb_scores_bytes_and_reencodes_context(evaluation_model):
         assert window['bpb_common'] == pytest.approx(expected)
         assert window['bpb_delta'] == pytest.approx(0)
     assert model.replays == [[257, 258, 120], [98], [100], [257], [258]]
-
 
 def test_benchmark_real_model(tmp_path, model_init, monkeypatch):
     from mlx.utils import tree_flatten
@@ -196,14 +188,12 @@ def test_benchmark_real_model(tmp_path, model_init, monkeypatch):
     assert benchmark.cola_mcc(1, 1, 0, 0) == 100
     assert benchmark.cola_mcc(0, 0, 0, 0) == 0
 
-
 def test_cola_preserves_sentence_bytes(tmp_path):
     from tmt.runtime.benchmark import cola_load
 
     data = tmp_path / 'cola.tsv'
     data.write_bytes('\r\n  \r\n\t1\t\t  café  \r\nsrc\t0\tx\tbeta'.encode())
     assert cola_load(data) == [('  café  '.encode(), 1), (b'beta', 0)]
-
 
 @pytest.mark.parametrize(('text', 'message'), [
     ('', 'at least two'),
@@ -227,12 +217,10 @@ def test_cola_rejects_malformed_rows(tmp_path, text, message):
     with pytest.raises(ValidationError, match=message):
         cola_load(data)
 
-
 def test_cola_missing_file(tmp_path):
     from tmt.runtime.benchmark import cola_load
     with pytest.raises(FileNotFoundError, match='missing.tsv'):
         cola_load(tmp_path / 'missing.tsv')
-
 
 @pytest.mark.parametrize(('seed', 'epochs', 'split', 'message'), [
     (-1, 1, 0.5, 'seed'),

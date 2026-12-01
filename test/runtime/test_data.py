@@ -6,7 +6,6 @@ import pytest
 from tmt.runtime.checkpoint import ByteFiles
 from tmt.util.validation import ValidationError
 
-
 def test_byte_files_order_and_shared_budget(tmp_path):
     for name, content in (('a', b''), ('b', b'abcd'), ('c', b''), ('d', b'efgh')):
         (tmp_path / name).write_bytes(content)
@@ -22,7 +21,6 @@ def test_byte_files_order_and_shared_budget(tmp_path):
     assert list(files.get(0)) == []
     assert files.validate(1) is files
 
-
 def test_byte_files_empty_selection_and_unmatched(tmp_path):
     (tmp_path / 'empty').write_bytes(b'')
     (tmp_path / 'directory').mkdir()
@@ -33,7 +31,6 @@ def test_byte_files_empty_selection_and_unmatched(tmp_path):
             files.validate()
     with pytest.raises(ValidationError, match = 'no files matched glob'):
         ByteFiles(str(tmp_path / 'missing*'))
-
 
 def test_byte_files_unreadable_file(tmp_path, monkeypatch):
     path = tmp_path / 'unreadable'
@@ -49,7 +46,6 @@ def test_byte_files_unreadable_file(tmp_path, monkeypatch):
     monkeypatch.setattr(builtins, 'open', deny)
     with pytest.raises(PermissionError, match = 'denied'):
         ByteFiles(str(path))
-
 
 def test_byte_files_shuffle_uses_local_seed(tmp_path):
     for name in ('a', 'b', 'c', 'd', 'e'):

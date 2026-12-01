@@ -5,11 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-
 @pytest.fixture
 def manual():
     return files('tmt').joinpath('commands.md').read_text(encoding = 'utf-8')
-
 
 @pytest.mark.parametrize(('metadata', 'commit'), [
     (None, 'unknown'), ('{"vcs_info":{"commit_id":"abc123"}}', 'abc123'),
@@ -21,7 +19,6 @@ def test_version(monkeypatch, run_cli, tmp_path, metadata, commit):
     monkeypatch.setattr(package_metadata, 'distribution', lambda name: dist)
     assert run_cli('--version') == (0, f'tmt 0.1.0, commit {commit}\n', '')
     assert list(tmp_path.iterdir()) == []
-
 
 @pytest.mark.parametrize('argv', [['--help'], ['-h'], ['help'], ['help', '--help']])
 def test_help_forms_need_no_setup(run_cli, tmp_path, manual, monkeypatch, forbid_call, argv):
@@ -44,7 +41,6 @@ def test_help_forms_need_no_setup(run_cli, tmp_path, manual, monkeypatch, forbid
         assert stdout == f'## help\n{section.rstrip()}\n'
     assert list(tmp_path.iterdir()) == []
 
-
 def test_manual_topics(run_cli, tmp_path, manual, monkeypatch, forbid_call):
     from tmt.cli import cli, commands
     from tmt.runtime import checkpoint
@@ -61,7 +57,6 @@ def test_manual_topics(run_cli, tmp_path, manual, monkeypatch, forbid_call):
             assert run_cli(*argv) == (0, expected, '')
             assert list(tmp_path.iterdir()) == []
 
-
 @pytest.mark.parametrize(('argv', 'expected'), [
     ([], (False, None)), (['help'], (True, None)), (['help', 'train'], (True, 'train')),
     (['help', '--help'], (True, 'help')), (['-h'], (False, None)),
@@ -74,7 +69,6 @@ def test_manual_topic(argv, expected):
     from tmt.cli.cli import get_manual
 
     assert get_manual(argv) == expected
-
 
 @pytest.mark.parametrize('argv', [
     ['train'], ['sweep', 'grid.json', 'output'],
@@ -89,7 +83,6 @@ def test_primary_seed_required_before_dispatch(run_cli, tmp_path, monkeypatch, f
     assert (code, stdout) == (2, '')
     assert 'the following arguments are required: --seed' in stderr
     assert list(tmp_path.iterdir()) == []
-
 
 @pytest.mark.parametrize(('argv', 'code', 'accepted'), [
     ('--seed 1 --help', 2, ('train', 'benchmark', 'generate', 'sweep')),
@@ -115,7 +108,6 @@ def test_leading_options(run_cli, tmp_path, argv, code, accepted):
         assert f"{name} must come after the command name, commands that accept it are: {', '.join(accepted)}" in stderr
     assert list(tmp_path.iterdir()) == []
 
-
 @pytest.mark.parametrize(('argv', 'message'), [
     (['help', 'nonexistent'], 'unknown help topic'),
     (['--help', 'nonexistent'], 'unknown help topic'),
@@ -128,7 +120,6 @@ def test_help_errors(run_cli, tmp_path, argv, message):
     assert (code, stdout) == (2, '')
     assert message in stderr
     assert list(tmp_path.iterdir()) == []
-
 
 def test_interrupt_wrapper(monkeypatch, capsys):
     from tmt.cli import cli, commands
