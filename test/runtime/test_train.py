@@ -7,8 +7,10 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import mlx.core as mx
 import pytest
 
+from tmt.model import blocks
 from tmt.runtime import checkpoint, runtime
 from tmt.util.validation import ValidationError
 
@@ -18,21 +20,27 @@ def rows(path):
 @pytest.fixture
 def make_run(tmp_path, model_settings):
     def create(*, name = 'run', data = b'abcdef', updates = 3,
-               intervals = (2, 100, 100, 100), resume = False, seed = 11, max_bytes = 4):
+               intervals = (2, 100, 100, 100), resume = False, seed = 11, max_bytes = 4, batch = 1, settings = {}):
         train = tmp_path / 'train.bin'
         held = tmp_path / 'held.bin'
         if not train.exists(): train.write_bytes(data)
         if not held.exists(): held.write_bytes(b'WXYZ')
         path = tmp_path / name / 'model.safetensors'
         return runtime.TrainingRun(
-            path, str(train), str(held), None if resume else model_settings,
-            None, seed, updates, intervals, ('A', 7, 2), resume, max_bytes
+            path, str(train), str(held), None if resume else {**model_settings, **settings},
+            None, seed, updates, intervals, ('A', 7, 2), resume, max_bytes, batch = batch
         )
 
     return create
 
 def manifest(run):
     return json.loads((run.manifest_dir / 'manifest.json').read_text())
+
+def is_reset(model):
+    return all(
+        value.shape[0] == 0 if name in block.dynamicfields else not mx.any(value).item()
+        for block, fields in zip(model.blocks, model.snapshot()) for name, value in fields.items()
+    )
 
 def train_inputs(run, monkeypatch):
     inputs_seen = []
@@ -321,7 +329,7 @@ def test_loss_report_values(tmp_path, monkeypatch, model_settings, updates, inte
         assert row['updates_per_sec'] == count / 2
         previous = end
 
-def test_batched_pass_interleaves_documents(tmp_path, monkeypatch, model_settings):
+def test_batched_pass_interleaves_documents(tmp_path, spy, model_settings):
     data = tmp_path / 'train'; data.mkdir()
     for name, doc in (('a.bin', b'ABCD'), ('b.bin', b'EF'), ('c.bin', b'G')):
         (data / name).write_bytes(doc)
@@ -333,35 +341,68 @@ def test_batched_pass_interleaves_documents(tmp_path, monkeypatch, model_setting
         (4, 10_000, 10_000, 10_000), ('A', 1, 4), max_bytes = 4, batch = 2
     )
     docs = [Path(name).read_bytes() for name in training.files.paths]
+    assert docs == [b'ABCD', b'G', b'EF']   # seed 11 order fixes the stream schedule below
 
-    calls, resets = [], []
-    original_step, original_reset = training.model.batch_train_step, training.model.batch_reset
-    def step(currents, targets, weights, metrics = None):
-        result = original_step(currents, targets, weights, metrics)
-        calls.append((currents, targets, weights, result[1]))
-        return result
-    def reset(rows):
-        resets.append(list(rows))
-        original_reset(rows)
-    monkeypatch.setattr(training.model, 'batch_train_step', step)
-    monkeypatch.setattr(training.model, 'batch_reset', reset)
+    steps = spy(training.model, 'batch_train_step')
+    resets = spy(training.model, 'batch_reset')
     training.run()
 
-    streams = [[] for _ in range(2)]
-    for currents, targets, weights, _ in calls:
-        for row in range(2):
-            if weights[row]: streams[row].append((currents[row], targets[row]))
-    pairs = lambda doc: [(doc[i], doc[i + 1] if i + 1 < len(doc) else 256) for i in range(len(doc))]
-    assert sorted(streams) == sorted([pairs(docs[0]), pairs(docs[1]) + pairs(docs[2])]) or \
-        sorted(streams) == sorted([pairs(docs[0]) + pairs(docs[2]), pairs(docs[1])])
-    assert resets[0] == [0, 1] and sum(map(len, resets)) == 3
-    assert len(calls) == 4 and calls[-1][2] == [1.0, 0.0]
+    # row 0 keeps the long document; row 1 finishes 'G', takes 'EF', then idles once the files run out
+    pairs = lambda doc: list(zip(doc, [*doc[1:], 256]))
+    streams = [[(currents[r], targets[r]) for (currents, targets, weights, _), _ in steps if weights[r]] for r in range(2)]
+    assert streams == [pairs(docs[0]), pairs(docs[1]) + pairs(docs[2])]
+    assert [args[0] for args, _ in resets] == [[0, 1], [1], [], [1]]
+    assert len(steps) == 4 and steps[-1][0][2] == [1.0, 0.0]
 
-    scored = [(t, n) for currents, targets, weights, nll in calls for t, w, n in zip(targets, weights, nll) if w and t != 256]
+    scored = [n for (_, targets, weights, _), (_, nll) in steps for t, w, n in zip(targets, weights, nll) if w and t != 256]
     row, = rows(path.parent / 'manifest' / 'model' / 'loss.jsonl')
     assert row['train_scored_bytes'] == len(scored) == 4
-    assert row['train_bpb'] == pytest.approx(sum(n for _, n in scored) / (math.log(2) * 4), rel = 1e-6)
+    assert row['train_bpb'] == pytest.approx(sum(scored) / (math.log(2) * 4), rel = 1e-6)
     assert manifest(training)['training'] == {'seed': 11, 'updates': 4, 'batch': 2, 'resume': False}
 
     loaded, _ = checkpoint.load(path)
     assert int(loaded.optimizer.opt.state['step'].item()) == 4
+
+def test_batched_save_holds_reset_state(make_run):
+    reference = make_run(name = 'single', updates = 1)
+    reference.run()
+
+    # an interrupt saves at the top of the first batched step, while the per-stream pool is live
+    run = make_run(updates = 4, batch = 2)
+    run.interrupted = True
+    with pytest.raises(KeyboardInterrupt): run.run()
+
+    assert set(mx.load(str(run.checkpoint))) == set(mx.load(str(reference.checkpoint)))
+    assert is_reset(checkpoint.load(run.checkpoint)[0])
+
+def test_batched_run_spans_passes(make_run, spy):
+    run = make_run(updates = 8, batch = 2)
+    begins = spy(run.model, 'batch_begin')
+    run.run()
+
+    assert [args for args, _ in begins] == [(2, ), (2, )]
+    assert run.opt_step == 8 and run.model.batch_size is None
+    assert manifest(run)['progress'] == {'completed': 8, 'opt': {'initial': 0, 'current': 8}}
+
+class UnbatchedBlock(blocks.Block): pass
+
+class UnbatchedLoss(blocks.Loss): pass
+
+@pytest.mark.parametrize(('key', 'registry', 'unsupported'), [
+    ('block', blocks.BLOCKS, UnbatchedBlock), ('loss', blocks.LOSSES, UnbatchedLoss)
+], ids = ['block', 'loss'])
+def test_batched_run_rejects_unsupported(make_run, tmp_path, monkeypatch, key, registry, unsupported):
+    monkeypatch.setitem(registry, 'unbatched', unsupported)
+    with pytest.raises(ValidationError, match = f'{key} {unsupported.__name__} does not support batched training'):
+        make_run(batch = 2, settings = {key: 'unbatched'})
+    assert not (tmp_path / 'run').exists()
+
+def test_batched_resume_resets_block_state(make_run):
+    first = make_run(updates = 2)
+    first.run()
+    assert not is_reset(checkpoint.load(first.checkpoint)[0])
+    resumed = make_run(updates = 2, resume = True, batch = 2)
+    resumed.run()
+    loaded, _ = checkpoint.load(resumed.checkpoint)
+    assert int(loaded.optimizer.opt.state['step'].item()) == 4
+    assert is_reset(loaded)

@@ -10,6 +10,7 @@ import tmt.util.validation as validation
 
 import mlx.core as mx
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -178,6 +179,16 @@ class TrainingRun:
                 self.model = model.Model(config, merges)
                 self.config = config
 
+        if self.batch > 1:
+            for block in {type(block) for block in self.model.blocks}:
+                validation.require(
+                    block.batch_begin is not blocks.Block.batch_begin,
+                    f'block {block.__name__} does not support batched training'
+                )
+
+            loss = type(self.model.loss)
+            validation.require(loss.batch_loss is not blocks.Loss.batch_loss, f'loss {loss.__name__} does not support batched training')
+
         # directories
 
         self.checkpoint = Path(path)
@@ -336,48 +347,34 @@ class TrainingRun:
 
     def batch_pass(self) -> None:
         start = self.completed
-        documents = iter(self.files.get())
-        streams: list[list[Any] | None] = [None] * self.batch
+        documents = (tokens for data in self.files.get() if (tokens := self.model.tokenizer.encode(data)))
+        streams: list[Iterator[tuple[int, int]]] = [iter(())] * self.batch     # per row: (current, target) pairs
 
-        def next_document() -> list[int] | None:
-            for data in documents:
-                tokens = self.model.tokenizer.encode(data)
-                if tokens: return tokens
-            return None
-
+        self.model.reset()  # checkpoints saved during and after the pass hold reset single-stream block state
         self.model.batch_begin(self.batch)
         try:
             while self.completed < self.updates:
                 self.check_interrupt()
 
-                resets = []
+                # a finished row resets and takes the next document; once none are left it idles, resetting every step
+                pairs, resets = [], []
                 for row, stream in enumerate(streams):
-                    if stream is None or stream[1] >= len(stream[0]):
-                        tokens = next_document()
-                        streams[row] = None if tokens is None else [tokens, 0]
-                        if tokens is not None: resets.append(row)
+                    if (pair := next(stream, None)) is None:
+                        tokens = next(documents, None)
+                        streams[row] = iter(()) if tokens is None else zip(tokens, [*tokens[1:], 256])
+                        pair = next(streams[row], None)
+                        resets.append(row)
+                    pairs.append(pair)
 
-                if all(stream is None for stream in streams): break
+                if all(pair is None for pair in pairs): break
                 self.model.batch_reset(resets)
 
-                currents, targets, weights = [], [], []
-                for stream in streams:
-                    if stream is None:
-                        currents.append(0); targets.append(0); weights.append(0.0)
-                        continue
-
-                    tokens, index = stream
-                    currents.append(tokens[index])
-                    targets.append(256 if index == len(tokens) - 1 else tokens[index + 1])
-                    weights.append(1.0)
-                    stream[1] += 1
+                currents, targets = ([0 if pair is None else pair[i] for pair in pairs] for i in (0, 1))
+                weights = [0.0 if pair is None else 1.0 for pair in pairs]
 
                 components: dict[str, float] = {}
                 loss, nll = self.model.batch_train_step(currents, targets, weights, components)
-
-                self.record(loss, components, [
-                    (target, value) for target, value, weight in zip(targets, nll, weights) if weight > 0.0
-                ])
+                self.record(loss, components, [(target, value) for target, value, pair in zip(targets, nll, pairs) if pair])
 
         finally: self.model.batch_end()
 
@@ -385,7 +382,6 @@ class TrainingRun:
         validation.require(self.completed != start, 'failed to locate valid training targets')
 
     def single_pass(self) -> None:
-        if self.batch > 1: return self.batch_pass()
         start = self.completed
 
         for data in self.files.get():
@@ -447,7 +443,8 @@ class TrainingRun:
                 self.status, self.error_type, self.error_msg, self.batch
             ))
 
-            while self.completed < self.updates: self.single_pass()
+            train_pass = self.batch_pass if self.batch > 1 else self.single_pass
+            while self.completed < self.updates: train_pass()
 
             if self.completed != self.evaluated: self.report_eval()
             self.check_interrupt()

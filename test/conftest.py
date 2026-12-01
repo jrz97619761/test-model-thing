@@ -8,6 +8,22 @@ def forbid_call():
     def fail(*args, **kwargs): pytest.fail('unexpected call before input validation')
     return fail
 
+@pytest.fixture
+def spy(monkeypatch):
+    # wraps owner.name and returns the list of (args, result) for each call that returns
+    def wrap(owner, name):
+        calls, original = [], getattr(owner, name)
+
+        def wrapped(*args, **kwargs):
+            result = original(*args, **kwargs)
+            calls.append((args, result))
+            return result
+
+        monkeypatch.setattr(owner, name, wrapped)
+        return calls
+
+    return wrap
+
 # model
 
 @pytest.fixture

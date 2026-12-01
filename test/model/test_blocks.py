@@ -387,6 +387,24 @@ def test_block_invalid_bwd(monkeypatch, fault, message, forbid_call, model_init)
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
     with pytest.raises(ValidationError, match = message): model.train_step((65, 66, False))
 
+class BeginOnly(MatrixCache):
+    def batch_begin(self, size: int) -> None: return None
+
+@pytest.mark.parametrize(('method', 'args'), [
+    ('batch_reset', ([0], )),
+    ('batch_probe', ()),
+    ('batch_call', ({}, mx.array(0.0))),
+    ('batch_grads', ([65], None, {}, mx.array(0.0))),
+    ('batch_commit', ({}, {})),
+    ('batch_fields', ()),
+], ids = ['reset', 'probe', 'call', 'grads', 'commit', 'fields'])
+def test_block_batch_defaults(method, args):
+    block = BeginOnly(BLOCK_OVERRIDES, AUX)
+    block.batch_begin(1)
+
+    with pytest.raises(ValidationError, match = 'BeginOnly does not support batched training'): getattr(block, method)(*args)
+    block.batch_end()
+
 def test_block_feature_shape(monkeypatch, block_init):
     from tmt.runtime.benchmark import cola_rollout
 
@@ -538,3 +556,36 @@ def test_tmt0_traces_match_bptt(monkeypatch, model_init, layers):
         expected = bptt_last_loss(model, sequence)
         for name, actual in util.tree_flatten(captured['grads']):
             assert mx.allclose(actual, expected[name], rtol = 1e-4, atol = 1e-6).item(), name
+
+# batched tmt0 pool
+
+def repeated_pool(model_init, spread, steps = 600):
+    model: Model = model_init({'spread': spread})
+    model.batch_begin(1)
+    model.batch_reset([0])
+    for _ in range(steps): model.batch_train_step([65], [65], [1.0])
+
+    return model, model.blocks[0]._batch['poolrows']
+
+def test_tmt0_pool_dtype_follows_bound(monkeypatch, model_init, model_snapshot):
+    from tmt.runtime.checkpoint import DEFAULT_CONFIG
+
+    default: Model = model_init({'spread': DEFAULT_CONFIG['spread']})
+    default.batch_begin(1)
+    assert default.blocks[0]._batch['poolrows'].dtype == mx.float16
+
+    # a long half-life puts rows for a repeated token past what float16 can count
+    fallback, rows = repeated_pool(model_init, 4096)
+    assert rows.dtype == mx.float32
+
+    monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', mx.float32)
+    reference, expected = repeated_pool(model_init, 4096)
+    assert mx.array_equal(rows, expected).item()
+    assert model_snapshot(fallback) == model_snapshot(reference)
+
+    # forced float16 rows stop decaying and drift several percent from float32
+    monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', mx.float16)
+    monkeypatch.setattr(TMT0Block, 'POOL_BOUND', math.inf)
+    _, forced = repeated_pool(model_init, 4096)
+    assert forced.dtype == mx.float16
+    assert (mx.max(mx.abs(forced[0].astype(mx.float32) - expected[0]) / expected[0]) > 0.02).item()

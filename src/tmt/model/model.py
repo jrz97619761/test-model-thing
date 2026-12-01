@@ -250,14 +250,15 @@ class Model(nn.Module):
             output = self.decoder.decode(x)
             terms = {}
 
-            loss = self.loss.batch_loss({
+            loss, nll = self.loss.batch_loss({
                 'x': x, 'output': output, 'weight': weight,
                 'target': tgt, 'target_emb': mx.stop_gradient(self.encoder(tgt))
             }, terms)
+            validation.array_shape(nll, (size, ), mx.float32, 'batched loss per-row nll')
 
-            return loss, (states, auxiliary, output, terms)
+            return loss, (states, auxiliary, nll, terms)
 
-        (loss, (states, auxiliary, output, terms)), (grads, probegrads) = (
+        (loss, (states, auxiliary, nll, terms)), (grads, probegrads) = (
             mx.value_and_grad(fwd, argnums = (0, 1))(params, [block.batch_probe() for block in self.blocks])
         )
 
@@ -278,7 +279,6 @@ class Model(nn.Module):
         for ids, rows in sparse: grads['encoder']['embed']['weight'] = grads['encoder']['embed']['weight'].at[ids].add(rows)
 
         # one evaluation per update: parameters, optimizer state, block runtime state, and metrics together
-        nll = blocks.row_crossentropy(output, tgt)
         self.optimizer.apply(
             self, grads, loss, nll, *terms.values(), *(field for block in self.blocks for field in block.batch_fields())
         )

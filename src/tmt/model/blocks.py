@@ -5,7 +5,7 @@ import mlx.nn as nn
 import mlx.utils as util
 
 import math
-from typing import Any
+from typing import Any, NoReturn
 
 import tmt.util.validation as validation
 
@@ -56,26 +56,21 @@ class Block(nn.Module):
 
     def validate_runtime(self, fields: Fields) -> None: return None
 
-    # batched training (optional): runtime-only streams with a leading batch axis, never saved in checkpoints
+    # batched training (optional): runtime-only streams with a leading batch axis, never saved in checkpoints.
+    # A block opts in by overriding every method below except batch_end.
 
-    def batch_begin(self, size: int) -> None:
-        validation.require(False, f'block {type(self).__name__} does not support batched training')
+    def unbatched(self) -> NoReturn: raise validation.ValidationError(f'block {type(self).__name__} does not support batched training')
 
+    def batch_begin(self, size: int) -> None: self.unbatched()
     def batch_end(self) -> None: return None
+    def batch_reset(self, rows: list[int]) -> None: self.unbatched()
+    def batch_probe(self) -> mx.array: self.unbatched()
+    def batch_call(self, inputs: Fields, probe: mx.array) -> FwdOutput: self.unbatched()
+    def batch_grads(self, tokens: list[int], output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput: self.unbatched()
+    def batch_commit(self, states: Fields, traces: Fields) -> None: self.unbatched()
 
-    def batch_reset(self, rows: list[int]) -> None: return None
-
-    def batch_probe(self) -> mx.array: return mx.array(0.0)
-
-    def batch_call(self, inputs: Fields, probe: mx.array) -> FwdOutput:
-        validation.require(False, f'block {type(self).__name__} does not support batched training')
-
-    def batch_grads(self, tokens: list[int], output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        validation.require(False, f'block {type(self).__name__} does not support batched training')
-
-    def batch_commit(self, states: Fields, traces: Fields) -> None: return None
-
-    def batch_fields(self) -> list[mx.array]: return []
+    # every lazy runtime array the block holds, so each update evaluates them together with the parameters
+    def batch_fields(self) -> list[mx.array]: self.unbatched()
 
     def validate_batch(self, size: int, names: FieldNames, fields: Fields) -> None:
         validation.require(set(names) == set(fields), f'batched block field names do not match block fields. names: {set(names)}, fields: {set(fields)}')
@@ -176,8 +171,9 @@ class Loss:
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array: return mx.array(0.0)
 
-    # batched fields carry a leading batch axis and a per-row 'weight' (0 for idle streams)
-    def batch_loss(self, fields: Fields, metrics: Fields) -> mx.array:
+    # batched fields carry a leading batch axis and a per-row 'weight' (0 for idle streams). Returns the weighted
+    # loss and the unweighted next-token cross-entropy of every row in nats; metrics hold weighted scalar means.
+    def batch_loss(self, fields: Fields, metrics: Fields) -> tuple[mx.array, mx.array]:
         validation.require(False, f'loss {type(self).__name__} does not support batched training')
 
 # implementations
@@ -296,119 +292,141 @@ class TMT0Block(Block):
     # Work scales with the rows in use rather than streams x longest document.
 
     POOL_CHUNK = 256
-    POOL_DTYPE = mx.float16     # pool rows are bounded sums of decays; their update math runs in float32
+    # Pool rows are stored in POOL_DTYPE and updated in float32. A row is a sum of decays bounded by
+    # 1 / (1 - max(sigmoid(decay))); when that bound exceeds POOL_BOUND the pool falls back to float32, since
+    # float16 rounds away the + 1.0 of each hit as rows near 2048 and overflows past 65504. At the bound of
+    # 64 a token repeated every step settles at most about 1.6% low.
+    POOL_DTYPE = mx.float16
+    POOL_BOUND = 64.0
 
     def batch_begin(self, size: int) -> None:
         validation.positive(size, 'batch size')
         dim = self.config['dim']
 
+        # checked once per pass outside the update path: decay that grows mid-pass is picked up at the next pass
+        retention = mx.max(mx.sigmoid(self.decay)).item()
+        bound = 1.0 / (1.0 - retention) if retention < 1.0 else math.inf
+        dtype = self.POOL_DTYPE if bound <= self.POOL_BOUND else mx.float32
+
+        self._pool = TracePool(size, dtype, self.POOL_CHUNK)
         self._batch: Fields = {
             'states': mx.zeros((size, dim)), 'decaytrace': mx.zeros((size, dim)),
-            'poolrows': mx.zeros((0, dim), dtype = self.POOL_DTYPE), 'poolids': mx.zeros((0, ), dtype = mx.int32), 'poolowner': mx.zeros((0, ), dtype = mx.int32)
+            'poolrows': mx.zeros((0, dim), dtype = dtype), 'poolids': mx.zeros((0, ), dtype = mx.int32), 'poolowner': mx.zeros((0, ), dtype = mx.int32)
         }
-        self._bslots: list[dict[int, int]] = [{} for _ in range(size)]
-        self._bfree: list[int] = []
-        self._bfreed: list[int] = []
-        self._bpending: list[tuple[int, int]] | None = None
 
     def batch_end(self) -> None:
-        for name in ('_batch', '_bslots', '_bfree', '_bfreed', '_bpending'):
+        for name in ('_batch', '_pool'):
             if hasattr(self, name): delattr(self, name)
 
     def batch_reset(self, rows: list[int]) -> None:
         if not rows: return
+        size = self._pool.size
+        validation.require(all(isinstance(row, int) and 0 <= row < size for row in rows), f'batched reset rows should be in [0, {size})')
 
-        keep = mx.ones((len(self._bslots), )).at[mx.array(rows, dtype = mx.int32)].add(-1.0)
-        for name in ('states', 'decaytrace'): self._batch[name] = self._batch[name] * keep[:, None]
+        self._pool.reset(rows)
 
-        for row in rows:
-            freed = sorted(self._bslots[row].values(), reverse = True)
-            self._bfreed.extend(freed)
-            self._bfree.extend(freed)
-            self._bslots[row] = {}
+        # where, not a multiply, so non-finite values in a reset row cannot leak back as NaN
+        mask = mx.array([row in rows for row in range(size)])[:, None]
+        for name in ('states', 'decaytrace'): self._batch[name] = mx.where(mask, 0.0, self._batch[name])
 
     def batch_probe(self) -> mx.array: return mx.zeros_like(self._batch['states'])
 
     def batch_call(self, inputs: Fields, probe: mx.array) -> FwdOutput:
         return self.forward(self._batch['states'], inputs, probe)
 
-    def grow_pool(self, needed: int) -> None:
-        rows = self._batch['poolrows']
-        size = rows.shape[0]
-        grow = max(needed - len(self._bfree), 0)
-        grow = -(-grow // self.POOL_CHUNK) * self.POOL_CHUNK
-
-        self._batch['poolrows'] = mx.concatenate([rows, mx.zeros((grow, rows.shape[1]), dtype = rows.dtype)])
-        self._batch['poolids'] = mx.concatenate([self._batch['poolids'], mx.zeros((grow, ), dtype = mx.int32)])
-        self._batch['poolowner'] = mx.concatenate([self._batch['poolowner'], mx.zeros((grow, ), dtype = mx.int32)])
-        self._bfree = list(range(size + grow - 1, size - 1, -1)) + self._bfree
-
     def batch_grads(self, tokens: list[int], output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        validation.iterable_length(tokens, self._bslots, 'batched tokens')
+        validation.iterable_length(tokens, range(self._pool.size), 'batched tokens')
         decay = output[2]['decay']
 
-        new = sum(token not in slots for token, slots in zip(tokens, self._bslots))
-        if new > len(self._bfree): self.grow_pool(new)
+        hits, grow = self._pool.allocate(tokens)
 
-        free = iter(reversed(self._bfree))
-        hits = [slots[token] if token in slots else next(free) for token, slots in zip(tokens, self._bslots)]
+        pool = [self._batch[name] for name in ('poolrows', 'poolids', 'poolowner')]
+        if grow: pool = [mx.concatenate([value, mx.zeros((grow, *value.shape[1:]), dtype = value.dtype)]) for value in pool]
+        rows, ids, owner = pool
 
-        capacity = self._batch['poolrows'].shape[0]
-        index = mx.array(hits, dtype = mx.int32)
-        keep = mx.ones((capacity, ))
-        if self._bfreed: keep = keep.at[mx.array(self._bfreed, dtype = mx.int32)].multiply(0.0)
+        # slots freed by batch_reset are cleared this step; their count varies, so the mask is built outside pool_step
+        keep = mx.ones((rows.shape[0], ), dtype = mx.bool_)
+        if self._pool.freed: keep[mx.array(self._pool.freed, dtype = mx.int32)] = False
 
-        ids, owner = self._batch['poolids'], self._batch['poolowner']
-        enc_rows, rows, decaytrace, decaygrad = pool_step(
-            self._batch['poolrows'], keep, mx.zeros((capacity, )).at[index].add(1.0), owner,
+        enc_rows, rows, newids, newowner, decaytrace, decaygrad = pool_step(
+            rows, ids, owner, keep, mx.array(hits, dtype = mx.int32), mx.array(tokens, dtype = mx.int32),
             decay, probegrad, self._batch['decaytrace'], self._batch['states']
         )
         grads['decay'] = decaygrad
 
-        self._bpending = list(zip(tokens, hits))
         return (
             grads,
-            {
-                'decaytrace': decaytrace, 'poolrows': rows,
-                'poolids': ids.at[index].add(mx.array(tokens, dtype = mx.int32) - ids[index]),
-                'poolowner': owner.at[index].add(mx.arange(len(tokens), dtype = mx.int32) - owner[index])
-            },
+            {'decaytrace': decaytrace, 'poolrows': rows, 'poolids': newids, 'poolowner': newowner},
             {'encoder_ids': ids, 'encoder_rows': enc_rows}
         )
 
     def batch_commit(self, states: Fields, traces: Fields) -> None:
-        size, dim = len(self._bslots), self.config['dim']
+        size, dim = self._pool.size, self.config['dim']
         self.validate_batch(size, self.statefields, states)
 
         validation.require(set(traces) == {'decaytrace', 'poolrows', 'poolids', 'poolowner'}, 'tmt0 batched traces do not match pool fields')
         capacity = traces['poolrows'].shape[0]
         validation.array_shape(traces['decaytrace'], (size, dim), mx.float32, 'batched block field: decaytrace')
-        validation.array_shape(traces['poolrows'], (capacity, dim), self.POOL_DTYPE, 'batched block field: poolrows')
+        validation.array_shape(traces['poolrows'], (capacity, dim), self._pool.dtype, 'batched block field: poolrows')
         for name in ('poolids', 'poolowner'): validation.array_shape(traces[name], (capacity, ), mx.int32, f'batched block field: {name}')
 
-        hits, self._bpending = self._bpending, None
-        validation.require(hits is not None, 'tmt0 batched commit needs a pending gradient step')
-
+        self._pool.commit(capacity)
         for name, value in {**states, **traces}.items(): self._batch[name] = mx.stop_gradient(value)
-
-        for row, (token, slot) in enumerate(hits):
-            if token in self._bslots[row]: continue
-            validation.require(self._bfree and self._bfree[-1] == slot, 'tmt0 batched pool allocation is out of sync')
-            self._bfree.pop()
-            self._bslots[row][token] = slot
-        self._bfreed = []
 
     def batch_fields(self) -> list[mx.array]: return list(self._batch.values())
 
-@mx.compile
-def pool_step(rows, keep, hit, owner, decay, probegrad, decaytrace, states):
-    # rows are stored in float16; the update math runs in float32 and is stored back in the pool's dtype
-    stored = rows.dtype
-    decayed = rows.astype(mx.float32) * (keep[:, None] * decay)
-    trace = (decay * decaytrace) + (decay * (1.0 - decay) * states)
-    updated = (decayed + hit[:, None]).astype(stored)
+class TracePool:
+    """Python-side slot bookkeeping for the batched tmt0 pool; the pool arrays themselves live in the block."""
 
-    return probegrad[owner] * decayed, updated, trace, mx.sum(probegrad * trace, axis = 0)
+    def __init__(self, size: int, dtype: mx.Dtype, chunk: int) -> None:
+        self.dtype, self.chunk, self.capacity = dtype, chunk, 0     # dtype: storage dtype of the pool rows, chosen once per pass
+
+        self.slots: list[dict[int, int]] = [{} for _ in range(size)]    # per stream: token -> slot
+        self.free: list[int] = []       # stack of free slots
+        self.freed: list[int] = []      # slots freed since the last step, cleared by the next one
+        self.pending: tuple[list[int], dict[int, tuple[int, int]], int] | None = None
+
+    @property
+    def size(self) -> int: return len(self.slots)
+
+    def reset(self, rows: list[int]) -> None:
+        for row in rows:
+            self.freed += self.slots[row].values()
+            self.free += self.slots[row].values()
+            self.slots[row] = {}
+
+    def allocate(self, tokens: list[int]) -> tuple[list[int], int]:
+        """Pick a slot per stream without committing it. Returns the slots and how many rows the pool grows by."""
+        new = [row for row, token in enumerate(tokens) if token not in self.slots[row]]
+        grow = -(-max(len(new) - len(self.free), 0) // self.chunk) * self.chunk
+        free = [*range(self.capacity + grow - 1, self.capacity - 1, -1), *self.free] if grow else self.free
+
+        taken = {row: (tokens[row], free[-1 - i]) for i, row in enumerate(new)}
+        self.pending = (free, taken, self.capacity + grow)
+        return [taken[row][1] if row in taken else self.slots[row][token] for row, token in enumerate(tokens)], grow
+
+    def commit(self, capacity: int) -> None:
+        """Commit the pending allocation once the step that used it is validated."""
+        validation.require(self.pending is not None and self.pending[2] == capacity, 'tmt0 batched pool is out of sync')
+        free, taken, self.capacity = self.pending
+
+        for row, (token, slot) in taken.items(): self.slots[row][token] = slot
+        del free[len(free) - len(taken):]
+        self.free, self.freed, self.pending = free, [], None
+
+@mx.compile
+def pool_step(rows, ids, owner, keep, index, tokens, decay, probegrad, decaytrace, states):
+    # rows may be stored in float16; the update math runs in float32 and is stored back in the pool's dtype
+    decayed = mx.where(keep[:, None], rows.astype(mx.float32) * decay, 0.0)
+    hit = mx.zeros((rows.shape[0], )).at[index].add(1.0)
+    updated = (decayed + hit[:, None]).astype(rows.dtype)
+    trace = (decay * decaytrace) + (decay * (1.0 - decay) * states)
+
+    # each slot index appears once per step (one slot per stream and token), so adding new - old sets the value
+    newids = ids.at[index].add(tokens - ids[index])
+    newowner = owner.at[index].add(mx.arange(index.shape[0], dtype = mx.int32) - owner[index])
+
+    return probegrad[owner] * decayed, updated, newids, newowner, trace, mx.sum(probegrad * trace, axis = 0)
 
 def weighted_mean(values: mx.array, weight: mx.array) -> mx.array:
     return mx.sum(values * weight) / mx.maximum(mx.sum(weight), 1.0)
@@ -429,9 +447,10 @@ class CEOnlyLoss(Loss):
 
         return metrics['ce']
 
-    def batch_loss(self, fields: Fields, metrics: Fields) -> mx.array:
-        metrics['ce'] = weighted_mean(row_crossentropy(fields['output'], fields['target']), fields['weight'])
-        return metrics['ce']
+    def batch_loss(self, fields: Fields, metrics: Fields) -> tuple[mx.array, mx.array]:
+        crossentropy = row_crossentropy(fields['output'], fields['target'])
+        metrics['ce'] = weighted_mean(crossentropy, fields['weight'])
+        return metrics['ce'], crossentropy
 
 class TMT0Loss(Loss):
     nll = 'crossentropy'
@@ -451,7 +470,7 @@ class TMT0Loss(Loss):
 
         return loss
 
-    def batch_loss(self, fields: Fields, metrics: Fields) -> mx.array:
+    def batch_loss(self, fields: Fields, metrics: Fields) -> tuple[mx.array, mx.array]:
         x, output, target, target_emb, weight = fields['x'], fields['output'], fields['target'], fields['target_emb'], fields['weight']
 
         variance = mx.maximum(0.0, 1.0 - mx.sqrt(mx.var(x, axis = -1) + 1e-4))
@@ -462,7 +481,7 @@ class TMT0Loss(Loss):
         metrics['latentpred'] = weighted_mean(latentpred, weight)
         metrics['crossentropy'] = weighted_mean(crossentropy, weight)
 
-        return weighted_mean(variance + latentpred + crossentropy, weight)
+        return weighted_mean(variance + latentpred + crossentropy, weight), crossentropy
 
 # register
 

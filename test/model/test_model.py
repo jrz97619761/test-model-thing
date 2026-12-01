@@ -7,7 +7,7 @@ import math
 import random
 
 from tmt.model.model import Model
-from tmt.model.blocks import LOSSES, Loss
+from tmt.model.blocks import LOSSES, Loss, TMT0Block
 
 def test_model_recurrence(model_init):
     model: Model = model_init({'block': 'tmt0'})
@@ -92,86 +92,65 @@ def test_model_train_step(monkeypatch, model_init):
         assert math.isfinite(float(loss.item()))
         assert int(model.optimizer.opt.state['step'].item()) == step
 
-def test_optimizer_traces_once(monkeypatch, model_init):
+def test_optimizer_traces_once(spy, model_init):
     model: Model = model_init()
-    optimizer = model.optimizer.opt
-
-    calls = []
-    original = optimizer.apply_gradients
-
-    def counted(*args, **kwargs):
-        calls.append(None)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(optimizer, 'apply_gradients', counted)
+    calls = spy(model.optimizer.opt, 'apply_gradients')
 
     model.reset()
     for i in range(20): model.train_step((65 + i, 66 + i, False))
 
-    assert int(optimizer.state['step'].item()) == 20
+    assert int(model.optimizer.opt.state['step'].item()) == 20
     assert len(calls) <= 2
 
 # batched training
 
+def pairs(doc):
+    return list(zip(doc, [*doc[1:], 256]))
+
+def train_single(model, docs):
+    for doc in docs:
+        model.reset()
+        for token, target in pairs(doc): model.train_step((token, target, target == 256))
+
+def train_batched(model, streams, weights):
+    # row r trains streams[r] and resets when it starts a document; every row stops with the shortest stream
+    rows = [[(index == 0, *pair) for doc in docs for index, pair in enumerate(pairs(doc))] for docs in streams]
+    for step in zip(*rows):
+        model.batch_reset([row for row, (start, _, _) in enumerate(step) if start])
+        model.batch_train_step([token for _, token, _ in step], [target for _, _, target in step], weights)
+
 def params_and_optimizer(model_snapshot, model, prefix = ('parameters', 'optimizer')):
     return {key: value for key, value in model_snapshot(model).items() if key.startswith(prefix)}
 
-def assert_close(actual, expected):
+def assert_close(batched, single, model_snapshot):
+    # multi-row kernels round differently from the single-stream path, so compare parameters within tolerance
+    actual, expected = (params_and_optimizer(model_snapshot, model, 'parameters') for model in (batched, single))
     assert actual.keys() == expected.keys()
     for key in expected:
         assert mx.allclose(mx.array(actual[key]), mx.array(expected[key]), rtol = 1e-4, atol = 5e-5).item(), key
 
 @pytest.mark.parametrize('loss', ['tmt0', 'ceonly'])
-@pytest.mark.parametrize(('rows', 'active'), [(2, [0, 1]), (3, [1])], ids = ['twin', 'idle'])
-def test_batch_matches_single_stream(model_init, model_snapshot, loss, rows, active):
+@pytest.mark.parametrize('weights', [[1.0, 1.0], [0.0, 1.0, 0.0]], ids = ['twin', 'idle'])
+def test_batch_matches_single_stream(model_init, model_snapshot, loss, weights):
     doc = [65, 66, 65, 67, 66]
-    single = model_init({'layers': 2, 'loss': loss})
-    batched = model_init({'layers': 2, 'loss': loss})
+    single, batched = model_init({'layers': 2, 'loss': loss}), model_init({'layers': 2, 'loss': loss})
+    train_single(single, [doc])
 
-    single.reset()
-    for index, token in enumerate(doc):
-        end = index == len(doc) - 1
-        single.train_step((token, 256 if end else doc[index + 1], end))
-
-    batched.batch_begin(rows)
-    batched.batch_reset(list(range(rows)))
-    for index, token in enumerate(doc):
-        target = 256 if index == len(doc) - 1 else doc[index + 1]
-        weights = [1.0 if row in active else 0.0 for row in range(rows)]
-        _, nll = batched.batch_train_step(
-            [token if row in active else 7 for row in range(rows)],
-            [target if row in active else 9 for row in range(rows)], weights
-        )
-        assert len(nll) == rows
-    batched.batch_end()
-
-    # multi-row kernels round differently from the single-stream path, so compare parameters within tolerance
-    assert_close(params_and_optimizer(model_snapshot, batched, 'parameters'), params_and_optimizer(model_snapshot, single, 'parameters'))
+    batched.batch_begin(len(weights))
+    train_batched(batched, [[doc if weight else [7] * len(doc)] for weight in weights], weights)
+    assert_close(batched, single, model_snapshot)
 
 def test_batch_reset_restarts_one_stream(model_init, model_snapshot, monkeypatch):
-    import mlx.core as mx
-    from tmt.model.blocks import TMT0Block
-
     # a float32 pool makes one batched stream sum exactly like train_step
     monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', mx.float32)
-    first, second = [70, 71, 70], [65, 66, 65, 67]
-    single = model_init({'layers': 2})
-    batched = model_init({'layers': 2})
-
-    for doc in (first, second):
-        single.reset()
-        for index, token in enumerate(doc):
-            end = index == len(doc) - 1
-            single.train_step((token, 256 if end else doc[index + 1], end))
+    docs = [[70, 71, 70], [65, 66, 65, 67]]
+    single, batched = model_init({'layers': 2}), model_init({'layers': 2})
+    train_single(single, docs)
 
     batched.batch_begin(1)
-    for doc in (first, second):
-        batched.batch_reset([0])
-        for index, token in enumerate(doc):
-            target = 256 if index == len(doc) - 1 else doc[index + 1]
-            batched.batch_train_step([token], [target], [1.0])
-
+    train_batched(batched, [docs], [1.0])
     assert params_and_optimizer(model_snapshot, batched) == params_and_optimizer(model_snapshot, single)
+
     batched.batch_end()
     assert not hasattr(batched.blocks[0], '_batch')
 
@@ -188,22 +167,38 @@ def test_batch_validation(model_init):
     with pytest.raises(ValidationError, match = 'does not support batched training'): Block(model.config, model.aux).batch_begin(2)
 
 def test_float16_pool_tracks_float32(model_init, model_snapshot, monkeypatch):
-    import mlx.core as mx
-    from tmt.model.blocks import TMT0Block
-
-    docs = [[65, 66, 65, 67, 66], [70, 71, 70, 72]]
-    runs = {}
+    models = {}
     for dtype in (mx.float32, mx.float16):
         monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', dtype)
-        model = model_init({'layers': 2})
-        model.batch_begin(2)
-        model.batch_reset([0, 1])
-        for index in range(5):
-            currents = [doc[index] if index < len(doc) else 0 for doc in docs]
-            targets = [(doc[index + 1] if index + 1 < len(doc) else 256) if index < len(doc) else 0 for doc in docs]
-            model.batch_train_step(currents, targets, [1.0 if index < len(doc) else 0.0 for doc in docs])
-        assert model.blocks[0]._batch['poolrows'].dtype == dtype
-        model.batch_end()
-        runs[dtype] = params_and_optimizer(model_snapshot, model, 'parameters')
+        models[dtype] = model_init({'layers': 2})
+        models[dtype].batch_begin(2)
+        train_batched(models[dtype], [[[65, 66, 65, 67, 66]], [[70, 71, 70, 72, 70]]], [1.0, 1.0])
+        assert models[dtype].blocks[0]._batch['poolrows'].dtype == dtype
 
-    assert_close(runs[mx.float16], runs[mx.float32])
+    assert_close(models[mx.float16], models[mx.float32], model_snapshot)
+
+def test_batch_step_evaluates_once(model_init, spy):
+    model = model_init({'layers': 2})
+    model.batch_begin(2)
+    calls = spy(mx, 'eval')
+
+    # the first step builds the compiled optimizer; the reset stays lazy until the next update
+    for step in range(1, 5):
+        if step == 3: model.batch_reset([1])
+        model.batch_train_step([64 + step, 70 + step], [65 + step, 71 + step], [1.0, 1.0])
+        assert len(calls) == step
+
+def test_batch_reuses_slots_across_streams(model_init, model_snapshot, monkeypatch):
+    monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', mx.float32)
+    docs = [[65, 66, 65, 67], [70, 71, 70, 72, 66]]
+    single, batched = model_init({'layers': 2}), model_init({'layers': 2})
+    train_single(single, docs)
+
+    # row 1 has weight 0 and resets on different steps from row 0, so each row reuses slots the other freed
+    batched.batch_begin(2)
+    train_batched(batched, [docs, [[80, 81, 82], [65, 90], [91, 92, 93, 91]]], [1.0, 0.0])
+    assert_close(batched, single, model_snapshot)
+
+    # 512 allocations, far more than one chunk, so the pool only stays bounded through reuse
+    train_batched(batched, [[[2 * i, 2 * i + 1] for i in range(128)], [[2 * i + 1, 2 * i] for i in range(128)]], [1.0, 1.0])
+    assert batched.blocks[0]._batch['poolrows'].shape[0] == TMT0Block.POOL_CHUNK
