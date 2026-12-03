@@ -8,6 +8,7 @@ import math
 from typing import Any
 
 import tmt.util.validation as validation
+import tmt.util.configs as configs
 
 # types
 
@@ -20,18 +21,17 @@ type Fields = dict[str, mx.array | None]
 type FwdOutput = tuple[mx.array, Fields, Fields]
 type BwdOutput = tuple[GradTree, Fields, Fields]
 
-type ConfigValue = int | float | bool | tuple[ConfigValue, ...]
-type Config = dict[str, ConfigValue]
-
 type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
 
 # base classes
 
 class Block(nn.Module):
-    def __init__(self, config: Config, aux: Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         super().__init__()
+
         self.config = config
         self.aux = aux
+
         self.schema = None
 
     # implementable
@@ -141,7 +141,7 @@ class Block(nn.Module):
 class Loss:
     nll: str | None = None  # name of the metric that holds next-token cross-entropy in nats, or None
 
-    def __init__(self, config: Config, aux: Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         self.config = config
         self.aux = aux
 
@@ -150,7 +150,7 @@ class Loss:
 # implementations
 
 class TMT0Block(Block):
-    def __init__(self, config: Config, aux: Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         super().__init__(config, aux)
 
         # decay
@@ -259,7 +259,7 @@ class TMT0Block(Block):
 class CEOnlyLoss(Loss):
     nll = 'ce'
 
-    def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
+    def __init__(self, config: configs.Config, aux: configs.Config): super().__init__(config, aux)
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array:
         output, target = fields['output'], fields['target']
@@ -272,7 +272,7 @@ class CEOnlyLoss(Loss):
 class TMT0Loss(Loss):
     nll = 'crossentropy'
 
-    def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
+    def __init__(self, config: configs.Config, aux: configs.Config): super().__init__(config, aux)
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array:
         x, output, target, target_emb = fields['x'], fields['output'], fields['target'], fields['target_emb']

@@ -5,14 +5,14 @@ from pathlib import Path
 import pytest
 
 def test_init_templates(tmp_path, run_cli):
-    from tmt.runtime import checkpoint
+    import tmt.util.configs as configs
 
     code, _, stderr = run_cli('init')
     assert code == 0, stderr
     model = json.loads((tmp_path / 'model.json').read_text())
-    assert model == checkpoint.group_config(checkpoint.DEFAULT_CONFIG)
+    assert model == configs.group_config(configs.DEFAULT_CONFIG)
     assert set(model) == {'core', 'hparams', 'custom'}
-    assert json.loads((tmp_path / 'grid.json').read_text()) == checkpoint.DEFAULT_GRID
+    assert json.loads((tmp_path / 'grid.json').read_text()) == configs.DEFAULT_GRID
     manifest = json.loads((tmp_path / 'run.example.json').read_text())
     assert manifest['model'] == model
     assert manifest['training']['seed'] == 11
@@ -145,7 +145,7 @@ def test_train_dispatch_paths(workspace, run_cli, monkeypatch, extra, expected, 
         def __init__(self, *args): calls.append(args)
         def run(self): pass
     monkeypatch.setattr(handlers.runtime, 'TrainingRun', Run)
-    monkeypatch.setattr(handlers.checkpoint, 'stamp', lambda _: 'fixed')
+    monkeypatch.setattr(handlers.files, 'stamp', lambda _: 'fixed')
     code, _, stderr = run_cli('train', '--seed', '13', '--data', 'train.bin', '--eval-data', 'eval.bin', '--updates', '2', *extra)
     assert code == 0, stderr
     args, = calls
@@ -156,12 +156,14 @@ def test_train_dispatch_paths(workspace, run_cli, monkeypatch, extra, expected, 
     assert args[-3:] == (False, 8192, new)
 
 def test_inspect_checkpoint_and_manifest(workspace, saved_model, run_cli):
-    from tmt.runtime.checkpoint import group_config, load
+    from tmt.runtime.checkpoint import validate_config, load
+    from tmt.util.configs import group_config
+    
     code, stdout, stderr = run_cli('inspect', str(saved_model))
     assert code == 0, stderr
     summary = json.loads(stdout)
     assert summary['opt_step'] == 0 and summary['param_count'] > 0
-    assert summary['config'] == group_config(load(saved_model)[1])
+    assert summary['config'] == group_config(validate_config(load(saved_model)[1]))
     assert summary['run'] is None
     manifest = workspace / 'manifest/model/manifest.json'
     manifest.parent.mkdir(parents=True)

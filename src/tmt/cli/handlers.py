@@ -3,9 +3,13 @@ from __future__ import annotations
 import tmt.runtime.runtime as runtime
 import tmt.runtime.checkpoint as checkpoint
 import tmt.runtime.benchmark as benchmark
+
 import tmt.model.tokenizers as tokenizers
 import tmt.cli.commands as commands
+
 import tmt.util.validation as validation
+import tmt.util.files as files
+import tmt.util.configs as configs
 
 import argparse
 import glob
@@ -25,7 +29,7 @@ def handle_init(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
     )
 
     example_run = runtime.run_manifest(
-        checkpoint.DEFAULT_CONFIG,
+        configs.DEFAULT_CONFIG,
         checkpoint.DummyByteFiles('data/train/**'), checkpoint.DummyByteFiles('data/eval/**'),
         11,
 
@@ -34,14 +38,14 @@ def handle_init(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
         0, 0, 0, None, None, 'example', None, None
     )
 
-    config = checkpoint.group_config(checkpoint.DEFAULT_CONFIG)
+    config = configs.group_config(configs.DEFAULT_CONFIG)
 
     templates = (
         {args.output: config}
         if args.output is not None
         else {
             'model.json': config,
-            'grid.json': checkpoint.DEFAULT_GRID,
+            'grid.json': configs.DEFAULT_GRID,
             'run.example.json': example_run
         }
     )
@@ -50,7 +54,7 @@ def handle_init(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
         dest = Path(dest)
         dest.parent.mkdir(parents = True, exist_ok = True)
 
-        checkpoint.write_json(dest, value, exclusive = True)
+        files.write_json(dest, value, exclusive = True)
 
     if args.output is None:
         for directory in ('data/train', 'data/eval', 'data/dev', 'runs'):
@@ -58,13 +62,13 @@ def handle_init(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
 
 def handle_tokenizer_convert(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     match args.format:
-        case 'huggingface': merges = tokenizers.BPEConverter.huggingface(checkpoint.read_json(args.input))
+        case 'huggingface': merges = tokenizers.BPEConverter.huggingface(files.read_json(args.input))
         case 'tiktoken': merges = tokenizers.BPEConverter.tiktoken(Path(args.input).read_text(encoding = 'utf-8'))
 
     if not merges: parser.error(f'{args.input} gave no merges, is the tokenizer file empty or invalid?')
 
     _ = tokenizers.BPE(merges)
-    checkpoint.write_json(args.output, {'merges': merges}, exclusive = True)
+    files.write_json(args.output, {'merges': merges}, exclusive = True)
 
 def handle_train(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     # arg conflicts
@@ -92,7 +96,7 @@ def handle_train(args: argparse.Namespace, parser: argparse.ArgumentParser) -> N
         config = checkpoint.load_config(args.config or 'model.json')
 
         if args.bpe is not None:
-            bpe = checkpoint.read_json(args.bpe)
+            bpe = files.read_json(args.bpe)
 
             if not bpe.get('merges', []):
                 parser.error(f'{args.bpe} gave no merges, is the tokenizer file empty or invalid?')
@@ -105,7 +109,7 @@ def handle_train(args: argparse.Namespace, parser: argparse.ArgumentParser) -> N
     new = args.checkpoint is None
 
     if new:
-        name = args.run or checkpoint.stamp('file')
+        name = args.run or files.stamp('file')
         folder = Path('runs') / name
         checkpoint_path = folder / (args.name + '.safetensors')
     else:
@@ -128,7 +132,7 @@ def handle_train(args: argparse.Namespace, parser: argparse.ArgumentParser) -> N
 def handle_evaluate(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
     validation.positive(args.max_bytes, 'max bytes')
 
-    checkpoint.write_json(args.output, benchmark.bpb_score(
+    files.write_json(args.output, benchmark.bpb_score(
         checkpoint.load(args.checkpoint)[0],
         list(checkpoint.ByteFiles.load(args.data, args.max_bytes)),
         args.windows
@@ -136,7 +140,7 @@ def handle_evaluate(args: argparse.Namespace, _: argparse.ArgumentParser) -> Non
 
 def handle_benchmark(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
     validation.seed(args.seed)
-    checkpoint.write_json(args.output, benchmark.benchmark(
+    files.write_json(args.output, benchmark.benchmark(
         checkpoint.load(args.checkpoint)[0],
         args.cola_data, args.seed,
         args.epochs, args.split

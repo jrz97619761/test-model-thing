@@ -7,21 +7,23 @@ import mlx.utils as util
 
 import tmt.model.blocks as blocks
 import tmt.model.tokenizers as tokenizers
+
 import tmt.util.validation as validation
+import tmt.util.configs as configs
 
 from typing import Any
 
 type ModelInputs = tuple[int, int, bool]
 
 class Encoder(nn.Module):
-    def __init__(self, config: blocks.Config, aux: blocks.Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         super().__init__()
         self.embed = nn.Embedding(aux['vocab'], config['dim'])
 
     def __call__(self, x: mx.array) -> mx.array: return self.embed(x)
 
 class Decoder(nn.Module):
-    def __init__(self, config: blocks.Config, aux: blocks.Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         super().__init__()
         self.decode = nn.Linear(config['dim'], aux['vocab'])
 
@@ -30,7 +32,7 @@ class Decoder(nn.Module):
         return logits, mx.softmax(logits)[256:257]
 
 class Optimizer:
-    def __init__(self, config: blocks.Config, aux: blocks.Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         self.config = config
         self.aux = aux
 
@@ -62,13 +64,13 @@ class Optimizer:
     def evaluate(self, model: Model) -> None: mx.eval(model.parameters(), self.opt.state)
 
 class Model(nn.Module):
-    def __init__(self, config: blocks.Config, merges: tokenizers.Merges | None = None) -> None:
+    def __init__(self, config: configs.Config, merges: tokenizers.Merges | None = None) -> None:
         super().__init__()
 
         self.tokenizer = tokenizers.Tokenizer() if merges is None else tokenizers.BPE(merges)
         self.config = config
 
-        self.aux: blocks.Config = {'vocab': self.tokenizer.size}
+        self.aux: configs.Config = {'vocab': self.tokenizer.size}
 
         validation.key_exists(config['block'], blocks.BLOCKS)
         validation.key_exists(config['loss'], blocks.LOSSES)

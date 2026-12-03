@@ -1,4 +1,5 @@
-from tmt.runtime.checkpoint import DummyByteFiles, DEFAULT_CONFIG, DEFAULT_GRID, group_config
+from tmt.runtime.checkpoint import DummyByteFiles
+from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, group_config
 from tmt.runtime.runtime import run_manifest, sweep_manifest
 
 def test_run_manifest():

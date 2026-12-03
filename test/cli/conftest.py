@@ -25,9 +25,10 @@ def run_cli(tmp_path, monkeypatch, capsys):
 
 @pytest.fixture
 def workspace(tmp_path, model_settings):
-    from tmt.runtime.checkpoint import group_config
+    from tmt.runtime.checkpoint import validate_config
+    from tmt.util.configs import group_config
 
-    (tmp_path / 'model.json').write_text(json.dumps(group_config(model_settings)))
+    (tmp_path / 'model.json').write_text(json.dumps(group_config(validate_config(model_settings))))
     (tmp_path / 'grid.json').write_text(json.dumps({'seed': [11, 22]}))
     for name, data in (('train', b'abcd'), ('eval', b'efgh'), ('dev', b'ijkl')):
         (tmp_path / f'{name}.bin').write_bytes(data)

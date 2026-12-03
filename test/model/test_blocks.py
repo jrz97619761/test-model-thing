@@ -5,9 +5,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.utils as util
 
-from tmt.model.blocks import BLOCKS, Block, TMT0Block, FieldNames, Fields, FwdOutput, Config, GradTree, BwdOutput
+from tmt.model.blocks import BLOCKS, Block, TMT0Block, FieldNames, Fields, FwdOutput, GradTree, BwdOutput
 from tmt.model.model import Model
 from tmt.util.validation import ValidationError
+from tmt.util.configs import Config
 
 from typing import Any
 

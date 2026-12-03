@@ -10,7 +10,10 @@ from types import SimpleNamespace
 import pytest
 
 from tmt.runtime import checkpoint, runtime
+
 from tmt.util.validation import ValidationError
+import tmt.util.files as files
+import tmt.util.configs as configs
 
 def rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
@@ -68,17 +71,17 @@ def test_byte_pairs_resume_and_archives(make_run, monkeypatch, model_snapshot):
 def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settings):
     run = make_run(updates = 5, intervals = (3, 2, 100, 100))
     records = []
-    original_write = checkpoint.write_json
+    original_write = files.write_json
     def capture(path, value):
         if Path(path).name == 'manifest.json': records.append(value)
         return original_write(path, value)
-    monkeypatch.setattr(checkpoint, 'write_json', capture)
+    monkeypatch.setattr(files, 'write_json', capture)
     run.run()
     assert [(r['run']['status'], r['progress']['completed'], r['progress']['opt']['current']) for r in records] == [
         ('running', 0, 0), ('running', 2, 2), ('running', 4, 4), ('running', 5, 5), ('complete', 5, 5)]
     final = manifest(run)
     assert final == records[-1]
-    assert final['model'] == checkpoint.group_config(model_settings)
+    assert final['model'] == configs.group_config(checkpoint.validate_config(model_settings))
     assert final['intervals'] == {'log': 3, 'save': 2, 'eval': 100, 'sample': 100}
     assert final['sampling'] == {'prompt': 'A', 'seed': 7, 'length': 2}
     assert final['training'] == {'seed': 11, 'updates': 5, 'resume': False}

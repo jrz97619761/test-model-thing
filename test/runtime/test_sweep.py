@@ -9,10 +9,11 @@ import pytest
 
 from tmt.runtime import checkpoint, runtime
 from tmt.util.validation import ValidationError
+import tmt.util.configs as configs
 
 def setup_sweep(tmp_path, model_settings, grid):
     config = tmp_path / 'model.json'
-    config.write_text(json.dumps(checkpoint.group_config(model_settings)))
+    config.write_text(json.dumps(configs.group_config(checkpoint.validate_config(model_settings))))
     grid_path = tmp_path / 'grid.json'
     grid_path.write_text(json.dumps(grid))
     paths = [tmp_path / f'{name}.bin' for name in ('train', 'eval', 'dev')]
@@ -58,7 +59,7 @@ def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
     assert best == min(rows, key = lambda row: row['eval']['full']['bpb'])
     record = json.loads((output / 'sweep.json').read_text())
     assert record['grid'] == {'seed': [11, 22]}
-    assert record['model'] == checkpoint.group_config(model_settings)
+    assert record['model'] == configs.group_config(checkpoint.validate_config(model_settings))
     assert record['training'] == {'seed': 11, 'updates': 1}
     assert record['progress'] == {'completed': 2, 'current': 2}
     assert record['run']['status'] == 'complete'
