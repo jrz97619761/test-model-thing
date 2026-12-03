@@ -6,22 +6,21 @@ import base64
 from tmt.model.tokenizers import BPE, BPEConverter
 from tmt.util.validation import ValidationError
 
-def test_token_ranked_merge():
-    tokenizer = BPE([[97, 98], [257, 97], [258, 98]])
+@pytest.mark.parametrize(('merges', 'examples'), [
+    ([[97, 98], [257, 97], [258, 98]], [(b'abab', [257, 257])]),
+    ([[97, 97], [257, 97], [97, 257]], [(b'aaaaa', [257, 258]), (b'aaa', [258])]),
+], ids = ['ranked', 'overlap'])
+def test_token_merge(merges, examples):
+    tokenizer = BPE(merges)
 
     raw = bytes(range(256)) + b'abababab\xff\x00'
     tokens = tokenizer.encode(raw)
-    
+
     assert b''.join(tokenizer.vocab[token] for token in tokens) == raw
     assert 256 not in tokens
-    assert tokenizer.encode(b'abab') == [257, 257]
     assert tokenizer.size == 260
-
-def test_token_overlapping_merge():
-    tokenizer = BPE([[97, 97], [257, 97], [97, 257]])
-
-    assert tokenizer.encode(b'aaaaa') == [257, 258]
-    assert tokenizer.encode(b'aaa') == [258]
+    for data, expected in examples:
+        assert tokenizer.encode(data) == expected
 
 @pytest.mark.parametrize('value', [
     [],

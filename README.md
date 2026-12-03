@@ -70,7 +70,7 @@ python3 -m tmt
 ### TMT module (Linux/WSL)
 Instructions WIP. Main difference is that the installation of MLX is slightly more complicated, especially for CUDA.
 
-### Workspace initialiation
+### Workspace initialization
 
 Once TMT is installed, you can initialize a TMT workspace by running:
 ```bash
@@ -80,18 +80,20 @@ cd workspace
 tmt init
 ```
 
+Add your training and evaluation files to `data/train/` and `data/eval/`. Sweeps also use `data/dev/`, and the benchmark expects a CoLA TSV at `data/cola/dev.tsv`.
+
 Some example TMT commands below:
 ```bash
 tmt train --seed 325 --run run
 tmt train runs/run/model.safetensors --seed 325 --resume
 
-tmt generate runs/run/model.safetensors sample.bin "The " --seed 325
+tmt generate runs/run/model.safetensors sample.bin "The " --seed 325 --temperature 0.75
 
 tmt evaluate runs/run/model.safetensors eval.json
 
 tmt benchmark runs/run/model.safetensors benchmark.json --seed 325
 
-tmt sweep grid.json sweep.json --seed 325
+tmt sweep grid.json sweeps/demo --seed 325
 ```
 
 ## Contributing

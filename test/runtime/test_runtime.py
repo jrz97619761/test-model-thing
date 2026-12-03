@@ -1,5 +1,3 @@
-import pytest
-
 from tmt.runtime.checkpoint import DummyByteFiles, DEFAULT_CONFIG, DEFAULT_GRID, group_config
 from tmt.runtime.runtime import run_manifest, sweep_manifest
 
@@ -16,39 +14,13 @@ def test_run_manifest():
     assert record == {
         'model': group_config(DEFAULT_CONFIG),
         'data': {
-            'train': {
-                'glob': train_files.pattern,
-                'files': train_files.filenames()
-            },
-            'eval': {
-                'glob': eval_files.pattern,
-                'files': eval_files.filenames(),
-                'max_bytes': 1024
-            }
+            'train': {'glob': 'data/train/**', 'files': []},
+            'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024}
         },
-        'training': {
-            'seed': 11,
-            'updates': 0,
-            'resume': False,
-        },
-        'intervals': {
-            'log': 5,
-            'save': 10,
-            'eval': 15,
-            'sample': 20
-        },
-        'sampling': {
-            'prompt': 'The ',
-            'seed': 11,
-            'length': 8
-        },
-        'progress': {
-            'completed': 0,
-            'opt': {
-                'initial': 0,
-                'current': 0
-            }
-        },
+        'training': {'seed': 11, 'updates': 0, 'resume': False},
+        'intervals': {'log': 5, 'save': 10, 'eval': 15, 'sample': 20},
+        'sampling': {'prompt': 'The ', 'seed': 11, 'length': 8},
+        'progress': {'completed': 0, 'opt': {'initial': 0, 'current': 0}},
         'run': {
             'start': 'Start Time',
             'checkpoint': 'runs/run/model.safetensors',
@@ -72,40 +44,14 @@ def test_sweep_manifest():
         'model': group_config(DEFAULT_CONFIG),
         'grid': DEFAULT_GRID,
         'data': {
-            'train': {
-                'glob': train_files.pattern,
-                'files': train_files.filenames()
-            },
-            'eval': {
-                'glob': eval_files.pattern,
-                'files': eval_files.filenames(),
-                'max_bytes': 1024
-            },
-            'dev': {
-                'glob': dev_files.pattern,
-                'files': dev_files.filenames(),
-                'max_bytes': 1024
-            }
+            'train': {'glob': 'data/train/**', 'files': []},
+            'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024},
+            'dev': {'glob': 'data/dev/**', 'files': [], 'max_bytes': 1024}
         },
-        'training': {
-            'seed': 11,
-            'updates': 0
-        },
-        'intervals': {
-            'log': 5,
-            'save': 10,
-            'eval': 15,
-            'sample': 20
-        },
-        'sampling': {
-            'prompt': 'The ',
-            'seed': 11,
-            'length': 8
-        },
-        'progress': {
-            'completed': 0,
-            'current': 0
-        },
+        'training': {'seed': 11, 'updates': 0},
+        'intervals': {'log': 5, 'save': 10, 'eval': 15, 'sample': 20},
+        'sampling': {'prompt': 'The ', 'seed': 11, 'length': 8},
+        'progress': {'completed': 0, 'current': 0},
         'run': {
             'start': 'Start Time',
             'status': 'running',

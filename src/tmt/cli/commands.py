@@ -73,7 +73,7 @@ METADATA: dict[str, Any] = {
 
 INIT: Arguments = {
     '--output': {
-        'help': 'write only model JSON to PATH; default: initialize current folder'
+        'help': 'write only model JSON to PATH (default initialize current folder)'
     }
 }
 
@@ -109,54 +109,54 @@ TRAIN_BASE: Arguments = {
 
     '--name': {
         'default': 'model',
-        'help': 'safetensors file name; default: model'
+        'help': 'safetensors file name (default model)'
     },
 
     '--updates': {
         'type': int,
         'default': 10000,
-        'help': 'target-token optimizer updates per run; default: 10000'
+        'help': 'target-token optimizer updates per run (default 10000)'
     },
     '--max-bytes': {
         'type': int,
         'default': 8192,
-        'help': 'positive input byte budget (held-out and sweep development); default: 8192'
+        'help': 'positive input byte budget for held-out and sweep development (default 8192)'
     },
 
     '--log-interval': {
         'type': int,
         'default': 100,
-        'help': 'positive loss report interval in updates; default: 100'
+        'help': 'positive loss report interval in updates (default 100)'
     },
     '--save-interval': {
         'type': int,
         'default': 500,
-        'help': 'positive checkpoint save interval in updates; default: 500'
+        'help': 'positive checkpoint save interval in updates (default 500)'
     },
     '--eval-interval': {
         'type': int,
         'default': 1000,
-        'help': 'positive held-out BPB interval in updates; default: 1000'
+        'help': 'positive held-out BPB interval in updates (default 1000)'
     },
     '--sample-interval': {
         'type': int,
         'default': 500,
-        'help': 'maximum sample interval in updates; default: 500'
+        'help': 'maximum sample interval in updates (default 500)'
     },
 
     '--sample-prompt': {
         'default': 'The ',
-        'help': 'fixed nonempty sample prompt; default: \'The \''
+        'help': 'fixed nonempty sample prompt (default \'The \')'
     },
     '--sample-seed': {
         'type': int,
         'default': 11,
-        'help': 'fixed sample seed; default: 11'
+        'help': 'fixed sample seed (default 11)'
     },
     '--sample-length': {
         'type': int,
         'default': 256,
-        'help': 'positive sample token count; default: 256'
+        'help': 'positive byte limit per sample (default 256)'
     }
 }
 
@@ -167,16 +167,16 @@ TRAIN: Arguments = {
     },
 
     '--run': {
-        'help': 'one relative folder name under runs/; default: UTC timestamp with microseconds; excludes checkpoint and --resume'
+        'help': 'one relative folder name under runs/ (default UTC timestamp with microseconds); excludes checkpoint and --resume'
     },
     '--bpe': {
-        'help': 'BPE tokenizer JSON for a fresh run; default: byte mode'
+        'help': 'BPE tokenizer JSON for a fresh run (default byte mode)'
     },
 }
 
 TRAIN_SETTINGS: Arguments = {
     '--config': {
-        'help': 'fresh model JSON; default: model.json in current folder; excludes --resume'
+        'help': 'fresh model JSON (default model.json in current folder); excludes --resume'
     },
 
     '--resume': {
@@ -201,13 +201,13 @@ EVAL: Arguments = {
     '--max-bytes': {
         'type': int,
         'default': 8192,
-        'help': 'positive global input-byte prefix across sorted files; default: 8192'
+        'help': 'positive global input-byte prefix across sorted files (default 8192)'
     },
     '--windows': {
         'type': int,
         'nargs': '+',
         'default': (),
-        'help': 'context lengths in input bytes; default: ()'
+        'help': 'context lengths in input bytes (default ())'
     }
 }
 
@@ -233,12 +233,12 @@ BENCHMARK: Arguments = {
     '--epochs': {
         'type': int,
         'default': 1,
-        'help': 'positive CoLA classifier epochs; default: 1'
+        'help': 'positive CoLA classifier epochs (default 1)'
     },
     '--split': {
         'type': float,
         'default': 0.5,
-        'help': 'contiguous CoLA train fraction; default: 0.5'
+        'help': 'contiguous CoLA train fraction (default 0.5)'
     },
 }
 
@@ -262,12 +262,12 @@ GENERATE: Arguments = {
     '--steps': {
         'type': int,
         'default': 512,
-        'help': 'maximum output steps; default: 512'
+        'help': 'maximum output steps (default 512)'
     },
     '--temperature': {
         'type': float,
         'default': -1.0,
-        'help': 'finite nonnegative sampler temperature; effective minimum: 0.1; default: checkpoint value'
+        'help': 'pass a finite, nonnegative temperature explicitly (effective minimum 0.1)'
     }
 }
 
@@ -282,7 +282,7 @@ SWEEP: Arguments = {
         'help': 'JSON object with nonempty arrays of model values or seed'
     },
     'output': {
-        'help': 'sweep folder for run-NNNN and results.jsonl'
+        'help': 'output directory for sweep.json, results.jsonl, and candidate runs'
     },
 
     '--dev-data': {
@@ -291,7 +291,7 @@ SWEEP: Arguments = {
     },
     '--config': {
         'default': 'model.json',
-        'help': 'base model JSON; default: model.json in current folder'
+        'help': 'base model JSON (default model.json in current folder)'
     }
 }
 
