@@ -278,7 +278,7 @@ def test_block_restore_state_rng(block, monkeypatch, block_init, model_snapshot)
     assert model_snapshot(model) == reset
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache'])
-def test_block_checkpoint(block, tmp_path, block_init, model_snapshot):
+def test_block_checkpoint(block, tmp_path, block_init, model_snapshot, assert_snapshots_match):
     from tmt.runtime.checkpoint import save, load
     from tmt.runtime.benchmark import cola_rollout
 
@@ -315,13 +315,13 @@ def test_block_checkpoint(block, tmp_path, block_init, model_snapshot):
     model.train_step((67, 68, False))
 
     resumed = model_snapshot(model)
-    assert model_snapshot(loaded) == resumed
+    assert_snapshots_match(model_snapshot(loaded), resumed)
     assert loaded.optimizer.opt.state['step'].item() == 3
 
     state = loaded.snapshot()
     assert cola_rollout(loaded, b'ABC').shape == (4, )
     loaded.restore(state)
-    assert model_snapshot(loaded) == resumed
+    assert_snapshots_match(model_snapshot(loaded), resumed)
 
 @pytest.mark.parametrize(('blocktype', 'message'), [
     (Unfrozen, 'must be frozen'),

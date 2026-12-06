@@ -206,7 +206,7 @@ def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call
 
 @pytest.mark.parametrize('resume', [False, True], ids = ['fresh', 'resume'])
 @pytest.mark.parametrize('phase', ['update', 'sample', 'eval', 'save'])
-def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, model_settings, model_snapshot, resume, phase):
+def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, model_settings, model_snapshot, assert_snapshots_match, resume, phase):
     train = tmp_path / 'train.bin'
     held = tmp_path / 'eval.bin'
     train.write_bytes(b'ABC')
@@ -251,7 +251,7 @@ def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, mod
     losses = [json.loads(line) for line in (tmp_path / 'manifest/model/loss.jsonl').read_text().splitlines()]
     assert [row['opt_step'] for row in losses] == [step]
     loaded, _ = checkpoint.load(saved)
-    assert model_snapshot(loaded) == model_snapshot(expected)
+    assert_snapshots_match(model_snapshot(loaded), model_snapshot(expected))
 
 @pytest.mark.parametrize(('docs', 'merges', 'updates', 'scored_bytes', 'targets'), [
     ([b'ABCD', b'EFG'], None, 7, 5, None),

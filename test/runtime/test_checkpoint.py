@@ -137,7 +137,7 @@ def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call
     with pytest.raises(ValidationError, match = 'seed'):
         seed(value)
 
-def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, monkeypatch):
+def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, assert_snapshots_match, monkeypatch):
     import json
     import mlx.core as mx
     from mlx.utils import tree_flatten
@@ -180,7 +180,7 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, mon
 
     model.train_step((257, 97, False))
     loaded.train_step((257, 97, False))
-    assert model_snapshot(loaded) == model_snapshot(model)
+    assert_snapshots_match(model_snapshot(loaded), model_snapshot(model))
     assert loaded.optimizer.opt.state['step'].item() == 3
 
 @pytest.fixture
