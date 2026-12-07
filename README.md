@@ -102,6 +102,12 @@ There aren't really that many rules to contributing here! Just be nice, abide by
 
 I have opened GitHub discussions for this repo so go discuss ideas, share cool results, ask questions, etc there. You can also open an issue or PR if you want to contribute directly! As mentioned previously, AI contributions are welcome. Thank you :)
 
+### Branches
+
+The ```dev``` branch is the main development branch and all PRs should target it. The ```stable``` branch is only updated every so often when new features are fully completed and bug testing is done.
+
+For now everyone should clone the ```dev``` branch for experimenting with new ideas and only clone ```stable``` if you're trying to train a large model for longer periods of time.
+
 ## Side note about me and my vision
 
 The original project, a miniature proof-of-concept RNN implementation, was something I (a high school dev) worked on throughout July and August of 2026. Given I had barely dabbled in ML prior to that I spent what was effectively 1.5 months trying ideas, making prototypes, and failing. _(I have been very interested in programming for the past decade or so though, so I do kind of have a head start.)_ Throughout that time, and since, I learned a lot about machine learning, however, and I still have a lot to learn (everyone does lol). I'm excited to keep going though! TMT will continue to grow just as I continue to learn.
