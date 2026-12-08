@@ -15,6 +15,7 @@ class EvaluationModel:
 
     def restore(self, saved):
         self.state = saved
+        self.replays.append([])
 
     def evaluate(self):
         pass
@@ -136,7 +137,140 @@ def test_bpe_bpb_scores_bytes_and_reencodes_context(evaluation_model):
         assert window['bpb'] == pytest.approx(expected)
         assert window['bpb_common'] == pytest.approx(expected)
         assert window['bpb_delta'] == pytest.approx(0)
-    assert model.replays == [[257, 258, 120], [98], [100], [257], [258]]
+    # the full pass skips the last token, which has no target, and the window-2 context b'ab' reuses its full score
+    assert [replay for replay in model.replays if replay] == [[257, 258], [98], [100], [258]]
+
+def reference_bpb_score(model, documents, windows):
+    # the per-token algorithm bpb_score must match: one host sync per target, every window target rescored from reset
+    from tmt.runtime.benchmark import bpb_targets
+
+    documents = list(documents)
+    encoded = [model.tokenizer.encode(document) for document in documents]
+    targets = bpb_targets(model, documents, encoded)
+    common_start = max(windows, default = None)
+    common = [common_start is not None and target[2] >= common_start for target in targets]
+    scored_bytes = sum(target[3] for target in targets)
+    common_bytes = sum(target[3] for target, chosen in zip(targets, common) if chosen)
+    snapshot = model.snapshot()
+
+    def step(token):
+        import mlx.core as mx
+        (_, _, _), (logits, _) = model.step(mx.array(token), frozen = True)
+        return logits
+
+    def nll(logits, target):
+        import mlx.core as mx
+        return float((mx.logsumexp(logits) - logits[target]).item())
+
+    def bpb(losses, common_only = False):
+        if common_only:
+            if not common_bytes: return None
+            return sum(loss for loss, chosen in zip(losses, common) if chosen) / (math.log(2.0) * common_bytes)
+        return sum(losses) / (math.log(2.0) * scored_bytes)
+
+    try:
+        full = []
+        for tokens in encoded:
+            model.reset()
+            for index, current in enumerate(tokens):
+                if index: full.append(nll(logits, current))
+                logits = step(current)
+            model.evaluate()
+
+        by_window = []
+        for window in windows:
+            losses = []
+            for document, token, start, _ in targets:
+                model.reset()
+                for current in model.tokenizer.encode(document[max(0, start - window) : start]): logits = step(current)
+                losses.append(nll(logits, token))
+            by_window.append(losses)
+    finally:
+        model.restore(snapshot)
+        model.evaluate()
+
+    baseline = bpb(full, common_only = True)
+    scores = []
+    for window, losses in zip(windows, by_window):
+        window_common = bpb(losses, common_only = True)
+        scores.append({
+            'window': window, 'bpb': bpb(losses), 'bpb_common': window_common,
+            'bpb_delta': None if window_common is None else window_common - baseline
+        })
+
+    return {
+        'inputs': sum(len(document) for document in documents),
+        'full': {'targets': len(targets), 'scored_bytes': scored_bytes, 'bpb': bpb(full)},
+        'common': {
+            'targets': sum(common), 'scored_bytes': common_bytes, 'bpb': baseline
+        } if common_start is not None else None,
+        'windows': scores,
+    }
+
+def right_context_tokenizer():
+    from tmt.model.tokenizers import BPE
+
+    # merges b'ab' only when no b'c' follows anywhere, so b'ab' re-encodes differently from a document prefix
+    class RightContext(BPE):
+        def encode(self, data): return list(data) if b'c' in data else super().encode(data)
+
+    return RightContext([[97, 98]])
+
+BPB_DOCUMENTS = [b'> the boat\n', b'> the lake at dusk\n', b'ab', b'> the boat\n', b'x', b'abcab', b'> abc']
+
+@pytest.mark.parametrize('merges', [None, [[116, 104], [257, 101], [32, 116], [62, 32]], 'right-context'],
+                         ids = ['bytes', 'bpe', 'right-context'])
+@pytest.mark.parametrize('windows', [(), (1, ), (3, 64), (2, 5, 9, 200)], ids = ['none', 'one', 'short-long', 'four'])
+@pytest.mark.parametrize('flush', [2, 128])
+def test_bpb_matches_reference(model_init, model_snapshot, monkeypatch, merges, windows, flush):
+    import tmt.runtime.benchmark as benchmark
+
+    model = model_init(merges = [[97, 98]] if merges == 'right-context' else merges)
+    if merges == 'right-context': model.tokenizer = right_context_tokenizer()
+    model.train_step((65, 66, False))
+    before = model_snapshot(model)
+
+    monkeypatch.setattr(benchmark, 'BPB_FLUSH', flush)
+    assert benchmark.bpb_score(model, BPB_DOCUMENTS, windows) == reference_bpb_score(model, BPB_DOCUMENTS, windows)
+    assert model_snapshot(model) == before
+
+@pytest.mark.parametrize(('documents', 'windows', 'merges', 'steps', 'reference'), [
+    # full 3 + 3; window 8 reuses every full score; window 2 reuses starts 1 and 2 and runs b' a' once for both
+    ([b'> ab', b'> ac'], (2, 8), None, 8, 30),
+    # b'ab' re-encodes to [257], unlike the document prefix [97, 98], so window 4 runs it
+    ([b'abcd'], (4, ), 'right-context', 4, 9),
+], ids = ['shared-context', 'unstable-prefix'])
+def test_bpb_reuses_and_dedupes_runs(model_init, spy, documents, windows, merges, steps, reference):
+    from tmt.runtime.benchmark import bpb_score
+
+    model = model_init(merges = [[97, 98]] if merges else None)
+    if merges: model.tokenizer = right_context_tokenizer()
+
+    calls = spy(model, 'step')
+    expected = reference_bpb_score(model, documents, windows)
+    assert len(calls) == reference
+
+    del calls[:]
+    assert bpb_score(model, documents, windows) == expected
+    assert len(calls) == steps
+
+@pytest.mark.parametrize('fail_at', [1, 5, 7], ids = ['first-step', 'full-pass', 'window-pass'])
+def test_bpb_restores_state_after_failure(model_init, model_snapshot, monkeypatch, fail_at):
+    from tmt.runtime.benchmark import bpb_score
+
+    model = model_init()
+    model.train_step((65, 66, False))
+    before = model_snapshot(model)
+    original, calls = model.step, []
+
+    def step(*args, **kwargs):
+        calls.append(None)
+        if len(calls) == fail_at: raise RuntimeError('injected')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model, 'step', step)
+    with pytest.raises(RuntimeError, match = 'injected'): bpb_score(model, [b'> ab', b'> ac'], (2, 8))
+    assert model_snapshot(model) == before
 
 def test_benchmark_real_model(tmp_path, model_init, monkeypatch):
     from mlx.utils import tree_flatten

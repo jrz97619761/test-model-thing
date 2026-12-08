@@ -37,10 +37,10 @@ def model_init(model_settings):
     from tmt.model.model import Model
     from tmt.model.blocks import Config
 
-    def create(overrides: Config = {}, model_seed = 11):
+    def create(overrides: Config = {}, model_seed = 11, merges = None):
         with preserve_seed():
             seed(model_seed)
-            return Model({**model_settings, **overrides})
+            return Model({**model_settings, **overrides}, merges)
 
     return create
 

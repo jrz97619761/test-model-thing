@@ -112,6 +112,9 @@ BPB_SENTENCES: tuple[bytes, ...] = (
 
 BPB_WINDOWS: tuple[int, ...] = (1, 8, 32, 128)
 
+# frozen steps between async evaluations: bounds the lazy graph without a host wait on every token
+BPB_FLUSH = 128
+
 type BPBTarget = tuple[bytes, int, int, int]
 
 def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Sequence[int]]) -> list[BPBTarget]:
@@ -135,6 +138,9 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
     targets = bpb_targets(model, documents, encoded)
     validation.require(targets, 'bit-per-byte eval requires at least 1 byte pair')
 
+    # (document, token index) of each target, in bpb_targets order
+    positions = [(doc, index) for doc, tokens in enumerate(encoded) for index in range(1, len(tokens))]
+
     common_start = max(windows, default = None)
     common = [
         common_start is not None and target[2] >= common_start
@@ -146,13 +152,24 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
     common_bytes = sum(target[3] for target, chosen in zip(targets, common) if chosen)
 
     snapshot = model.snapshot()
+    pending: list[mx.array] = []
+    steps = 0
 
-    def eval(byte) -> mx.array:
-        (_, _, _), (logits, _) = model.step(mx.array(byte), frozen = True)
+    def step(token: int) -> mx.array:
+        nonlocal steps
+        (_, _, _), (logits, _) = model.step(mx.array(token), frozen = True)
+
+        steps += 1
+        if steps % BPB_FLUSH == 0 and pending:
+            mx.async_eval(pending)
+            pending.clear()
+
         return logits
 
-    def nll(logits: mx.array, target: mx.array) -> float:
-        return float((mx.logsumexp(logits) - logits[target]).item())
+    def nll(logits: mx.array, target: int) -> mx.array:
+        loss = mx.logsumexp(logits) - logits[target]
+        pending.append(loss)
+        return loss
 
     def bpb(losses: list[float], common_only = False) -> float | None:
         if common_only:
@@ -164,30 +181,48 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
         return sum(losses) / (math.log(2.0) * scored_bytes)
 
     try:
-        full = []
+        # every pass starts from this evaluated reset state, so starting one does not wait on queued work
+        model.reset()
+        fresh = model.snapshot()
+
+        full: list[mx.array] = []
         for tokens in encoded:
-            model.reset()
-            logits = None
+            model.restore(fresh)
+            for index in range(1, len(tokens)): full.append(nll(step(tokens[index - 1]), tokens[index]))
 
-            for index, current in enumerate(tokens):
-                if index: full.append(nll(logits, current))
-                logits = eval(current)
+        by_window: list[list[mx.array]] = [[None] * len(targets) for _ in windows]
 
-            model.evaluate()
+        # a context that starts at byte 0 and re-encodes to the document's own token prefix has the full-context score.
+        # Other contexts are grouped by bytes: equal bytes encode to equal tokens, so each distinct context runs once.
+        prefix: dict[int, bool] = {}
+        contexts: dict[bytes, list[tuple[int, int]]] = {}
 
-        by_window = []
-        for window in windows:
-            losses = []
+        for slot, window in enumerate(windows):
+            for target, ((document, _, start, _), (doc, index)) in enumerate(zip(targets, positions)):
+                context = document[max(0, start - window) : start]
 
-            for target in targets:
-                model.reset()
-                context = target[0][max(0, target[2] - window) : target[2]]
+                if start <= window:
+                    if target not in prefix: prefix[target] = model.tokenizer.encode(context) == encoded[doc][:index]
+                    if prefix[target]:
+                        by_window[slot][target] = full[target]
+                        continue
 
-                for current in model.tokenizer.encode(context): logits = eval(current)
-                losses.append(nll(logits, target[1]))
+                contexts.setdefault(context, []).append((slot, target))
 
-            by_window.append(losses)
-        
+        for context, uses in contexts.items():
+            model.restore(fresh)
+            for current in model.tokenizer.encode(context): logits = step(current)
+
+            scored: dict[int, mx.array] = {}
+            for slot, target in uses:
+                token = targets[target][1]
+                if token not in scored: scored[token] = nll(logits, token)
+                by_window[slot][target] = scored[token]
+
+        mx.eval(full, by_window)
+        full = [float(loss.item()) for loss in full]
+        by_window = [[float(loss.item()) for loss in losses] for losses in by_window]
+
     finally:
         model.restore(snapshot)
         model.evaluate()
