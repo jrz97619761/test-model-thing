@@ -54,7 +54,6 @@ def sample(model: model.Model, prompt: str, steps: int, seed: int):
 def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float = -1.0):
     validation.seed(seed)
     validation.finite(temp, 'temperature')
-    validation.positive(temp, 'temperature', strict = False)
 
     validation.require(prompt, 'prompt cannot be empty')
     validation.require(steps >= 0, 'cannot have negative generation length')

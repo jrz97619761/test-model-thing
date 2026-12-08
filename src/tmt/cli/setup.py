@@ -25,10 +25,12 @@ invoke = tmt.invoke
 
 @functools.wraps(invoke)
 def invoke_wrapper(ctx):
+    from tmt.util.validation import ValidationError
+
     try: return invoke(ctx)
     except click.ClickException: raise
     except click.exceptions.Exit: pass
-    except Exception as err: raise click.ClickException(str(err)) from err
+    except (ValidationError, OSError) as err: raise click.ClickException(str(err)) from err
 
 tmt.invoke = invoke_wrapper
 
@@ -61,11 +63,11 @@ arg_seed = functools.partial(click.argument, 'seed', type = int, help = 'RNG see
 
 opt_length = functools.partial(
     click.option, '--length', type = int, default = 2048,
-    help = 'Output length'
+    help = 'Evaluation length'
 )
 opt_steps = functools.partial(
     click.option, '--steps', type = int, default = 1000,
-    help = 'Optimizer steps to run'
+    help = 'Steps'
 )
 
 opt_intervals = functools.partial(
@@ -89,8 +91,11 @@ def opt_data(
     if dev: globs['dev'] = 'data/dev/**'
     if cola: globs['cola'] = 'data/cola/dev.tsv'
 
+    defaults = tuple(globs.values())
+
     return functools.partial(
-        click.option, '--data', type = str, nargs = len(globs), default = tuple(globs.values()),
+        click.option, '--data', type = str, nargs = len(globs),
+        default = defaults if len(globs) > 1 else defaults[0],
         help = f'{len(globs)} dataset glob(s), including: {format_iterable(tuple(globs.keys()))}'
     )
 
@@ -108,4 +113,4 @@ def can_write(path: Path) -> bool:
 
     else:
         from rich.prompt import Confirm
-        return Confirm.ask(f'Overwrite {'directory' if path.is_dir() else 'file'} [bold]{str(path)}[/bold]?', default = False)
+        return Confirm.ask(f'{'Wipe directory' if path.is_dir() else 'Overwrite file'} [bold]{str(path)}[/bold]?', default = False)

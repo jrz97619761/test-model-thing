@@ -60,22 +60,23 @@ def tokenizer_convert(format: str, input: Path, output: Path):
     '''
 
     import tmt.model.tokenizers as tokenizers
+
     import tmt.util.files as files
+    import tmt.util.validation as validation
 
     with setup.CONSOLE.status('Converting tokenizer'):
         match format:
             case 'huggingface': merges = tokenizers.BPEConverter.huggingface(files.read_json(input))
             case 'tiktoken': merges = tokenizers.BPEConverter.tiktoken(input.read_text(encoding = 'utf-8'))
 
-    if not merges:
-        setup.CONSOLE.print(f'[yellow]{str(input)} gave no merges, is the tokenizer file empty or invalid?[/yellow]')
+    validation.require(merges, f'{str(input)} gave no merges, is the tokenizer file empty or invalid?')
 
     with setup.CONSOLE.status('Writing converted JSON to file') as status:
         tokenizers.BPE(merges)
         
         with setup.pause_status(status):
             if setup.can_write(output):
-                files.write_json(output, {'merges': merges}, exclusive = True)
+                files.write_json(output, {'merges': merges})
 
     setup.CONSOLE.print(f'[green]Tokenizer converted. Path: [bold]{output.resolve()}[/bold][/green]')
 
@@ -91,7 +92,7 @@ def train():
 @setup.opt_intervals()
 @setup.opt_sample()
 @setup.opt_length()
-@setup.opt_steps()
+@setup.opt_steps(help = 'Optimizer steps')
 @setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path')
 @click.option('--run', type = str, help = 'Custom run folder name')
 @click.option('--name', type = str, default = 'model', help = 'Model checkpoint name')
@@ -154,7 +155,7 @@ def train_start(
 @setup.opt_intervals()
 @setup.opt_sample()
 @setup.opt_length()
-@setup.opt_steps()
+@setup.opt_steps(help = 'Optimizer steps')
 def train_resume(
     checkpoint: Path, seed: int, data: tuple[str, ...],
     intervals: tuple[int, ...], sample: tuple[str, int, int], length: int, steps: int
@@ -200,7 +201,7 @@ def bench():
 @setup.opt_data(train = False, eval = True, dev = False, cola = False)()
 @setup.opt_length()
 @click.option('--window', type = int, multiple = True, help = 'BPB windows to test. Can be set multiple times')
-def bench_eval(checkpoint: Path, output: Path, data: tuple[str, ...], length: int, window: tuple[int, ...]):
+def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: tuple[int, ...]):
     '''Evaluate a checkpoint using bit-per-byte metrics.'''
 
     import tmt.util.validation as validation
@@ -214,7 +215,7 @@ def bench_eval(checkpoint: Path, output: Path, data: tuple[str, ...], length: in
     with setup.CONSOLE.status('Evaluating model'):
         files.write_json(output, benchmark.bpb_score(
             checkpoint_tmt.load(checkpoint)[0],
-            list(checkpoint_tmt.ByteFiles.load(data[0], length)),
+            list(checkpoint_tmt.ByteFiles.load(data, length)),
             window
         ))
 
@@ -227,7 +228,7 @@ def bench_eval(checkpoint: Path, output: Path, data: tuple[str, ...], length: in
 @setup.opt_data(train = False, eval = False, dev = False, cola = True)()
 @click.option('--epochs', type = int, default = 1, help = 'CoLA classifier epochs')
 @click.option('--split', type = float, default = 0.5, help = 'CoLA train fraction')
-def bench_bench(checkpoint: Path, output: Path, seed: int, data: tuple[str, ...], epochs: int, split: float):
+def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: int, split: float):
     '''Benchmark a checkpoint using bit-per-byte metrics and CoLA (corpus of linguistic acceptability).'''
 
     import tmt.util.validation as validation
@@ -241,7 +242,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: tuple[str, ...]
     with setup.CONSOLE.status('Benchmarking model'):
         files.write_json(output, benchmark.benchmark(
             checkpoint_tmt.load(checkpoint)[0],
-            data[0], seed,
+            data, seed,
             epochs, split
         ))
 
@@ -252,9 +253,9 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: tuple[str, ...]
 @setup.arg_path(folder = False, writeable = True)('output', help = 'Output text path')
 @click.argument('prompt', help = 'Generation prompt')
 @setup.arg_seed()
-@setup.opt_length()
+@setup.opt_steps(help = 'Generation steps')
 @click.option('--temp', type = float, default = -1.0, help = 'Generation temperature')
-def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int, temp: float):
+def generate(checkpoint: Path, output: Path, prompt: str, seed: int, steps: int, temp: float):
     '''Generate text output using a checkpoint.'''
 
     import tmt.util.validation as validation
@@ -268,7 +269,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
     with setup.CONSOLE.status('Generating output'):
         generated = runtime.generate(
             checkpoint_tmt.load(checkpoint)[0],
-            prompt, length, seed, temp
+            prompt, steps, seed, temp
         )
 
         with open(output, 'wb') as file: file.write(generated)
@@ -284,7 +285,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 @setup.opt_intervals()
 @setup.opt_sample()
 @setup.opt_length()
-@setup.opt_steps()
+@setup.opt_steps(help = 'Optimizer steps')
 @click.option('--name', type = str, default = 'model', help = 'Base model checkpoint name')
 def sweep(
     grid: Path, config: Path, output: Path, seed: int, data: tuple[str, ...],

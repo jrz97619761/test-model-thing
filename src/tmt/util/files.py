@@ -31,7 +31,7 @@ def wipe(path: validation.FilePath, keep_dirs: bool = True) -> None:
     if not path.exists(): return
 
     if path.is_dir() and not path.is_symlink():
-        for item in path.iterdir(): wipe(item)
+        for item in path.iterdir(): wipe(item, keep_dirs = keep_dirs)
         if not keep_dirs: path.rmdir()
 
     else: path.unlink()
