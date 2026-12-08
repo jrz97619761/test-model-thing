@@ -417,11 +417,16 @@ def test_config_rejects_overflowing_json_bound(tmp_path, key, match):
     with pytest.raises(ValidationError, match = match):
         load_config(path)
 
-def test_config_rejects_nonfinite_bound_in_checkpoint_metadata():
+@pytest.mark.parametrize(('overrides', 'match'), [
+    ({'lr': (40000, float('inf'), 0.0005)}, "'lr upper' should be finite"),
+    ({'lr': (1, 2)}, 'learning rate must have 3 entries'),
+    ({'lr': (1, 2, 0.001, 3)}, 'learning rate must have 3 entries'),
+    ({'tie': 1}, "config key 'tie'"),
+], ids = ['inf-upper', 'short-lr', 'long-lr', 'tie'])
+def test_validate_config_rejects(overrides, match):
     from tmt.runtime.checkpoint import validate_config
 
-    with pytest.raises(ValidationError, match = "'lr upper' should be finite"):
-        validate_config({**DEFAULT_CONFIG, 'lr': (40000, float('inf'), 0.0005)})
+    with pytest.raises(ValidationError, match = match): validate_config({**DEFAULT_CONFIG, **overrides})
 
 @pytest.mark.parametrize('lr', [[1, 2], [1, 2, 0.001, 3]], ids = ['short', 'long'])
 def test_checkpoint_rejects_lr_length(saved_checkpoint, monkeypatch, forbid_call, lr):
@@ -435,5 +440,3 @@ def test_checkpoint_rejects_lr_length(saved_checkpoint, monkeypatch, forbid_call
     path.write_bytes(len(raw).to_bytes(8, 'little') + raw)
     monkeypatch.setattr(mx, 'load', forbid_call)
     with pytest.raises(ValidationError, match = 'learning rate must have 3 entries'): checkpoint.load(path)
-    with pytest.raises(ValidationError, match = 'learning rate must have 3 entries'):
-        checkpoint.validate_config({**DEFAULT_CONFIG, 'lr': tuple(lr)})

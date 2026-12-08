@@ -89,11 +89,8 @@ class Model(nn.Module):
         validation.key_exists(config['block'], blocks.BLOCKS)
         validation.key_exists(config['loss'], blocks.LOSSES)
 
-        tie = config.get('tie', False)
-        validation.instance(tie, bool, 'config key \'tie\'')
-
         self.encoder = Encoder(config, self.aux)
-        self.decoder = Decoder(config, self.aux, self.encoder if tie else None)
+        self.decoder = Decoder(config, self.aux, self.encoder if config.get('tie', False) else None)
 
         self.optimizer = Optimizer(config, self.aux)
 
@@ -183,16 +180,18 @@ class Model(nn.Module):
         )
 
         self.update(params)
+        sparse: list[tuple[mx.array, mx.array]] = []
 
         for i, block in enumerate(self.blocks):
             grad = grads['blocks'][i]
             templates = dict(util.tree_flatten(grad))
 
             adjusted, traces, aux = block.grads((byte, states[i], auxiliary[i]), grad, probegrads[i])
-            self.merge_grads(grads, i, templates, adjusted, aux)
+            self.merge_grads(grads, i, templates, adjusted, aux, sparse)
 
             block.commit(states[i], traces)
 
+        self.scatter_sparse(grads, sparse)
         self.evaluate()
 
         mx.eval(loss, *terms.values())
@@ -203,7 +202,7 @@ class Model(nn.Module):
 
     def merge_grads(
         self, grads: blocks.GradTree, i: int, templates: dict[str, mx.array], adjusted: blocks.GradTree, aux: blocks.Fields,
-        sparse: list[tuple[mx.array, mx.array]] | None = None
+        sparse: list[tuple[mx.array, mx.array]]
     ) -> None:
         validation.arrays_match(dict(util.tree_flatten(adjusted)), templates, 'adjusted gradient')
 
@@ -222,8 +221,12 @@ class Model(nn.Module):
             validation.require(ids.ndim == 1 and ids.dtype == mx.int32, 'sparse encoder gradient ids should be a 1D int32 array')
             validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'sparse encoder gradient rows')
 
-            if sparse is not None: sparse.append((ids, rows))
-            else: grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
+            sparse.append((ids, rows))
+
+    @staticmethod
+    def scatter_sparse(grads: blocks.GradTree, sparse: list[tuple[mx.array, mx.array]]) -> None:
+        # layer by layer in block order, after the dense gradients, so the batched and single-stream paths sum alike
+        for ids, rows in sparse: grads['encoder']['embed']['weight'] = grads['encoder']['embed']['weight'].at[ids].add(rows)
 
     # batched training: one optimizer update over parallel streams, averaging the per-stream objective
 
@@ -275,14 +278,6 @@ class Model(nn.Module):
     def batch_reset(self, rows: list[int]) -> None:
         for block in self.blocks: block.batch_reset(rows)
 
-    def batch_train_step(
-        self, currents: list[int], targets: list[int], weights: list[float], metrics: dict[str, float] | None = None
-    ) -> tuple[mx.array, list[float]]:
-        loss, nll, terms = self.batch_dispatch(currents, targets, weights, wait = True)
-        if metrics is not None: metrics.update({name: float(value.item()) for name, value in terms.items()})
-
-        return loss, nll.tolist()
-
     def batch_dispatch(
         self, currents: list[int], targets: list[int], weights: list[float], wait: bool = False
     ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
@@ -317,8 +312,7 @@ class Model(nn.Module):
 
             block.batch_commit(states[i], traces)
 
-        # scatter layer by layer in block order so a single stream sums exactly like train_step
-        for ids, rows in sparse: grads['encoder']['embed']['weight'] = grads['encoder']['embed']['weight'].at[ids].add(rows)
+        self.scatter_sparse(grads, sparse)
 
         # one evaluation per update: parameters, optimizer state, block runtime state, and metrics together
         self.optimizer.apply(

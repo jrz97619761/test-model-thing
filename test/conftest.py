@@ -85,3 +85,37 @@ def assert_snapshots_match():
             assert flat(actual[name]) == pytest.approx(values, rel = 0, abs = 1e-6 * scale), name
 
     return check
+
+# batched training
+
+@pytest.fixture
+def pairs():
+    # (current, target) pairs of one document, ending at stop
+    return lambda doc: list(zip(doc, [*doc[1:], 256]))
+
+@pytest.fixture
+def train_batched(pairs):
+    # row r trains streams[r] and resets when it starts a document; every row stops with the shortest stream.
+    # Returns the loss and per-row nll of each update
+    def train(model, streams, weights):
+        rows = [[(index == 0, *pair) for doc in docs for index, pair in enumerate(pairs(doc))] for docs in streams]
+        results = []
+        for step in zip(*rows):
+            model.batch_reset([row for row, (start, _, _) in enumerate(step) if start])
+            loss, nll, _ = model.batch_dispatch([token for _, token, _ in step], [target for _, _, target in step], weights, wait = True)
+            results.append((loss, nll.tolist()))
+        return results
+
+    return train
+
+@pytest.fixture
+def assert_snapshots_close(model_snapshot):
+    import mlx.core as mx
+
+    # multi-row kernels round differently from the single-stream path, so batched runs compare within tolerance
+    def check(actual, expected, prefix = ('parameters', ), rtol = 1e-4, atol = 5e-5):
+        left, right = ({key: value for key, value in model_snapshot(model).items() if key.startswith(prefix)} for model in (actual, expected))
+        assert left.keys() == right.keys()
+        for key in right: assert mx.allclose(mx.array(left[key]), mx.array(right[key]), rtol = rtol, atol = atol).item(), key
+
+    return check

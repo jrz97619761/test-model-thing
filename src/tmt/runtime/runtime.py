@@ -10,7 +10,6 @@ import tmt.util.validation as validation
 
 import mlx.core as mx
 
-import os
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -143,12 +142,6 @@ def run_manifest(
     }
 
 class TrainingRun:
-    @staticmethod
-    def select(data: validation.FilePath | checkpoint.ByteFiles) -> checkpoint.ByteFiles:
-        # a glob is expanded now; an already expanded selection is reused as is
-        if isinstance(data, (str, os.PathLike)): return checkpoint.ByteFiles(data)
-        return data.copy()
-
     def __init__(
             self,
             path: validation.FilePath, data: validation.FilePath | checkpoint.ByteFiles, eval_data: validation.FilePath | checkpoint.ByteFiles,
@@ -173,8 +166,10 @@ class TrainingRun:
 
         # file handling
 
-        self.files = TrainingRun.select(data).shuffle(self.seed)
-        self.eval_files = TrainingRun.select(eval_data)
+        # a glob is expanded now; an already expanded selection is reused as is
+        select = lambda data: data.copy() if isinstance(data, checkpoint.ByteFiles) else checkpoint.ByteFiles(data)
+        self.files = select(data).shuffle(self.seed)
+        self.eval_files = select(eval_data)
 
         if resume: self.model, self.config = checkpoint.load(self.path)
         else:
@@ -223,10 +218,7 @@ class TrainingRun:
     def opt_step(self) -> int: return int(self.model.optimizer.opt.state['step'].item())
 
     @staticmethod
-    def validate(
-        seed: int, updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int],
-        batch: int = 1
-    ):
+    def validate(seed: int, updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int], batch: int):
         validation.seed(seed)
         validation.instance(batch, int, 'batch')
         validation.positive(batch, 'batch')
@@ -303,7 +295,10 @@ class TrainingRun:
     def save(self) -> None:
         checkpoint.save(self.checkpoint, self.model, self.config, self.model.tokenizer.mergelist())
         self.saved = True
+        self.write_manifest()
 
+    def write_manifest(self) -> None:
+        # the manifest names the checkpoint once it exists: after a save, or from the start of a resumed run
         checkpoint.write_json(self.manifest_dir / 'manifest.json', run_manifest(
             self.config, self.files, self.eval_files,
             self.seed, self.updates, self.resume,
@@ -312,7 +307,7 @@ class TrainingRun:
             (self.sample_prompt, self.sample_seed, self.sample_length),
 
             self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-            self.stamp[0], str(self.checkpoint.resolve()),
+            self.stamp[0], str(self.checkpoint.resolve()) if self.resume or self.saved else None,
             self.status, self.error_type, self.error_msg, self.batch
         ))
 
@@ -355,32 +350,29 @@ class TrainingRun:
                 self.nll_sum += nll
                 self.nll_bytes += len(self.model.tokenizer.decode(target))
 
-    @staticmethod
-    def batch_results(update: tuple[Any, ...]) -> tuple[mx.array, dict[str, float], list[tuple[int, float]]]:
-        loss, nll, terms, targets, pairs = update
-        components = {name: float(value.item()) for name, value in terms.items()}
-        return loss, components, [(target, value) for target, value, pair in zip(targets, nll.tolist(), pairs) if pair]
-
     def batch_pass(self) -> None:
         start = self.completed
         documents = (tokens for data in self.files.get() if (tokens := self.model.tokenizer.encode(data)))
         streams: list[Iterator[tuple[int, int]]] = [iter(())] * self.batch     # per row: (current, target) pairs
 
-        # an update queued on the GPU whose results are not read yet. The next update is built and queued before they
-        # are, so host work overlaps GPU work. The graph is built in the same order either way
-        pending: tuple[Any, ...] | None = None
+        # updates queued on the GPU whose results are not read yet, at most one between steps. The next update is built
+        # and queued before they are, so host work overlaps GPU work. The graph is built in the same order either way
+        queued: list[tuple[Any, ...]] = []
+
+        def results(update: tuple[Any, ...]) -> tuple[mx.array, dict[str, float], list[tuple[int, float]]]:
+            loss, nll, terms, targets, pairs = update
+            components = {name: float(value.item()) for name, value in terms.items()}
+            return loss, components, [(target, value) for target, value, pair in zip(targets, nll.tolist(), pairs) if pair]
 
         self.model.reset()  # checkpoints saved during and after the pass hold reset single-stream block state
         self.model.batch_begin(self.batch)
         try:
             while True:
                 # read the results first when recording them reads model state, or an interrupt will save
-                if pending is not None and (self.interrupted or self.due(self.completed + 1)):
-                    update, pending = pending, None
-                    self.record(*self.batch_results(update))
+                if queued and (self.interrupted or self.due(self.completed + 1)): self.record(*results(queued.pop()))
 
-                if self.completed + (pending is not None) >= self.updates: break
-                if pending is None: self.check_interrupt()
+                if self.completed + len(queued) >= self.updates: break
+                if not queued: self.check_interrupt()
 
                 # a finished row resets and takes the next document; once none are left it idles, resetting every step
                 pairs, resets = [], []
@@ -398,16 +390,14 @@ class TrainingRun:
                 currents, targets = ([0 if pair is None else pair[i] for pair in pairs] for i in (0, 1))
                 weights = [0.0 if pair is None else 1.0 for pair in pairs]
 
-                previous, pending = pending, (*self.model.batch_dispatch(currents, targets, weights), targets, pairs)
-                if previous is not None: self.record(*self.batch_results(previous))
+                queued.append((*self.model.batch_dispatch(currents, targets, weights), targets, pairs))
+                if len(queued) > 1: self.record(*results(queued.pop(0)))
 
-            if pending is not None:
-                update, pending = pending, None
-                self.record(*self.batch_results(update))
+            if queued: self.record(*results(queued.pop()))
 
         except BaseException:
             # a failure while building the next update still counts the queued one, as a sequential loop would have
-            if pending is not None: self.tally(*self.batch_results(pending))
+            if queued: self.tally(*results(queued.pop()))
             raise
 
         finally: self.model.batch_end()
@@ -465,17 +455,7 @@ class TrainingRun:
             for name in ('loss.jsonl', 'samples.jsonl', 'eval.jsonl'):
                 with open(self.manifest_dir / name, 'a' if self.resume else 'w'): pass
 
-            checkpoint.write_json(self.manifest_dir / 'manifest.json', run_manifest(
-                self.config, self.files, self.eval_files,
-                self.seed, self.updates, self.resume,
-
-                (self.log_interval, self.save_interval, self.eval_interval, self.sample_interval),
-                (self.sample_prompt, self.sample_seed, self.sample_length),
-
-                self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                self.stamp[0], str(self.checkpoint.resolve()) if self.resume else None,
-                self.status, self.error_type, self.error_msg, self.batch
-            ))
+            self.write_manifest()
 
             train_pass = self.batch_pass if self.batch > 1 else self.single_pass
             while self.completed < self.updates: train_pass()
@@ -501,17 +481,7 @@ class TrainingRun:
 
         finally:
             try:
-                checkpoint.write_json(self.manifest_dir / 'manifest.json', run_manifest(
-                    self.config, self.files, self.eval_files,
-                    self.seed, self.updates, self.resume,
-
-                    (self.log_interval, self.save_interval, self.eval_interval, self.sample_interval),
-                    (self.sample_prompt, self.sample_seed, self.sample_length),
-
-                    self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                    self.stamp[0], str(self.checkpoint.resolve()) if self.resume or self.saved else None,
-                    self.status, self.error_type, self.error_msg, self.batch
-                ))
+                self.write_manifest()
 
                 if self.completed != self.logged: self.report_loss()
 
@@ -545,14 +515,8 @@ def inspect(path: validation.FilePath) -> dict[str, Any]:
     return summary
 
 def validate_batched(block_types: Iterable[type[blocks.Block]], loss_types: Iterable[type[blocks.Loss]]) -> None:
-    for block in block_types:
-        validation.require(
-            all(getattr(block, name) is not getattr(blocks.Block, name) for name in blocks.BATCH_METHODS),
-            f'block {block.__name__} does not support batched training'
-        )
-
-    for loss in loss_types:
-        validation.require(loss.batch_loss is not blocks.Loss.batch_loss, f'loss {loss.__name__} does not support batched training')
+    for kind, types in (('block', block_types), ('loss', loss_types)):
+        for cls in types: validation.require(cls.batched(), f'{kind} {cls.__name__} does not support batched training')
 
 # sweep run
 
@@ -657,8 +621,7 @@ def sweep_run(
     candidate: SweepCandidate, output: Path, name: str,
     data: checkpoint.ByteFiles, eval_data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
 
-    updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int], max_bytes: int,
-    batch: int = 1
+    updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int], max_bytes: int, batch: int
 ) -> SweepExecution:
     run_path = output / f'{name}_{candidate[0]:04d}'
     run_path.mkdir(parents = True, exist_ok = True)
@@ -681,7 +644,7 @@ def sweep_run(
 def sweep_result(
     candidate: SweepCandidate, execution: SweepExecution,
     data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
-    updates: int, max_bytes: int, batch: int = 1
+    updates: int, max_bytes: int, batch: int
 ) -> dict[str, Any]:
     index, seed, config = candidate
     model, checkpoint_dir, score = execution
@@ -739,12 +702,15 @@ def sweep(
     status = 'running'
     error_type = error_msg = ''
 
-    checkpoint.write_json(output / 'sweep.json', sweep_manifest(
-        config, grid,
-        train_files, eval_files, dev_files,
-        seed, updates, intervals, sampling, max_bytes,
-        completed, current, start, status, error_type, error_msg, batch
-    ))
+    def write_manifest() -> None:
+        checkpoint.write_json(output / 'sweep.json', sweep_manifest(
+            config, grid,
+            train_files, eval_files, dev_files,
+            seed, updates, intervals, sampling, max_bytes,
+            completed, current, start, status, error_type, error_msg, batch
+        ))
+
+    write_manifest()
 
     try:
         for index, values in enumerate(
@@ -764,12 +730,7 @@ def sweep(
             rows.append(row)
 
             completed += 1
-            checkpoint.write_json(output / 'sweep.json', sweep_manifest(
-                config, grid,
-                train_files, eval_files, dev_files,
-                seed, updates, intervals, sampling, max_bytes,
-                completed, current, start, status, error_type, error_msg, batch
-            ))
+            write_manifest()
 
         status = 'complete'
 
@@ -785,12 +746,6 @@ def sweep(
 
         raise
 
-    finally:
-        checkpoint.write_json(output / 'sweep.json', sweep_manifest(
-            config, grid,
-            train_files, eval_files, dev_files,
-            seed, updates, intervals, sampling, max_bytes,
-            completed, current, start, status, error_type, error_msg, batch
-        ))
+    finally: write_manifest()
 
     return min(rows, key = lambda row: row['eval']['full']['bpb'])

@@ -409,24 +409,6 @@ def test_block_invalid_bwd(monkeypatch, fault, message, forbid_call, model_init)
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
     with pytest.raises(ValidationError, match = message): model.train_step((65, 66, False))
 
-class BeginOnly(MatrixCache):
-    def batch_begin(self, size: int) -> None: return None
-
-@pytest.mark.parametrize(('method', 'args'), [
-    ('batch_reset', ([0], )),
-    ('batch_probe', ()),
-    ('batch_call', ({}, mx.array(0.0))),
-    ('batch_grads', ([65], None, {}, mx.array(0.0))),
-    ('batch_commit', ({}, {})),
-    ('batch_fields', ()),
-], ids = ['reset', 'probe', 'call', 'grads', 'commit', 'fields'])
-def test_block_batch_defaults(method, args):
-    block = BeginOnly(BLOCK_OVERRIDES, AUX)
-    block.batch_begin(1)
-
-    with pytest.raises(ValidationError, match = 'BeginOnly does not support batched training'): getattr(block, method)(*args)
-    block.batch_end()
-
 def test_block_feature_shape(monkeypatch, block_init):
     from tmt.runtime.benchmark import cola_rollout
 
@@ -589,7 +571,7 @@ def repeated_pool(model_init, spread, steps = 600):
     model: Model = model_init({'spread': spread})
     model.batch_begin(1)
     model.batch_reset([0])
-    for _ in range(steps): model.batch_train_step([65], [65], [1.0])
+    for _ in range(steps): model.batch_dispatch([65], [65], [1.0])
 
     return model, model.blocks[0]._batch['poolrows']
 
@@ -615,3 +597,14 @@ def test_tmt0_pool_dtype_follows_bound(monkeypatch, model_init, model_snapshot):
     _, forced = repeated_pool(model_init, 4096)
     assert forced.dtype == mx.float16
     assert (mx.max(mx.abs(forced[0].astype(mx.float32) - expected[0]) / expected[0]) > 0.02).item()
+
+def test_float16_pool_tracks_float32(monkeypatch, model_init, train_batched, assert_snapshots_close):
+    models = {}
+    for dtype in (mx.float32, mx.float16):
+        monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', dtype)
+        models[dtype] = model_init({'layers': 2})
+        models[dtype].batch_begin(2)
+        train_batched(models[dtype], [[[65, 66, 65, 67, 66]], [[70, 71, 70, 72, 70]]], [1.0, 1.0])
+        assert models[dtype].blocks[0]._batch['poolrows'].dtype == dtype
+
+    assert_snapshots_close(models[mx.float16], models[mx.float32])

@@ -138,19 +138,12 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
     targets = bpb_targets(model, documents, encoded)
     validation.require(targets, 'bit-per-byte eval requires at least 1 byte pair')
 
-    # (document, token index) of each target, in bpb_targets order
-    positions = [(doc, index) for doc, tokens in enumerate(encoded) for index in range(1, len(tokens))]
+    return bpb_summary(documents, targets, windows, *bpb_losses(model, encoded, targets, windows))
 
-    common_start = max(windows, default = None)
-    common = [
-        common_start is not None and target[2] >= common_start
-        for target in targets
-    ]
-    common_targets = sum(common)
-
-    scored_bytes = sum(target[3] for target in targets)
-    common_bytes = sum(target[3] for target, chosen in zip(targets, common) if chosen)
-
+def bpb_losses(
+    model: model.Model, encoded: list[Sequence[int]], targets: list[BPBTarget], windows: tuple[int, ...]
+) -> tuple[list[float], list[list[float]]]:
+    """Next-token loss in nats of every target with its full context, then with each window of context."""
     snapshot = model.snapshot()
     pending: list[mx.array] = []
     steps = 0
@@ -171,14 +164,8 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
         pending.append(loss)
         return loss
 
-    def bpb(losses: list[float], common_only = False) -> float | None:
-        if common_only:
-            if not common_bytes: return None
-
-            nll = sum(loss for loss, chosen in zip(losses, common) if chosen)
-            return nll / (math.log(2.0) * common_bytes)
-
-        return sum(losses) / (math.log(2.0) * scored_bytes)
+    # (document, token index) of each target, in bpb_targets order
+    positions = [(doc, index) for doc, tokens in enumerate(encoded) for index in range(1, len(tokens))]
 
     try:
         # every pass starts from this evaluated reset state, so starting one does not wait on queued work
@@ -220,12 +207,30 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
                 by_window[slot][target] = scored[token]
 
         mx.eval(full, by_window)
-        full = [float(loss.item()) for loss in full]
-        by_window = [[float(loss.item()) for loss in losses] for losses in by_window]
+        return [float(loss.item()) for loss in full], [[float(loss.item()) for loss in losses] for losses in by_window]
 
     finally:
         model.restore(snapshot)
         model.evaluate()
+
+def bpb_summary(
+    documents: list[bytes], targets: list[BPBTarget], windows: tuple[int, ...], full: list[float], by_window: list[list[float]]
+) -> dict[str, Any]:
+    # common targets have at least the longest window of context, so every window scores them alike
+    common_start = max(windows, default = None)
+    common = [common_start is not None and target[2] >= common_start for target in targets]
+
+    scored_bytes = sum(target[3] for target in targets)
+    common_bytes = sum(target[3] for target, chosen in zip(targets, common) if chosen)
+
+    def bpb(losses: list[float], common_only = False) -> float | None:
+        if common_only:
+            if not common_bytes: return None
+
+            nll = sum(loss for loss, chosen in zip(losses, common) if chosen)
+            return nll / (math.log(2.0) * common_bytes)
+
+        return sum(losses) / (math.log(2.0) * scored_bytes)
 
     bpb_common = bpb(full, common_only = True)
 
@@ -248,7 +253,7 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
             'bpb': bpb(full)
         },
         'common': {
-            'targets': common_targets,
+            'targets': sum(common),
             'scored_bytes': common_bytes,
             'bpb': bpb_common,
         } if common_start is not None else None,

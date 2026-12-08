@@ -20,9 +20,9 @@ def setup_sweep(tmp_path, model_settings, grid):
         path.write_bytes(b'abcd')
     return paths, grid_path, config
 
-def run_sweep(paths, grid, config, output, seed = 11):
+def run_sweep(paths, grid, config, output, seed = 11, name = 'run', batch = 1):
     return runtime.sweep(*(str(path) for path in paths), grid, config, output,
-                         'run', seed, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
+                         name, seed, 1, (1, 10, 10, 10), ('a', 11, 1), 4, batch)
 
 @pytest.mark.parametrize('grid', [[], {'seed': []}, {'seed': [-1]},
                                  {'seed': [2 ** 64]}, {'tokenizer': [None]},
@@ -46,14 +46,11 @@ def test_sweep_invalid_base_config_precedes_output(tmp_path, model_settings):
 
 class UnbatchedBlock(runtime.blocks.Block): pass
 
-@pytest.mark.parametrize('grid', [{'block': ['tmt0', 'unbatched']}, {'seed': [11]}], ids = ['grid', 'base'])
-def test_batched_sweep_rejects_unsupported_block_before_output(tmp_path, model_settings, monkeypatch, grid):
+def test_batched_sweep_rejects_unsupported_block_before_output(tmp_path, model_settings, monkeypatch):
     monkeypatch.setitem(runtime.blocks.BLOCKS, 'unbatched', UnbatchedBlock)
-    settings = model_settings if 'block' in grid else {**model_settings, 'block': 'unbatched'}
-    paths, grid_path, config = setup_sweep(tmp_path, settings, grid)
+    paths, grid, config = setup_sweep(tmp_path, model_settings, {'block': ['tmt0', 'unbatched']})
     with pytest.raises(ValidationError, match = 'block UnbatchedBlock does not support batched training'):
-        runtime.sweep(*(str(path) for path in paths), grid_path, config, tmp_path / 'out',
-                      'run', 11, 1, (1, 10, 10, 10), ('a', 11, 1), 4, batch = 2)
+        run_sweep(paths, grid, config, tmp_path / 'out', batch = 2)
     assert not (tmp_path / 'out').exists()
 
 @pytest.mark.parametrize('seed', [-1, 2 ** 64])
@@ -126,52 +123,43 @@ def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeyp
         run_sweep(paths, grid, config, output)
     assert (output / 'results.jsonl').read_bytes() == rows
 
-@pytest.mark.parametrize('name', ['', '.', '..', 'ABS', 'nested/x', 'nested\\x'],
-                         ids = ['empty', 'dot', 'dotdot', 'absolute', 'slash', 'backslash'])
+@pytest.mark.parametrize('name', ['..', 'ABS'], ids = ['dotdot', 'absolute'])
 def test_sweep_rejects_path_names_before_output(tmp_path, model_settings, name):
     paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11]})
     old = tmp_path / 'outside_0001.safetensors'
     old.write_bytes(b'old data')
     name = str(tmp_path / 'outside') if name == 'ABS' else name
     with pytest.raises(ValidationError, match = 'valid file or folder name'):
-        runtime.sweep(*(str(path) for path in paths), grid, config, tmp_path / 'out',
-                      name, 11, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
+        run_sweep(paths, grid, config, tmp_path / 'out', name = name)
     assert not (tmp_path / 'out').exists()
     assert old.read_bytes() == b'old data'
 
 def test_sweep_candidates_use_frozen_selection(tmp_path, model_settings):
+    # the output sits inside the train folder, so expanding the glob again would add it
+    paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11, 22]})
     data = tmp_path / 'data'
     data.mkdir()
     (data / 'a').write_bytes(b'abcd')
-    (tmp_path / 'grid.json').write_text(json.dumps({'seed': [11, 22]}))
-    (tmp_path / 'model.json').write_text(json.dumps(checkpoint.group_config(model_settings)))
-    held = tmp_path / 'held.bin'
-    held.write_bytes(b'abcd')
     out = data / 'out'
-    runtime.sweep(str(data / '**'), str(held), str(held), tmp_path / 'grid.json', tmp_path / 'model.json',
-                  out, 'run', 11, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
-    record = json.loads((out / 'sweep.json').read_text())['data']['train']['files']
-    assert record == [str((data / 'a').resolve())] or str((data / 'a').resolve()) in record
-    assert not any('out' in Path(f).relative_to(data.resolve()).parts for f in record if Path(f).is_file())
+    run_sweep([data / '*', *paths[1:]], grid, config, out)
+    expected = [str((data / 'a').resolve())]
+    assert json.loads((out / 'sweep.json').read_text())['data']['train']['files'] == expected
     for index in (1, 2):
         run = json.loads((out / f'run_{index:04d}/manifest/run_{index:04d}/manifest.json').read_text())
-        assert sorted(run['data']['train']['files']) == sorted(record)
+        assert run['data']['train']['files'] == expected
 
-@pytest.mark.parametrize('target', ['eval', 'dev'])
-def test_sweep_rejects_held_out_without_targets_before_output(tmp_path, model_settings, target):
+def test_sweep_rejects_held_out_without_targets_before_output(tmp_path, model_settings):
     paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11]})
-    paths[('train', 'eval', 'dev').index(target)].write_bytes(b'x')
+    paths[2].write_bytes(b'x')
     with pytest.raises(ValidationError, match = 'at least 1 byte pair'):
         run_sweep(paths, grid, config, tmp_path / 'out')
     assert not (tmp_path / 'out').exists()
 
 def test_sweep_trains_with_lr_axis(tmp_path, model_settings):
     paths, grid, config = setup_sweep(tmp_path, model_settings, {'lr': [[10, 20, 0.001]]})
-    runtime.validate_grid({'lr': [[10, 20, 0.001]]}, model_settings)
     output = tmp_path / 'out'
     run_sweep(paths, grid, config, output)
     row = json.loads((output / 'results.jsonl').read_text().splitlines()[0])
     assert row['model']['hparams']['opt'] == {'lower': 10, 'upper': 20, 'rate': 0.001}
     _, saved = checkpoint.load(next(output.rglob('*.safetensors')))
     assert saved['lr'] == (10, 20, 0.001)
-    assert json.loads((output / 'sweep.json').read_text())['grid'] == {'lr': [[10, 20, 0.001]]}

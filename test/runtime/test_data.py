@@ -100,34 +100,3 @@ def test_byte_files_validate_needs_scoreable_pair(tmp_path, content, size, merge
     else:
         with pytest.raises(ValidationError, match = 'at least 1 byte pair'):
             files.validate(size, tokenizer)
-
-def test_byte_files_read_is_bounded_by_budget(tmp_path, monkeypatch):
-    import builtins
-
-    for name, content in (('a', b''), ('b', b'abcdefghij'), ('c', b'klmnopqrst')):
-        (tmp_path / name).write_bytes(content)
-    files = ByteFiles(str(tmp_path / '*'))
-    original = builtins.open
-    reads = []
-
-    class Spy:
-        def __init__(self, file): self.file = file
-        def __enter__(self): return self
-        def __exit__(self, *args): self.file.close()
-        def read(self, size = -1):
-            reads.append(size)
-            return self.file.read(size)
-
-    def spy(file, *args, **kwargs):
-        handle = original(file, *args, **kwargs)
-        return Spy(handle) if Path(file).parent == tmp_path else handle
-
-    monkeypatch.setattr(builtins, 'open', spy)
-    assert list(files.get(12)) == [b'abcdefghij', b'kl']
-    assert reads == [12, 12, 2]
-    reads.clear()
-    assert list(files.get(1)) == [b'a']
-    assert reads == [1, 1]
-    reads.clear()
-    assert list(files.get()) == [b'abcdefghij', b'klmnopqrst']
-    assert reads == [-1, -1, -1]

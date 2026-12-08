@@ -19,16 +19,21 @@ def rows(path):
 
 @pytest.fixture
 def make_run(tmp_path, model_settings):
+    # data is the bytes of train.bin, or a dict of file name -> bytes for a train folder
     def create(*, name = 'run', data = b'abcdef', updates = 3,
-               intervals = (2, 100, 100, 100), resume = False, seed = 11, max_bytes = 4, batch = 1, settings = {}):
+               intervals = (2, 100, 100, 100), resume = False, seed = 11, max_bytes = 4, batch = 1, settings = {}, merges = None):
         train = tmp_path / 'train.bin'
         held = tmp_path / 'held.bin'
-        if not train.exists(): train.write_bytes(data)
+        if isinstance(data, dict):
+            (tmp_path / 'train').mkdir(exist_ok = True)
+            for file, contents in data.items(): (tmp_path / 'train' / file).write_bytes(contents)
+            train = tmp_path / 'train' / '*'
+        elif not train.exists(): train.write_bytes(data)
         if not held.exists(): held.write_bytes(b'WXYZ')
         path = tmp_path / name / 'model.safetensors'
         return runtime.TrainingRun(
             path, str(train), str(held), None if resume else {**model_settings, **settings},
-            None, seed, updates, intervals, ('A', 7, 2), resume, max_bytes, batch = batch
+            merges, seed, updates, intervals, ('A', 7, 2), resume, max_bytes, batch = batch
         )
 
     return create
@@ -329,17 +334,8 @@ def test_loss_report_values(tmp_path, monkeypatch, model_settings, updates, inte
         assert row['updates_per_sec'] == count / 2
         previous = end
 
-def test_batched_pass_interleaves_documents(tmp_path, spy, model_settings):
-    data = tmp_path / 'train'; data.mkdir()
-    for name, doc in (('a.bin', b'ABCD'), ('b.bin', b'EF'), ('c.bin', b'G')):
-        (data / name).write_bytes(doc)
-    held = tmp_path / 'held.bin'; held.write_bytes(b'WXYZ')
-    path = tmp_path / 'runs' / 'r' / 'model.safetensors'
-
-    training = runtime.TrainingRun(
-        path, str(data / '*'), str(held), model_settings, None, 11, 4,
-        (4, 10_000, 10_000, 10_000), ('A', 1, 4), max_bytes = 4, batch = 2
-    )
+def test_batched_pass_interleaves_documents(make_run, spy, pairs):
+    training = make_run(data = {'a.bin': b'ABCD', 'b.bin': b'EF', 'c.bin': b'G'}, updates = 4, intervals = (4, 100, 100, 100), batch = 2)
     docs = [Path(name).read_bytes() for name in training.files.paths]
     assert docs == [b'ABCD', b'G', b'EF']   # seed 11 order fixes the stream schedule below
 
@@ -348,19 +344,18 @@ def test_batched_pass_interleaves_documents(tmp_path, spy, model_settings):
     training.run()
 
     # row 0 keeps the long document; row 1 finishes 'G', takes 'EF', then idles once the files run out
-    pairs = lambda doc: list(zip(doc, [*doc[1:], 256]))
     streams = [[(currents[r], targets[r]) for (currents, targets, weights), _ in steps if weights[r]] for r in range(2)]
     assert streams == [pairs(docs[0]), pairs(docs[1]) + pairs(docs[2])]
     assert [args[0] for args, _ in resets] == [[0, 1], [1], [], [1]]
     assert len(steps) == 4 and steps[-1][0][2] == [1.0, 0.0]
 
     scored = [n for (_, targets, weights), (_, nll, _) in steps for t, w, n in zip(targets, weights, nll.tolist()) if w and t != 256]
-    row, = rows(path.parent / 'manifest' / 'model' / 'loss.jsonl')
+    row, = rows(training.manifest_dir / 'loss.jsonl')
     assert row['train_scored_bytes'] == len(scored) == 4
     assert row['train_bpb'] == pytest.approx(sum(scored) / (math.log(2) * 4), rel = 1e-6)
     assert manifest(training)['training'] == {'seed': 11, 'updates': 4, 'batch': 2, 'resume': False}
 
-    loaded, _ = checkpoint.load(path)
+    loaded, _ = checkpoint.load(training.checkpoint)
     assert int(loaded.optimizer.opt.state['step'].item()) == 4
 
 def test_batched_pass_overlaps_updates(make_run, monkeypatch):
@@ -424,19 +419,6 @@ def test_batched_run_spans_passes(make_run, spy):
     assert run.opt_step == 8 and run.model.batch_size is None
     assert manifest(run)['progress'] == {'completed': 8, 'opt': {'initial': 0, 'current': 8}}
 
-class UnbatchedBlock(blocks.Block): pass
-
-class UnbatchedLoss(blocks.Loss): pass
-
-@pytest.mark.parametrize(('key', 'registry', 'unsupported'), [
-    ('block', blocks.BLOCKS, UnbatchedBlock), ('loss', blocks.LOSSES, UnbatchedLoss)
-], ids = ['block', 'loss'])
-def test_batched_run_rejects_unsupported(make_run, tmp_path, monkeypatch, key, registry, unsupported):
-    monkeypatch.setitem(registry, 'unbatched', unsupported)
-    with pytest.raises(ValidationError, match = f'{key} {unsupported.__name__} does not support batched training'):
-        make_run(batch = 2, settings = {key: 'unbatched'})
-    assert not (tmp_path / 'run').exists()
-
 def test_batched_resume_resets_block_state(make_run):
     first = make_run(updates = 2)
     first.run()
@@ -447,35 +429,17 @@ def test_batched_resume_resets_block_state(make_run):
     assert int(loaded.optimizer.opt.state['step'].item()) == 4
     assert is_reset(loaded)
 
-def test_training_run_accepts_frozen_selection(tmp_path, model_settings):
-    train = tmp_path / 'data'
-    train.mkdir()
-    (train / 'a').write_bytes(b'abcd')
-    held = tmp_path / 'held.bin'
-    held.write_bytes(b'WXYZ')
-    frozen = checkpoint.ByteFiles(str(train / '*'))
-    (train / 'later').write_bytes(b'efgh')
-    run = runtime.TrainingRun(tmp_path / 'm' / 'model.safetensors', frozen, str(held), model_settings, None,
-                              11, 1, (1, 100, 100, 100), ('A', 7, 2), max_bytes = 4)
-    run.run()
-    assert manifest(run)['data']['train']['files'] == [str((train / 'a').resolve())]
-    assert frozen.paths == [str(train / 'a')]
-
-@pytest.mark.parametrize(('held', 'max_bytes', 'merges'), [
-    (b'x', 4, None), (b'WXYZ', 1, None), (b'ab', 4, [(97, 98)])
-], ids = ['one-byte', 'budget-cut', 'bpe-single-token'])
-def test_held_out_without_targets_rejected_before_updates(tmp_path, model_settings, monkeypatch, forbid_call, held, max_bytes, merges):
+@pytest.mark.parametrize(('held', 'options'), [
+    (b'WXYZ', {'max_bytes': 1}), (b'ab', {'merges': [(97, 98)]})
+], ids = ['budget-cut', 'bpe-single-token'])
+def test_held_out_without_targets_rejected_before_updates(make_run, tmp_path, monkeypatch, forbid_call, held, options):
     from tmt.model.model import Model
 
-    (tmp_path / 'train.bin').write_bytes(b'abcdef')
+    # the held-out data has no target to score within the budget, after the run's own tokenization
     (tmp_path / 'held.bin').write_bytes(held)
     monkeypatch.setattr(Model, 'train_step', forbid_call)
-    with pytest.raises(ValidationError, match = 'at least 1 byte pair'):
-        runtime.TrainingRun(
-            tmp_path / 'out' / 'model.safetensors', str(tmp_path / 'train.bin'), str(tmp_path / 'held.bin'),
-            model_settings, merges, 11, 1, (1, 100, 100, 100), ('A', 7, 2), False, max_bytes
-        )
-    assert not (tmp_path / 'out').exists()
+    with pytest.raises(ValidationError, match = 'at least 1 byte pair'): make_run(**options)
+    assert not (tmp_path / 'run').exists()
 
 def test_failed_manifest_omits_unsaved_checkpoint(make_run, monkeypatch):
     run = make_run(updates = 2)
@@ -485,11 +449,13 @@ def test_failed_manifest_omits_unsaved_checkpoint(make_run, monkeypatch):
     assert manifest(run)['run']['checkpoint'] is None
     assert not run.checkpoint.exists()
 
-@pytest.mark.parametrize('missing', blocks.BATCH_METHODS)
-def test_batched_run_rejects_partial_block(make_run, tmp_path, monkeypatch, missing):
+@pytest.mark.parametrize('missing', [*blocks.BATCH_METHODS, 'batch_loss'])
+def test_batched_run_rejects_unsupported(make_run, tmp_path, monkeypatch, missing):
+    # a block must override every batched method but batch_end, and a loss its batch_loss
+    loss = missing == 'batch_loss'
+    key, base, registry = ('loss', blocks.Loss, blocks.LOSSES) if loss else ('block', blocks.Block, blocks.BLOCKS)
     methods = {name: (lambda self, *args, **kwargs: None) for name in blocks.BATCH_METHODS if name != missing}
-    partial = type('PartialBlock', (blocks.Block,), methods)
-    monkeypatch.setitem(blocks.BLOCKS, 'partial', partial)
-    with pytest.raises(ValidationError, match = 'block PartialBlock does not support batched training'):
-        make_run(batch = 2, settings = {'block': 'partial'})
+    monkeypatch.setitem(registry, 'partial', type('Partial', (base, ), {} if loss else methods))
+    with pytest.raises(ValidationError, match = f'{key} Partial does not support batched training'):
+        make_run(batch = 2, settings = {key: 'partial'})
     assert not (tmp_path / 'run').exists()

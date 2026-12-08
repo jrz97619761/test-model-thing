@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import os
@@ -375,12 +376,9 @@ class ByteFiles:
         return names
 
     def copy(self) -> ByteFiles:
-        # same selection without expanding the glob again
-        files = object.__new__(ByteFiles)
+        # same selection without expanding the glob again; only paths changes afterwards, through shuffle
+        files = copy.copy(self)
         files.paths = list(self.paths)
-        files.directories = set(self.directories)
-        files.pattern = self.pattern
-
         return files
 
     @staticmethod

@@ -64,6 +64,9 @@ class Block(nn.Module):
     # batched training (optional): runtime-only streams with a leading batch axis, never saved in checkpoints.
     # A block opts in by overriding every method below except batch_end.
 
+    @classmethod
+    def batched(cls) -> bool: return all(getattr(cls, name) is not getattr(Block, name) for name in BATCH_METHODS)
+
     def unbatched(self) -> NoReturn: raise validation.ValidationError(f'block {type(self).__name__} does not support batched training')
 
     def batch_begin(self, size: int) -> None: self.unbatched()
@@ -183,7 +186,10 @@ class Loss:
     # batched fields carry a leading batch axis and a per-row 'weight' (0 for idle streams). Returns the weighted
     # loss and the unweighted next-token cross-entropy of every row in nats; metrics hold weighted scalar means.
     def batch_loss(self, fields: Fields, metrics: Fields) -> tuple[mx.array, mx.array]:
-        validation.require(False, f'loss {type(self).__name__} does not support batched training')
+        raise validation.ValidationError(f'loss {type(self).__name__} does not support batched training')
+
+    @classmethod
+    def batched(cls) -> bool: return cls.batch_loss is not Loss.batch_loss
 
 # implementations
 

@@ -144,15 +144,12 @@ def test_interrupt_wrapper(monkeypatch, capsys):
     sys.excepthook(KeyboardInterrupt, KeyboardInterrupt(), None)
     assert capsys.readouterr().err == 'tmt: interrupted\n'
 
-@pytest.mark.parametrize('prompt', ['--help', '-h'])
-def test_help_flag_after_terminator_is_a_prompt(run_cli, tmp_path, prompt):
-    code, stdout, stderr = run_cli(
-        'generate', '--seed', '1', '--temperature', '1', 'missing.safetensors', 'out.bin', '--', prompt
-    )
-    assert code == 1
-    assert '## generate' not in stdout and 'error' in stderr
+@pytest.mark.parametrize(('argv', 'routed'), [
+    (['--', '--help'], False), (['--', '-h'], False), (['--help', '--', 'x'], True)
+], ids = ['long-prompt', 'short-prompt', 'help'])
+def test_help_flag_and_terminator(run_cli, tmp_path, argv, routed):
+    # a help flag after the terminator is a prompt; before it, the command still shows its help
+    code, stdout, stderr = run_cli('generate', '--seed', '1', '--temperature', '1', 'missing.safetensors', 'out.bin', *argv)
+    if routed: assert code == 0 and stdout.startswith('## generate')
+    else: assert code == 1 and '## generate' not in stdout and 'error' in stderr
     assert not (tmp_path / 'out.bin').exists()
-
-def test_help_before_terminator_still_routes(run_cli, manual):
-    code, stdout, _ = run_cli('generate', '--help', '--', 'x')
-    assert code == 0 and stdout.startswith('## generate')
