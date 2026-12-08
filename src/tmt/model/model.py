@@ -21,12 +21,24 @@ class Encoder(nn.Module):
     def __call__(self, x: mx.array) -> mx.array: return self.embed(x)
 
 class Decoder(nn.Module):
-    def __init__(self, config: blocks.Config, aux: blocks.Config) -> None:
+    def __init__(self, config: blocks.Config, aux: blocks.Config, encoder: Encoder | None = None) -> None:
         super().__init__()
-        self.decode = nn.Linear(config['dim'], aux['vocab'])
+
+        # tied: logits reuse the encoder table, read at call time so traced parameter updates apply.
+        # The getter is a plain attribute, so the shared table appears once in the parameter tree.
+        if encoder is None: self.decode = nn.Linear(config['dim'], aux['vocab'])
+        else:
+            self.bias = mx.zeros((aux['vocab'], ))
+            self._table = lambda: encoder.embed.weight
+
+    @property
+    def tied(self) -> bool: return 'decode' not in self
+
+    def logits(self, x: mx.array) -> mx.array:
+        return x @ self._table().T + self.bias if self.tied else self.decode(x)
 
     def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
-        logits = self.decode(x)
+        logits = self.logits(x)
         return logits, mx.softmax(logits)[256:257]
 
 class Optimizer:
@@ -77,8 +89,11 @@ class Model(nn.Module):
         validation.key_exists(config['block'], blocks.BLOCKS)
         validation.key_exists(config['loss'], blocks.LOSSES)
 
+        tie = config.get('tie', False)
+        validation.instance(tie, bool, 'config key \'tie\'')
+
         self.encoder = Encoder(config, self.aux)
-        self.decoder = Decoder(config, self.aux)
+        self.decoder = Decoder(config, self.aux, self.encoder if tie else None)
 
         self.optimizer = Optimizer(config, self.aux)
 
@@ -238,7 +253,7 @@ class Model(nn.Module):
                     states.append(state)
                     auxiliary.append(aux)
 
-                output = self.decoder.decode(x)
+                output = self.decoder.logits(x)
                 terms = {}
 
                 loss, nll = self.loss.batch_loss({

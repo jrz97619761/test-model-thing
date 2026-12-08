@@ -8,6 +8,7 @@ Use `tmt help` for the whole manual and `tmt help COMMAND` for one command. The 
 - Byte mode is the default. Token IDs 0 through 255 represent bytes. ID 256 marks stop and BPE merge IDs start at 257. A fresh train run can opt into BPE with `--bpe`. A resumed run reads its tokenizer from the checkpoint.
 - Commands that require `--seed` accept integers from 0 through `2**64 - 1`. Put command options after the command name.
 - A model JSON file has required `core.modules` (`block`, `loss`), `core.dimensions` (`dim`, `layers`, `spread`), `hparams.opt` (`lower`, `upper`, `rate`), and `hparams.temp`. Put extension settings in the optional `custom` object. TMT rejects any other top-level group. The bundled block is `tmt0`, and the bundled losses are `tmt0` and `ceonly`. Use `tmt init` to see the default values.
+- Set `custom.tie` to `true` to tie the output head to the input embedding table, for any block. The logits become `x · Eᵀ + bias`, which removes one vocabulary-by-`dim` matrix. Tied checkpoints store `decoder.bias` in place of `decoder.decode.weight` and `decoder.decode.bias`, and they load only with a config that also sets `tie`. The default is `false`.
 - TMT writes version-2 Safetensors checkpoints with the resolved model config, tokenizer merges, model parameters, block state and traces, and optimizer state. Loading checks the metadata and tensor names, shapes, and dtypes. The checkpoint supplies the model and tokenizer settings for evaluation, generation, inspection, and resume.
 
 ## init

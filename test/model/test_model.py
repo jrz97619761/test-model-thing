@@ -74,6 +74,27 @@ def test_model_stop_token(model_init):
     }, {})
     assert float(loss.item()) == pytest.approx(expected)
 
+def test_model_tied_head(model_init):
+    untied, tied = model_init(), model_init({'tie': True})
+    vocab, dim = tied.encoder.embed.weight.shape
+    assert untied.count() - tied.count() == vocab * dim
+
+    assert set(tied.decoder.parameters()) == {'bias'}
+    assert tied.decoder.tied and not untied.decoder.tied
+
+    x = mx.arange(dim, dtype = mx.float32) * 0.1
+    logits, stop = tied.decoder(x)
+    assert mx.allclose(logits, tied.encoder.embed.weight @ x + tied.decoder.bias, atol = 1e-5).item()
+    assert mx.allclose(stop, mx.softmax(logits)[256:257]).item()
+
+    # one table: an update to the encoder changes the logits
+    tied.encoder.embed.weight = tied.encoder.embed.weight * 2.0
+    assert mx.allclose(tied.decoder.logits(x), 2.0 * logits - tied.decoder.bias, atol = 1e-5).item()
+
+def test_model_tie_validation(model_init):
+    from tmt.util.validation import ValidationError
+    with pytest.raises(ValidationError, match = 'tie'): model_init({'tie': 1})
+
 def test_model_train_step(monkeypatch, model_init):
     model: Model = model_init()
 
@@ -129,11 +150,12 @@ def assert_close(batched, single, model_snapshot):
     for key in expected:
         assert mx.allclose(mx.array(actual[key]), mx.array(expected[key]), rtol = 1e-4, atol = 5e-5).item(), key
 
+@pytest.mark.parametrize('tie', [False, True], ids = ['untied', 'tied'])
 @pytest.mark.parametrize('loss', ['tmt0', 'ceonly'])
 @pytest.mark.parametrize('weights', [[1.0, 1.0], [0.0, 1.0, 0.0]], ids = ['twin', 'idle'])
-def test_batch_matches_single_stream(model_init, model_snapshot, loss, weights):
+def test_batch_matches_single_stream(model_init, model_snapshot, tie, loss, weights):
     doc = [65, 66, 65, 67, 66]
-    single, batched = model_init({'layers': 2, 'loss': loss}), model_init({'layers': 2, 'loss': loss})
+    single, batched = (model_init({'layers': 2, 'loss': loss, 'tie': tie}) for _ in range(2))
     train_single(single, [doc])
 
     batched.batch_begin(len(weights))
