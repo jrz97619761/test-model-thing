@@ -27,12 +27,33 @@ def run_sweep(paths, grid, config, output, seed = 11):
 @pytest.mark.parametrize('grid', [[], {'seed': []}, {'seed': [-1]},
                                  {'seed': [2 ** 64]}, {'tokenizer': [None]},
                                  {'dim': [0]}, {'block': ['missing']}, {'dim': 4},
-                                 {'lr': [[1, 2]]}, {'lr': [[1, 2, 0.1, 3]]}, {'lr': [5]}])
+                                 {'lr': [[1, 2]]}, {'lr': [[1, 2, 0.1, 3]]}, {'lr': [5]},
+                                 {'tie': [False, 1]}])
 def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid):
     paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
     with pytest.raises(ValidationError):
         run_sweep(paths, grid_path, config, tmp_path / 'out')
+    assert not (tmp_path / 'out').exists()
+
+def test_sweep_invalid_base_config_precedes_output(tmp_path, model_settings):
+    paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11]})
+    grouped = json.loads(config.read_text())
+    config.write_text(json.dumps({**grouped, 'custom': {**grouped.get('custom', {}), 'tie': 1}}))
+    with pytest.raises(ValidationError, match = "config key 'tie'"):
+        run_sweep(paths, grid, config, tmp_path / 'out')
+    assert not (tmp_path / 'out').exists()
+
+class UnbatchedBlock(runtime.blocks.Block): pass
+
+@pytest.mark.parametrize('grid', [{'block': ['tmt0', 'unbatched']}, {'seed': [11]}], ids = ['grid', 'base'])
+def test_batched_sweep_rejects_unsupported_block_before_output(tmp_path, model_settings, monkeypatch, grid):
+    monkeypatch.setitem(runtime.blocks.BLOCKS, 'unbatched', UnbatchedBlock)
+    settings = model_settings if 'block' in grid else {**model_settings, 'block': 'unbatched'}
+    paths, grid_path, config = setup_sweep(tmp_path, settings, grid)
+    with pytest.raises(ValidationError, match = 'block UnbatchedBlock does not support batched training'):
+        runtime.sweep(*(str(path) for path in paths), grid_path, config, tmp_path / 'out',
+                      'run', 11, 1, (1, 10, 10, 10), ('a', 11, 1), 4, batch = 2)
     assert not (tmp_path / 'out').exists()
 
 @pytest.mark.parametrize('seed', [-1, 2 ** 64])

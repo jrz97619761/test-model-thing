@@ -11,7 +11,7 @@ import tmt.util.validation as validation
 import mlx.core as mx
 
 import os
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -188,15 +188,7 @@ class TrainingRun:
 
         self.eval_files.validate(self.max_bytes, self.model.tokenizer)
 
-        if self.batch > 1:
-            for block in {type(block) for block in self.model.blocks}:
-                validation.require(
-                    all(getattr(block, name) is not getattr(blocks.Block, name) for name in blocks.BATCH_METHODS),
-                    f'block {block.__name__} does not support batched training'
-                )
-
-            loss = type(self.model.loss)
-            validation.require(loss.batch_loss is not blocks.Loss.batch_loss, f'loss {loss.__name__} does not support batched training')
+        if self.batch > 1: validate_batched({type(block) for block in self.model.blocks}, {type(self.model.loss)})
 
         # directories
 
@@ -552,10 +544,22 @@ def inspect(path: validation.FilePath) -> dict[str, Any]:
 
     return summary
 
+def validate_batched(block_types: Iterable[type[blocks.Block]], loss_types: Iterable[type[blocks.Loss]]) -> None:
+    for block in block_types:
+        validation.require(
+            all(getattr(block, name) is not getattr(blocks.Block, name) for name in blocks.BATCH_METHODS),
+            f'block {block.__name__} does not support batched training'
+        )
+
+    for loss in loss_types:
+        validation.require(loss.batch_loss is not blocks.Loss.batch_loss, f'loss {loss.__name__} does not support batched training')
+
 # sweep run
 
-def validate_grid(grid: Any, config: blocks.Config) -> None:
+def validate_grid(grid: Any, config: blocks.Config, batch: int = 1) -> None:
     validation.instance(grid, dict, 'sweep grid')
+    checkpoint.validate_config(config)
+
     for key, axis in grid.items():
         validation.instance(key, str, 'sweep grid key')
         validation.require(key != 'tokenizer', 'sweep grid cannot set tokenizer, use train --bpe')
@@ -569,6 +573,13 @@ def validate_grid(grid: Any, config: blocks.Config) -> None:
                 candidate = dict(config)
                 candidate[key] = validation.tuplify(value)
                 checkpoint.validate_config(candidate)
+
+    # every candidate's block and loss, so a batched sweep fails before it writes any output
+    if batch > 1:
+        validate_batched(
+            {blocks.BLOCKS[name] for name in grid.get('block', [config['block']])},
+            {blocks.LOSSES[name] for name in grid.get('loss', [config['loss']])}
+        )
 
 def sweep_manifest(
     config: blocks.Config, grid: dict[str, list[Any]],
@@ -706,7 +717,7 @@ def sweep(
     config = checkpoint.load_config(config_path)
 
     grid = checkpoint.read_json(grid_path)
-    validate_grid(grid, config)
+    validate_grid(grid, config, batch)
     keys = list(grid)
 
     train_files = checkpoint.ByteFiles(data)

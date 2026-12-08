@@ -77,6 +77,7 @@ def validate_config(config: blocks.Config) -> None:
 
     for key, registry in zip(('block', 'loss'), (blocks.BLOCKS, blocks.LOSSES)): validation.key_exists(config[key], registry)
     for key in ('dim', 'layers', 'spread'): validation.positive(config[key], f'config key \'{key}\'')
+    if 'tie' in config: validation.instance(config['tie'], bool, 'config key \'tie\'')
     validation.positive(config['temp'], 'config key \'temp\'', strict = False)
 
     validation.require(len(config['lr']) == 3, 'config learning rate must have 3 entries (lower, upper, rate)')
