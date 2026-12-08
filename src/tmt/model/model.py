@@ -45,10 +45,10 @@ class Optimizer:
         )
         return self.config['lr'][2] * (1.0 - 0.9 * progress)
 
-    def apply(self, model: Model, grads: blocks.GradTree, *pending: mx.array) -> None:
+    def apply(self, model: Model, grads: blocks.GradTree, *pending: mx.array, wait: bool = True) -> None:
         if self.compiled is None:
             self.opt.update(model, grads)
-            self.evaluate(model, *pending)
+            self.evaluate(model, *pending, wait = wait)
 
             def update(params, gradients):
                 return self.opt.apply_gradients(gradients, params)
@@ -57,9 +57,11 @@ class Optimizer:
 
         else:
             model.update(self.compiled(model.trainable_parameters(), grads))
-            self.evaluate(model, *pending)
+            self.evaluate(model, *pending, wait = wait)
 
-    def evaluate(self, model: Model, *pending: mx.array) -> None: mx.eval(model.parameters(), self.opt.state, *pending)
+    def evaluate(self, model: Model, *pending: mx.array, wait: bool = True) -> None:
+        # without waiting, the GPU runs the update while the caller builds the next one; reading a result waits for it
+        (mx.eval if wait else mx.async_eval)(model.parameters(), self.opt.state, *pending)
 
 class Model(nn.Module):
     def __init__(self, config: blocks.Config, merges: tokenizers.Merges | None = None) -> None:
@@ -223,6 +225,16 @@ class Model(nn.Module):
     def batch_train_step(
         self, currents: list[int], targets: list[int], weights: list[float], metrics: dict[str, float] | None = None
     ) -> tuple[mx.array, list[float]]:
+        loss, nll, terms = self.batch_dispatch(currents, targets, weights, wait = True)
+        if metrics is not None: metrics.update({name: float(value.item()) for name, value in terms.items()})
+
+        return loss, nll.tolist()
+
+    def batch_dispatch(
+        self, currents: list[int], targets: list[int], weights: list[float], wait: bool = False
+    ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
+        """Queue one batched update and return its loss, per-row nll and loss terms. By default this does not wait for
+        the GPU: the caller can build the next update while this one runs, and reading a result waits for this one."""
         size = self.batch_size
         validation.require(size is not None, 'batched training needs batch_begin first')
         for name, values in (('currents', currents), ('targets', targets), ('weights', weights)):
@@ -280,11 +292,11 @@ class Model(nn.Module):
 
         # one evaluation per update: parameters, optimizer state, block runtime state, and metrics together
         self.optimizer.apply(
-            self, grads, loss, nll, *terms.values(), *(field for block in self.blocks for field in block.batch_fields())
+            self, grads, loss, nll, *terms.values(), *(field for block in self.blocks for field in block.batch_fields()),
+            wait = wait
         )
-        if metrics is not None: metrics.update({name: float(value.item()) for name, value in terms.items()})
 
-        return loss, nll.tolist()
+        return loss, nll, terms
 
     def __call__(self, inputs: ModelInputs, frozen: bool) -> tuple[mx.array, ...]:
         if frozen:

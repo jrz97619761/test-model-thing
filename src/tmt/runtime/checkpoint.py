@@ -318,9 +318,13 @@ class ByteFiles:
         self.paths = sorted(glob.glob(pattern, recursive = True))
         validation.require(self.paths, f'no files matched glob \'{pattern!r}\'')
 
+        # every file must be readable now rather than partway through training. Opening a directory raises, which
+        # finds the directories without a separate stat per file
+        self.directories: set[str] = set()
         for path in self.paths:
-            if Path(path).is_dir(): continue
-            with open(path, 'rb') as file: file.read(1)
+            try:
+                with open(path, 'rb') as file: file.read(1)
+            except IsADirectoryError: self.directories.add(path)
 
         self.pattern = str(pattern)
 
@@ -328,7 +332,7 @@ class ByteFiles:
         remaining = size
 
         for path in self.paths:
-            if Path(path).is_dir(): continue
+            if path in self.directories: continue
 
             if remaining == 0: break
 
@@ -356,12 +360,24 @@ class ByteFiles:
         return self
 
     def filenames(self) -> list[str]:
-        return [str(Path(path).resolve()) for path in self.paths]
+        # resolve each directory once: only a file that is itself a link needs resolving on its own
+        parents: dict[str, Path] = {}
+        names = []
+
+        for path in self.paths:
+            head, name = os.path.split(path)
+            if name in ('', '.', '..') or os.path.islink(path): names.append(str(Path(path).resolve()))
+            else:
+                if head not in parents: parents[head] = Path(head or '.').resolve()
+                names.append(str(parents[head] / name))
+
+        return names
 
     def copy(self) -> ByteFiles:
         # same selection without expanding the glob again
         files = object.__new__(ByteFiles)
         files.paths = list(self.paths)
+        files.directories = set(self.directories)
         files.pattern = self.pattern
 
         return files

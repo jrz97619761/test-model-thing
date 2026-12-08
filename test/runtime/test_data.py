@@ -21,6 +21,19 @@ def test_byte_files_order_and_shared_budget(tmp_path):
     assert list(files.get(0)) == []
     assert files.validate(2) is files
 
+def test_byte_files_filenames_follow_links(tmp_path, monkeypatch):
+    real = tmp_path / 'real'; real.mkdir()
+    (real / 'a').write_bytes(b'a')
+    (real / 'target').write_bytes(b't')
+    (tmp_path / 'linked').symlink_to(real, target_is_directory = True)
+    (real / 'b').symlink_to(real / 'target')
+    monkeypatch.chdir(tmp_path)
+
+    # a linked directory, a linked file, and a relative pattern all resolve as Path.resolve would
+    files = ByteFiles('linked/*')
+    assert files.filenames() == [str(Path(path).resolve()) for path in files.paths]
+    assert files.filenames() == [str(real.resolve() / name) for name in ('a', 'target', 'target')]
+
 def test_byte_files_empty_selection_and_unmatched(tmp_path):
     (tmp_path / 'empty').write_bytes(b'')
     (tmp_path / 'directory').mkdir()

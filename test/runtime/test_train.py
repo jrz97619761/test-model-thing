@@ -343,18 +343,18 @@ def test_batched_pass_interleaves_documents(tmp_path, spy, model_settings):
     docs = [Path(name).read_bytes() for name in training.files.paths]
     assert docs == [b'ABCD', b'G', b'EF']   # seed 11 order fixes the stream schedule below
 
-    steps = spy(training.model, 'batch_train_step')
+    steps = spy(training.model, 'batch_dispatch')
     resets = spy(training.model, 'batch_reset')
     training.run()
 
     # row 0 keeps the long document; row 1 finishes 'G', takes 'EF', then idles once the files run out
     pairs = lambda doc: list(zip(doc, [*doc[1:], 256]))
-    streams = [[(currents[r], targets[r]) for (currents, targets, weights, _), _ in steps if weights[r]] for r in range(2)]
+    streams = [[(currents[r], targets[r]) for (currents, targets, weights), _ in steps if weights[r]] for r in range(2)]
     assert streams == [pairs(docs[0]), pairs(docs[1]) + pairs(docs[2])]
     assert [args[0] for args, _ in resets] == [[0, 1], [1], [], [1]]
     assert len(steps) == 4 and steps[-1][0][2] == [1.0, 0.0]
 
-    scored = [n for (_, targets, weights, _), (_, nll) in steps for t, w, n in zip(targets, weights, nll) if w and t != 256]
+    scored = [n for (_, targets, weights), (_, nll, _) in steps for t, w, n in zip(targets, weights, nll.tolist()) if w and t != 256]
     row, = rows(path.parent / 'manifest' / 'model' / 'loss.jsonl')
     assert row['train_scored_bytes'] == len(scored) == 4
     assert row['train_bpb'] == pytest.approx(sum(scored) / (math.log(2) * 4), rel = 1e-6)
@@ -362,6 +362,46 @@ def test_batched_pass_interleaves_documents(tmp_path, spy, model_settings):
 
     loaded, _ = checkpoint.load(path)
     assert int(loaded.optimizer.opt.state['step'].item()) == 4
+
+def test_batched_pass_overlaps_updates(make_run, monkeypatch):
+    run = make_run(data = b'abcdefghij', updates = 7, intervals = (3, 100, 100, 100), batch = 2)
+    events = []
+    dispatch, tally = run.model.batch_dispatch, run.tally
+    monkeypatch.setattr(run.model, 'batch_dispatch', lambda *args: events.append('queue') or dispatch(*args))
+    monkeypatch.setattr(run, 'tally', lambda *args: tally(*args) or events.append(run.completed))
+    run.run()
+
+    # each update is queued before the previous one is read, except after the updates that report (3, 6) or end (7)
+    assert events == ['queue', 'queue', 1, 'queue', 2, 3, 'queue', 'queue', 4, 'queue', 5, 6, 'queue', 7]
+    assert [row['opt_step'] for row in rows(run.manifest_dir / 'loss.jsonl')] == [3, 6, 7]
+
+def test_batched_overlap_matches_sequential(make_run, model_snapshot, monkeypatch):
+    def train(name, due):
+        run = make_run(name = name, data = b'abcdefghij', updates = 6, intervals = (6, 100, 100, 100), batch = 2)
+        if due: monkeypatch.setattr(run, 'due', lambda completed: True)  # read every update before queuing the next
+        run.run()
+        return run, rows(run.manifest_dir / 'loss.jsonl')
+
+    (overlapped, overlapped_rows), (sequential, sequential_rows) = train('overlap', False), train('sequential', True)
+    for row in (*overlapped_rows, *sequential_rows): del row['elapsed'], row['updates_per_sec']
+    assert overlapped_rows == sequential_rows
+    assert model_snapshot(overlapped.model) == model_snapshot(sequential.model)
+
+def test_batched_interrupt_records_queued_update(make_run, monkeypatch):
+    run = make_run(data = b'abcdefghij', updates = 6, intervals = (100, 100, 100, 100), batch = 2)
+    dispatch, queued = run.model.batch_dispatch, []
+
+    def interrupt(*args):
+        queued.append(dispatch(*args))
+        if len(queued) == 2: run.interrupted = True
+        return queued[-1]
+
+    monkeypatch.setattr(run.model, 'batch_dispatch', interrupt)
+    with pytest.raises(KeyboardInterrupt): run.run()
+
+    # the update queued when the signal arrived is recorded before the save, as a sequential loop would
+    assert len(queued) == 2 and run.completed == 2
+    assert manifest(run)['progress'] == {'completed': 2, 'opt': {'initial': 0, 'current': 2}}
 
 def test_batched_save_holds_reset_state(make_run):
     reference = make_run(name = 'single', updates = 1)

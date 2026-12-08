@@ -337,7 +337,16 @@ class TrainingRun:
         if self.completed % self.sample_interval == 0: self.report_sample()
         if self.completed % self.save_interval == 0: self.save()
 
+    def due(self, completed: int) -> bool:
+        # whether recording update `completed` reports, evaluates, samples, saves, or ends training: each reads model state
+        intervals = (self.log_interval, self.eval_interval, self.sample_interval, self.save_interval)
+        return completed >= self.updates or any(completed % interval == 0 for interval in intervals)
+
     def record(self, loss: mx.array, components: dict[str, float], targets: list[tuple[int, float]]) -> None:
+        self.tally(loss, components, targets)
+        self.check_intervals()
+
+    def tally(self, loss: mx.array, components: dict[str, float], targets: list[tuple[int, float]]) -> None:
         self.completed += 1
 
         self.loss = float(loss.item())
@@ -354,18 +363,32 @@ class TrainingRun:
                 self.nll_sum += nll
                 self.nll_bytes += len(self.model.tokenizer.decode(target))
 
-        self.check_intervals()
+    @staticmethod
+    def batch_results(update: tuple[Any, ...]) -> tuple[mx.array, dict[str, float], list[tuple[int, float]]]:
+        loss, nll, terms, targets, pairs = update
+        components = {name: float(value.item()) for name, value in terms.items()}
+        return loss, components, [(target, value) for target, value, pair in zip(targets, nll.tolist(), pairs) if pair]
 
     def batch_pass(self) -> None:
         start = self.completed
         documents = (tokens for data in self.files.get() if (tokens := self.model.tokenizer.encode(data)))
         streams: list[Iterator[tuple[int, int]]] = [iter(())] * self.batch     # per row: (current, target) pairs
 
+        # an update queued on the GPU whose results are not read yet. The next update is built and queued before they
+        # are, so host work overlaps GPU work. The graph is built in the same order either way
+        pending: tuple[Any, ...] | None = None
+
         self.model.reset()  # checkpoints saved during and after the pass hold reset single-stream block state
         self.model.batch_begin(self.batch)
         try:
-            while self.completed < self.updates:
-                self.check_interrupt()
+            while True:
+                # read the results first when recording them reads model state, or an interrupt will save
+                if pending is not None and (self.interrupted or self.due(self.completed + 1)):
+                    update, pending = pending, None
+                    self.record(*self.batch_results(update))
+
+                if self.completed + (pending is not None) >= self.updates: break
+                if pending is None: self.check_interrupt()
 
                 # a finished row resets and takes the next document; once none are left it idles, resetting every step
                 pairs, resets = [], []
@@ -383,9 +406,17 @@ class TrainingRun:
                 currents, targets = ([0 if pair is None else pair[i] for pair in pairs] for i in (0, 1))
                 weights = [0.0 if pair is None else 1.0 for pair in pairs]
 
-                components: dict[str, float] = {}
-                loss, nll = self.model.batch_train_step(currents, targets, weights, components)
-                self.record(loss, components, [(target, value) for target, value, pair in zip(targets, nll, pairs) if pair])
+                previous, pending = pending, (*self.model.batch_dispatch(currents, targets, weights), targets, pairs)
+                if previous is not None: self.record(*self.batch_results(previous))
+
+            if pending is not None:
+                update, pending = pending, None
+                self.record(*self.batch_results(update))
+
+        except BaseException:
+            # a failure while building the next update still counts the queued one, as a sequential loop would have
+            if pending is not None: self.tally(*self.batch_results(pending))
+            raise
 
         finally: self.model.batch_end()
 
