@@ -2,6 +2,7 @@ import tmt.util.validation as validation
 
 import json
 from typing import Any, Literal
+from pathlib import Path
 
 # jsons
 
@@ -22,6 +23,18 @@ def append_jsonl(path: validation.FilePath, row: Any) -> Any:
         file.write(json.dumps(row) + '\n')
 
     return row
+
+# folders
+
+def wipe(path: validation.FilePath, keep_dirs: bool = True) -> None:
+    path = Path(path)
+    if not path.exists(): return
+
+    if path.is_dir() and not path.is_symlink():
+        for item in path.iterdir(): wipe(item)
+        if not keep_dirs: path.rmdir()
+
+    else: path.unlink()
 
 # timestamp
 

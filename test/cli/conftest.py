@@ -5,19 +5,17 @@ import pytest
 # invocation
 
 @pytest.fixture
-def run_cli(tmp_path, monkeypatch, capsys):
+def run_cli(tmp_path, monkeypatch):
+    from click.testing import CliRunner
     from tmt.cli.cli import main
 
     monkeypatch.chdir(tmp_path)
 
     def run(*argv):
-        try:
-            main(argv)
-            code = 0
-        except SystemExit as error:
-            code = error.code
-        captured = capsys.readouterr()
-        return code, captured.out, captured.err
+        runner = CliRunner()
+        result = runner.invoke(main, list(argv))
+
+        return result.exit_code, result.output, result.stderr
 
     return run
 

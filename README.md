@@ -18,7 +18,7 @@ As per the MIT License, please feel free to fork the project, try new ideas, and
 
 **Currently included:**
 
-* A small proof-of-concept RNN block, inspired by recurrent trace units (RTUs) in place of backpropagation through time (BPTT)
+* A small proof-of-concept RNN block, inspired by recurrent trace units (RTUs) in place of backpropagation through time (BPTT).
 
 * A base framework for implementing various layers/blocks and loss functions in code, that can directly plug into the default encoder and decoder. (Documentation WIP.)
 
@@ -29,7 +29,7 @@ As per the MIT License, please feel free to fork the project, try new ideas, and
 * A command-line tool for training and benchmarking language models using these alternative designs, alongside sweeping through various combinations of sizes and blocks for comparison and experimentation.
 
 **Planned:**
-* A catalog of various recurrent blocks, such as Mamba, GDN, xLSTM, Titans/TTT, etc, in addition to lots of experimentation with custom designs.
+* A catalog of various recurrent blocks, such as Mamba, GDN, xLSTM, etc, in addition to lots of experimentation with custom designs and memory mechanisms like Titans/TTT, H-Net, and NCM.
 
 * A catalog of various benchmarks.
 
@@ -43,7 +43,7 @@ _While I personally don't use LLM agents (due to $$$ requirements), LLM contribu
 
 ## Installation
 
-### TMT module (macOS)
+### macOS
 
 First clone the repo via git. Python 3.12 to 3.14 are supported.
 
@@ -67,33 +67,33 @@ You can also run the CLI with
 python3 -m tmt
 ```
 
-### TMT module (Linux/WSL)
+### Linux and WSL
 Instructions WIP. Main difference is that the installation of MLX is slightly more complicated, especially for CUDA.
 
-### Workspace initialization
+## Usage
 
 Once TMT is installed, you can initialize a TMT workspace by running:
 ```bash
-mkdir workspace
+tmt init workspace
 cd workspace
-
-tmt init
 ```
 
 Add your training and evaluation files to `data/train/` and `data/eval/`. Sweeps also use `data/dev/`, and the benchmark expects a CoLA TSV at `data/cola/dev.tsv`.
 
 Some example TMT commands below:
 ```bash
-tmt train --seed 325 --run run
-tmt train runs/run/model.safetensors --seed 325 --resume
+tmt train start model.json 325 --run run
+tmt train resume runs/run/model.safetensors 325
+tmt train inspect runs/run/model.safetensors
 
-tmt generate runs/run/model.safetensors sample.bin "The " --seed 325 --temperature 0.75
+tmt generate runs/run/model.safetensors sample.bin "The " 325 --temp 0.75
 
-tmt evaluate runs/run/model.safetensors eval.json
+tmt bench eval runs/run/model.safetensors eval.json
+tmt bench bench runs/run/model.safetensors benchmark.json 325
 
-tmt benchmark runs/run/model.safetensors benchmark.json --seed 325
+tmt sweep grid.json model.json sweeps/demo 325
 
-tmt sweep grid.json sweeps/demo --seed 325
+tmt tokenizer convert tiktoken bpe.tiktoken bpe.json
 ```
 
 ## Contributing

@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "test-model-thing"
 version = "0.0.1"
-description = "Experiments for the TMT byte model"
+description = "TMT is a tool for experimenting with various language model architectures."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12,<3.15"
-dependencies = ["mlx"]
+dependencies = ["mlx", "rich-click"]
 
 [project.optional-dependencies]
 test = ["pytest>=9.0"]
