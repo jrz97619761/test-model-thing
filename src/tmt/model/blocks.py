@@ -77,6 +77,10 @@ class Block(nn.Module):
     # every lazy runtime array the block holds, so each update evaluates them together with the parameters
     def batch_fields(self) -> list[mx.array]: self.unbatched()
 
+    # optional: the dicts of arrays batch_call reads besides its arguments. A block that returns them lets the model
+    # compile the batched forward and backward, so batch_call must then read nothing else that changes between steps
+    def batch_inputs(self) -> list[Fields] | None: return None
+
     def validate_batch(self, size: int, names: FieldNames, fields: Fields) -> None:
         validation.require(set(names) == set(fields), f'batched block field names do not match block fields. names: {set(names)}, fields: {set(fields)}')
         if self.schema is None: self.create_schema()
@@ -314,13 +318,17 @@ class TMT0Block(Block):
         dtype = self.POOL_DTYPE if bound <= self.POOL_BOUND else mx.float32
 
         self._pool = TracePool(size, dtype, self.POOL_CHUNK)
+
+        # batch_call reads only the states, kept in one dict for the whole pass so a compiled step reads their current
+        # values. The pool arrays stay out of it: their shapes grow, and each new shape would compile again
+        self._inputs: Fields = {'states': mx.zeros((size, dim))}
         self._batch: Fields = {
-            'states': mx.zeros((size, dim)), 'decaytrace': mx.zeros((size, dim)),
+            'decaytrace': mx.zeros((size, dim)),
             'poolrows': mx.zeros((0, dim), dtype = dtype), 'poolids': mx.zeros((0, ), dtype = mx.int32), 'poolowner': mx.zeros((0, ), dtype = mx.int32)
         }
 
     def batch_end(self) -> None:
-        for name in ('_batch', '_pool'):
+        for name in ('_inputs', '_batch', '_pool'):
             if hasattr(self, name): delattr(self, name)
 
     def batch_reset(self, rows: list[int]) -> None:
@@ -332,12 +340,12 @@ class TMT0Block(Block):
 
         # where, not a multiply, so non-finite values in a reset row cannot leak back as NaN
         mask = mx.array([row in rows for row in range(size)])[:, None]
-        for name in ('states', 'decaytrace'): self._batch[name] = mx.where(mask, 0.0, self._batch[name])
+        for fields, name in ((self._inputs, 'states'), (self._batch, 'decaytrace')): fields[name] = mx.where(mask, 0.0, fields[name])
 
-    def batch_probe(self) -> mx.array: return mx.zeros_like(self._batch['states'])
+    def batch_probe(self) -> mx.array: return mx.zeros_like(self._inputs['states'])
 
     def batch_call(self, inputs: Fields, probe: mx.array) -> FwdOutput:
-        return self.forward(self._batch['states'], inputs, probe)
+        return self.forward(self._inputs['states'], inputs, probe)
 
     def batch_grads(self, tokens: list[int], output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
         validation.iterable_length(tokens, range(self._pool.size), 'batched tokens')
@@ -355,7 +363,7 @@ class TMT0Block(Block):
 
         enc_rows, rows, newids, newowner, decaytrace, decaygrad = pool_step(
             rows, ids, owner, keep, mx.array(hits, dtype = mx.int32), mx.array(tokens, dtype = mx.int32),
-            decay, probegrad, self._batch['decaytrace'], self._batch['states']
+            decay, probegrad, self._batch['decaytrace'], self._inputs['states']
         )
         grads['decay'] = decaygrad
 
@@ -376,9 +384,12 @@ class TMT0Block(Block):
         for name in ('poolids', 'poolowner'): validation.array_shape(traces[name], (capacity, ), mx.int32, f'batched block field: {name}')
 
         self._pool.commit(capacity)
-        for name, value in {**states, **traces}.items(): self._batch[name] = mx.stop_gradient(value)
+        for name, value in states.items(): self._inputs[name] = mx.stop_gradient(value)
+        for name, value in traces.items(): self._batch[name] = mx.stop_gradient(value)
 
-    def batch_fields(self) -> list[mx.array]: return list(self._batch.values())
+    def batch_fields(self) -> list[mx.array]: return [*self._inputs.values(), *self._batch.values()]
+
+    def batch_inputs(self) -> list[Fields]: return [self._inputs]
 
 class TracePool:
     """Python-side slot bookkeeping for the batched tmt0 pool; the pool arrays themselves live in the block."""

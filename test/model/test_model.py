@@ -152,7 +152,7 @@ def test_batch_reset_restarts_one_stream(model_init, model_snapshot, monkeypatch
     assert params_and_optimizer(model_snapshot, batched) == params_and_optimizer(model_snapshot, single)
 
     batched.batch_end()
-    assert not hasattr(batched.blocks[0], '_batch')
+    assert not any(hasattr(batched.blocks[0], name) for name in ('_inputs', '_batch', '_pool'))
 
 def test_batch_validation(model_init):
     from tmt.model.blocks import Block
@@ -202,3 +202,59 @@ def test_batch_reuses_slots_across_streams(model_init, model_snapshot, monkeypat
     # 512 allocations, far more than one chunk, so the pool only stays bounded through reuse
     train_batched(batched, [[[2 * i, 2 * i + 1] for i in range(128)], [[2 * i + 1, 2 * i] for i in range(128)]], [1.0, 1.0])
     assert batched.blocks[0]._batch['poolrows'].shape[0] == TMT0Block.POOL_CHUNK
+
+def test_compiled_batch_matches_uncompiled(model_init, model_snapshot, spy, monkeypatch):
+    compiled, reference = model_init({'layers': 2}), model_init({'layers': 2})
+    for block in reference.blocks: monkeypatch.setattr(block, 'batch_inputs', lambda: None)
+    traced = spy(compiled.blocks[0], 'batch_call')
+
+    def train(model):
+        results, fields = [], []
+        for size, streams in ((3, [[[65, 66, 65, 67, 66, 68]], [[70, 71], [72, 70, 73, 74]], [[80, 81, 80], [82, 83, 84]]]), (2, [[[90, 91, 92]], [[93, 90, 94]]])):
+            model.batch_begin(size)
+            rows = [[(index == 0, *pair) for doc in docs for index, pair in enumerate(pairs(doc))] for docs in streams]
+            for step in zip(*rows):
+                model.batch_reset([row for row, (start, _, _) in enumerate(step) if start])
+                results.append(model.batch_train_step([token for _, token, _ in step], [target for _, _, target in step], [1.0] * size))
+            fields += [field.tolist() for block in model.blocks for field in block.batch_fields()]
+            model.batch_end()
+        return results, fields
+
+    # rows 1 and 2 restart mid-pass, and the second pass compiles again for its new batch size
+    (compiled_results, compiled_fields), (reference_results, reference_fields) = train(compiled), train(reference)
+    assert len(traced) == 2 and len(compiled_results) == 9
+    for (loss, nll), (expected_loss, expected_nll) in zip(compiled_results, reference_results):
+        assert loss.item() == pytest.approx(expected_loss.item(), rel = 1e-5) and nll == pytest.approx(expected_nll, rel = 1e-5)
+    assert all(mx.allclose(mx.array(a), mx.array(b), rtol = 1e-5, atol = 1e-6).item() for a, b in zip(compiled_fields, reference_fields))
+
+    actual, expected = model_snapshot(compiled), model_snapshot(reference)
+    assert actual.keys() == expected.keys()
+    for key in expected: assert mx.allclose(mx.array(actual[key]), mx.array(expected[key]), rtol = 1e-5, atol = 1e-6).item(), key
+
+def test_batch_begin_builds_step_per_size(model_init, spy):
+    model = model_init()
+    traced = spy(model.blocks[0], 'batch_call')
+
+    model.batch_begin(2)
+    first = model._batch_grads
+    for _ in range(3): model.batch_train_step([65, 66], [66, 67], [1.0, 1.0])
+    model.batch_end()
+    assert model._batch_grads is None
+
+    model.batch_begin(3)
+    assert model._batch_grads is not first
+    model.batch_train_step([65, 66, 67], [66, 67, 68], [1.0, 1.0, 1.0])
+    assert len(traced) == 2     # each batch size traces once, and later updates replay the trace
+
+def test_failed_batch_trace_keeps_parameters(model_init, model_snapshot, monkeypatch):
+    from tmt.util.validation import ValidationError
+
+    model = model_init()
+    before = model_snapshot(model)
+    model.batch_begin(2)
+    batch_loss = model.loss.batch_loss
+    monkeypatch.setattr(model.loss, 'batch_loss', lambda fields, terms: (batch_loss(fields, terms)[0], mx.zeros((3, ))))
+
+    # the failed trace must not leave placeholder parameters behind
+    with pytest.raises(ValidationError, match = 'per-row nll'): model.batch_train_step([65, 66], [66, 67], [1.0, 1.0])
+    assert model_snapshot(model) == before

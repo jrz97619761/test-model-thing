@@ -72,6 +72,7 @@ class Model(nn.Module):
 
         self.aux: blocks.Config = {'vocab': self.tokenizer.size}
         self.batch_size: int | None = None
+        self._batch_grads: Any = None
 
         validation.key_exists(config['block'], blocks.BLOCKS)
         validation.key_exists(config['loss'], blocks.LOSSES)
@@ -214,10 +215,47 @@ class Model(nn.Module):
     def batch_begin(self, size: int) -> None:
         for block in self.blocks: block.batch_begin(size)
         self.batch_size = size
+        self._batch_grads = self.batch_grads_fn(size)
 
     def batch_end(self) -> None:
         for block in self.blocks: block.batch_end()
         self.batch_size = None
+        self._batch_grads = None
+
+    def batch_grads_fn(self, size: int) -> Any:
+        def grads(params, probes: list[mx.array], tokens: mx.array, tgt: mx.array, weight: mx.array):
+            def fwd(params, probes: list[mx.array]):
+                self.update(params)
+
+                x = enc = self.encoder(tokens)
+                states, auxiliary = [], []
+
+                for i, block in enumerate(self.blocks):
+                    (x, state, aux) = block.batch_call({'enc': enc, 'x': x}, probes[i])
+                    validation.array_match(x, enc, 'batched model block output x')
+                    block.validate_batch(size, block.statefields, state)
+
+                    states.append(state)
+                    auxiliary.append(aux)
+
+                output = self.decoder.decode(x)
+                terms = {}
+
+                loss, nll = self.loss.batch_loss({
+                    'x': x, 'output': output, 'weight': weight,
+                    'target': tgt, 'target_emb': mx.stop_gradient(self.encoder(tgt))
+                }, terms)
+                validation.array_shape(nll, (size, ), mx.float32, 'batched loss per-row nll')
+
+                return loss, (states, auxiliary, nll, terms)
+
+            return mx.value_and_grad(fwd, argnums = (0, 1))(params, probes)
+
+        # when every block names what its batched forward reads, compile forward and backward once per batch size:
+        # each call then replays the traced graph instead of rebuilding it, and its elementwise work fuses
+        inputs = [block.batch_inputs() for block in self.blocks]
+        if all(value is not None for value in inputs): return mx.compile(grads, inputs = inputs)
+        return grads
 
     def batch_reset(self, rows: list[int]) -> None:
         for block in self.blocks: block.batch_reset(rows)
@@ -245,36 +283,13 @@ class Model(nn.Module):
         weight = mx.array(weights, dtype = mx.float32)
         params = self.trainable_parameters()
 
-        def fwd(params, probes: list[mx.array]):
-            self.update(params)
+        try:
+            (loss, (states, auxiliary, nll, terms)), (grads, probegrads) = (
+                self._batch_grads(params, [block.batch_probe() for block in self.blocks], tokens, tgt, weight)
+            )
 
-            x = enc = self.encoder(tokens)
-            states, auxiliary = [], []
-
-            for i, block in enumerate(self.blocks):
-                (x, state, aux) = block.batch_call({'enc': enc, 'x': x}, probes[i])
-                validation.array_match(x, enc, 'batched model block output x')
-                block.validate_batch(size, block.statefields, state)
-
-                states.append(state)
-                auxiliary.append(aux)
-
-            output = self.decoder.decode(x)
-            terms = {}
-
-            loss, nll = self.loss.batch_loss({
-                'x': x, 'output': output, 'weight': weight,
-                'target': tgt, 'target_emb': mx.stop_gradient(self.encoder(tgt))
-            }, terms)
-            validation.array_shape(nll, (size, ), mx.float32, 'batched loss per-row nll')
-
-            return loss, (states, auxiliary, nll, terms)
-
-        (loss, (states, auxiliary, nll, terms)), (grads, probegrads) = (
-            mx.value_and_grad(fwd, argnums = (0, 1))(params, [block.batch_probe() for block in self.blocks])
-        )
-
-        self.update(params)
+        # tracing leaves placeholder parameters in the model, including when a validation inside the trace fails
+        finally: self.update(params)
 
         sparse: list[tuple[mx.array, mx.array]] = []
 
