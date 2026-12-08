@@ -43,32 +43,39 @@ _While I personally don't use LLM agents (due to $$$ requirements), LLM contribu
 
 ## Installation
 
-### macOS
+_(On Windows, install WSL 2 first, and then install TMT from there. CUDA should pass through from Windows to WSL so you can use that if you are on Nvidia.)_
 
 First clone the repo via git. Python 3.12 to 3.14 are supported.
 
-Then, run the following commands (you should see the version of TMT installed):
-
+Then, setup a ```venv```.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+```
 
+Then install ```tmt``` as follows (you should see the version printed to console):
+
+```bash
 pip install .
 tmt --version
 ```
 
-To install the dependencies for running unit tests:
+If you would like to use CUDA on Linux / WSL, run the below instead:
 ```bash
-pip install -e '.[test]'
+pip install '.[cuda13]' # or '.[cuda12]'
+tmt --version
+```
+_There may be additional steps required to correctly link MLX to CUDA drivers, depending on your installation. You can look those steps up._
+
+To additionally install the dependencies for running unit tests:
+```bash
+pip install -e '.[test]' # or '.[test, cuda13]', or '.[test, cuda12]'
 ```
 
 You can also run the CLI with
 ```bash
 python3 -m tmt
 ```
-
-### Linux and WSL
-Instructions WIP. Main difference is that the installation of MLX is slightly more complicated, especially for CUDA.
 
 ## Usage
 
