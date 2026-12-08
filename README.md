@@ -60,16 +60,16 @@ pip install .
 tmt --version
 ```
 
-If you would like to use CUDA on Linux / WSL, run the below instead:
+On Linux / WSL, MLX needs exactly one backend, so run the below instead (`cpu`, or `cuda13` / `cuda12` if you would like to use CUDA):
 ```bash
-pip install '.[cuda13]' # or '.[cuda12]'
+pip install '.[cpu]' # or '.[cuda13]', or '.[cuda12]'
 tmt --version
 ```
 _There may be additional steps required to correctly link MLX to CUDA drivers, depending on your installation. You can look those steps up._
 
 To additionally install the dependencies for running unit tests:
 ```bash
-pip install -e '.[test]' # or '.[test, cuda13]', or '.[test, cuda12]'
+pip install -e '.[test]' # on Linux / WSL: '.[test, cpu]', '.[test, cuda13]', or '.[test, cuda12]'
 ```
 
 You can also run the CLI with

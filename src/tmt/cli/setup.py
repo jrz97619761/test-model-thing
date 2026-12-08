@@ -69,6 +69,9 @@ def tmt():
 
 # exception handling
 
+class Interrupted(BaseException):
+    '''Carries a KeyboardInterrupt past click, which would turn it into "Aborted!" and exit 1.'''
+
 invoke = tmt.invoke
 
 @functools.wraps(invoke)
@@ -79,8 +82,26 @@ def invoke_wrapper(ctx):
     except click.ClickException: raise
     except click.exceptions.Exit: pass
     except (ValidationError, OSError) as err: raise click.ClickException(str(err)) from err
+    except KeyboardInterrupt as err: raise Interrupted() from err
 
 tmt.invoke = invoke_wrapper
+
+def wrap_interrupt(fn):
+    def wrapper(*args, **kwargs):
+        try: fn(*args, **kwargs)
+
+        except KeyboardInterrupt:
+            import sys
+            previous_hook = sys.excepthook
+
+            def interrupted(kind, value, traceback) -> None:
+                if issubclass(kind, KeyboardInterrupt): print('tmt: interrupted', file = sys.stderr)
+                else: previous_hook(kind, value, traceback)
+
+            sys.excepthook = interrupted
+            raise
+
+    return wrapper
 
 # shortcuts
 

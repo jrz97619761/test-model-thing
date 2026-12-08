@@ -11,13 +11,13 @@ license = "MIT"
 requires-python = ">=3.12,<3.15"
 
 dependencies = [
-    "mlx>=0.32.0; sys_platform == 'darwin'",
-    "mlx[cpu]>=0.32.0; sys_platform == 'linux'",
+    "mlx>=0.32.0",
     "rich-click>=1.9.9"
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=9.0"]
+cpu = ["mlx[cpu]>=0.32.0; sys_platform == 'linux'"]
 cuda12 = ["mlx[cuda12]>=0.32.0; sys_platform == 'linux'"]
 cuda13 = ["mlx[cuda13]>=0.32.0; sys_platform == 'linux'"]
 
