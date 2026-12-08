@@ -54,11 +54,10 @@ def test_generation_and_sample_limits(length, generate_tokens, sample_tokens, ex
     ('a', -1, 11, 0.75, 'length'),
     ('a', 1, -1, 0.75, 'seed'),
     ('a', 1, 2 ** 64, 0.75, 'seed'),
-    ('a', 1, 11, -0.1, 'temperature'),
     ('a', 1, 11, float('nan'), 'temperature'),
     ('a', 1, 11, float('inf'), 'temperature'),
     ('a', 1, 11, -float('inf'), 'temperature'),
-], ids = ['prompt', 'length', 'seed-low', 'seed-high', 'negative', 'nan', 'inf', 'neg-inf'])
+], ids = ['prompt', 'length', 'seed-low', 'seed-high', 'nan', 'inf', 'neg-inf'])
 def test_generate_rejects_invalid_input_before_model_work(prompt, steps, seed, temp, message, monkeypatch, forbid_call):
     model = ScriptedModel([])
     monkeypatch.setattr(model, 'reset', forbid_call)

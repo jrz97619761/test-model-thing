@@ -1,19 +1,20 @@
-import json
-
 import pytest
+
+import json
+from pathlib import Path
 
 # invocation
 
 @pytest.fixture
 def run_cli(tmp_path, monkeypatch):
     from click.testing import CliRunner
-    from tmt.cli.cli import main
+    from tmt.cli.setup import tmt
 
     monkeypatch.chdir(tmp_path)
 
     def run(*argv):
         runner = CliRunner()
-        result = runner.invoke(main, list(argv))
+        result = runner.invoke(tmt, list(argv))
 
         return result.exit_code, result.output, result.stderr
 
@@ -22,14 +23,16 @@ def run_cli(tmp_path, monkeypatch):
 # workspace
 
 @pytest.fixture
-def workspace(tmp_path, model_settings):
+def workspace(tmp_path: Path, model_settings) -> Path:
     from tmt.runtime.checkpoint import validate_config
     from tmt.util.configs import group_config
 
     (tmp_path / 'model.json').write_text(json.dumps(group_config(validate_config(model_settings))))
     (tmp_path / 'grid.json').write_text(json.dumps({'seed': [11, 22]}))
+    
     for name, data in (('train', b'abcd'), ('eval', b'efgh'), ('dev', b'ijkl')):
         (tmp_path / f'{name}.bin').write_bytes(data)
+
     return tmp_path
 
 @pytest.fixture
