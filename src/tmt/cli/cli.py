@@ -212,6 +212,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     validation.positive(length, 'eval generation length')
+    validation.file_parent(output)
 
     with setup.CONSOLE.status('Evaluating model'):
         files.write_json(output, benchmark.bpb_score(
@@ -239,6 +240,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     validation.seed(seed)
+    validation.file_parent(output)
 
     with setup.CONSOLE.status('Benchmarking model'):
         files.write_json(output, benchmark.benchmark(

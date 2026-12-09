@@ -247,6 +247,15 @@ def test_generate_validation(workspace, saved_model, run_cli):
     code, _, stderr = run_cli('generate', str(saved_model), 'missing/out.bin', 'x', '11')
     assert code == 1 and 'parent folder' in stderr
 
+@pytest.mark.parametrize('command', [('eval',), ('bench', '11')], ids = ['eval', 'bench'])
+def test_bench_missing_output_folder_before_checkpoint_load(workspace, saved_model, run_cli, monkeypatch, forbid_call, command):
+    from tmt.runtime import checkpoint
+
+    monkeypatch.setattr(checkpoint, 'load', forbid_call)
+    name, *seed = command
+    code, _, stderr = run_cli('bench', name, str(saved_model), 'missing/score.json', *seed)
+    assert code == 1 and 'parent folder' in stderr
+
 @pytest.mark.parametrize('command', ['generate', 'benchmark'])
 @pytest.mark.parametrize('seed', ['-1', str(2**64)])
 def test_seed_rejected_before_checkpoint_load(workspace, run_cli, monkeypatch, forbid_call, command, seed):
