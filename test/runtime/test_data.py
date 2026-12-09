@@ -29,8 +29,9 @@ def test_byte_files_empty_selection_and_unmatched(tmp_path):
         assert list(files.get()) == []
         with pytest.raises(ValidationError, match = 'at least 1 byte pair'):
             files.validate()
-    with pytest.raises(ValidationError, match = 'no files matched glob'):
-        ByteFiles(str(tmp_path / 'missing*'))
+    missing = str(tmp_path / 'missing*')
+    with pytest.raises(ValidationError) as error: ByteFiles(missing)
+    assert str(error.value) == f'no files matched glob {missing!r}'
 
 def test_byte_files_unreadable_file(tmp_path, monkeypatch):
     path = tmp_path / 'unreadable'

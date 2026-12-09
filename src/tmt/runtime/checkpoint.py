@@ -216,7 +216,7 @@ def load(path: validation.FilePath) -> tuple[model.Model, configs.Config]:
 class ByteFiles:
     def __init__(self, pattern: validation.FilePath) -> None:
         self.paths = sorted(glob.glob(pattern, recursive = True))
-        validation.require(self.paths, f'no files matched glob \'{pattern!r}\'')
+        validation.require(self.paths, f'no files matched glob {pattern!r}')
 
         for path in self.paths:
             if Path(path).is_dir(): continue

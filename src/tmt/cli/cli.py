@@ -115,7 +115,7 @@ def train_start(
 
     if run is not None: validation.file_name(run)
 
-    validation.require(glob.glob(data[0], recursive = True), f'no files matched {data!r}')
+    validation.require(glob.glob(data[0], recursive = True), f'no files matched glob {data[0]!r}')
     validation.positive(length, 'eval generation length')
 
     with setup.CONSOLE.status('Loading model config'):
@@ -168,7 +168,7 @@ def train_resume(
     
     import glob
 
-    validation.require(glob.glob(data[0], recursive = True), f'no files matched {data!r}')
+    validation.require(glob.glob(data[0], recursive = True), f'no files matched glob {data[0]!r}')
     validation.positive(length, 'eval generation length')
 
     with setup.CONSOLE.status('Training model'):

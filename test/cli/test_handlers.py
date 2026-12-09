@@ -256,6 +256,11 @@ def test_bench_missing_output_folder_before_checkpoint_load(workspace, saved_mod
     code, _, stderr = run_cli('bench', name, str(saved_model), 'missing/score.json', *seed)
     assert code == 1 and 'parent folder' in stderr
 
+@pytest.mark.parametrize('command', [('start', 'model.json'), ('resume', 'model.safetensors')], ids = ['start', 'resume'])
+def test_train_names_the_unmatched_glob(workspace, saved_model, run_cli, command):
+    code, _, stderr = run_cli('train', *command, '11', '--data', 'nothing/*', 'eval.bin')
+    assert code == 1 and "no files matched glob 'nothing/*'" in stderr
+
 @pytest.mark.parametrize('command', ['generate', 'benchmark'])
 @pytest.mark.parametrize('seed', ['-1', str(2**64)])
 def test_seed_rejected_before_checkpoint_load(workspace, run_cli, monkeypatch, forbid_call, command, seed):
