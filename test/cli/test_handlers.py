@@ -209,23 +209,42 @@ def test_evaluate_invalid_options(workspace, saved_model, run_cli, extra, fragme
     assert not (workspace / 'score.json').exists()
 
 @pytest.mark.parametrize(('extra', 'fragment'), [
-    (('--steps', '-1'), 'negative generation'), (('--temperature=-1',), 'temperature'),
-    (('--temperature=nan',), 'temperature'), (('--temperature=inf',), 'temperature'),
-    (('--temperature=-inf',), 'temperature'),
+    (('--length=-1',), 'negative generation'), (('--temp=nan',), 'temperature'),
+    (('--temp=inf',), 'temperature'), (('--temp=-inf',), 'temperature'),
 ])
 def test_generate_invalid_options(workspace, saved_model, run_cli, extra, fragment):
-    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '--seed', '11', '--temperature', '0.75', *extra)
+    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '11', *extra)
     assert code == 1 and fragment in stderr
     assert not (workspace / 'out.bin').exists()
 
-def test_generate_output_and_validation(workspace, saved_model, run_cli):
-    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '--seed', '11', '--steps', '3', '--temperature', '0.75')
+@pytest.mark.parametrize(('extra', 'length', 'temp'), [
+    ((), 512, -1.0), (('--length', '3', '--temp', '0.75'), 3, 0.75),
+], ids = ['defaults', 'options'])
+def test_generate_dispatch(workspace, saved_model, run_cli, monkeypatch, extra, length, temp):
+    from tmt.runtime import runtime
+
+    calls = []
+    def generate(model, prompt, steps, seed, temp):
+        calls.append((prompt, steps, seed, temp))
+        return b'out'
+
+    monkeypatch.setattr(runtime, 'generate', generate)
+    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '11', *extra)
     assert code == 0, stderr
-    assert len((workspace / 'out.bin').read_bytes()) <= 3
-    code, _, stderr = run_cli('generate', str(saved_model), 'empty.bin', '', '--seed', '11', '--temperature', '0.75')
+    assert calls == [('prompt', length, 11, temp)]
+    assert (workspace / 'out.bin').read_bytes() == b'out'
+
+@pytest.mark.parametrize(('extra', 'limit'), [((), 512), (('--length', '3'), 3), (('--length', '0'), 0)], ids = ['default', 'length', 'zero'])
+def test_generate_output(workspace, saved_model, run_cli, extra, limit):
+    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '11', *extra)
+    assert code == 0, stderr
+    assert len((workspace / 'out.bin').read_bytes()) <= limit
+
+def test_generate_validation(workspace, saved_model, run_cli):
+    code, _, stderr = run_cli('generate', str(saved_model), 'empty.bin', '', '11')
     assert code == 1 and 'prompt' in stderr
     assert not (workspace / 'empty.bin').exists()
-    code, _, stderr = run_cli('generate', str(saved_model), 'missing/out.bin', 'x', '--seed', '11', '--temperature', '0.75')
+    code, _, stderr = run_cli('generate', str(saved_model), 'missing/out.bin', 'x', '11')
     assert code == 1 and 'parent folder' in stderr
 
 @pytest.mark.parametrize('command', ['generate', 'benchmark'])

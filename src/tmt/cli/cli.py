@@ -256,7 +256,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 @setup.arg_seed()
 @click.option('--length', type = int, default = 512, help = 'Generation length')
 @click.option('--temp', type = float, default = -1.0, help = 'Generation temperature (defaults to model checkpoint temp)')
-def generate(checkpoint: Path, output: Path, prompt: str, seed: int, steps: int, temp: float):
+def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int, temp: float):
     '''Generate text output using a checkpoint.'''
 
     import tmt.util.validation as validation
@@ -270,7 +270,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, steps: int,
     with setup.CONSOLE.status('Generating output'):
         generated = runtime.generate(
             checkpoint_tmt.load(checkpoint)[0],
-            prompt, steps, seed, temp
+            prompt, length, seed, temp
         )
 
         with open(output, 'wb') as file: file.write(generated)
