@@ -1,4 +1,6 @@
+import json
 import shlex
+import subprocess
 import sys
 from importlib.resources import files
 from types import SimpleNamespace
@@ -9,16 +11,49 @@ import pytest
 def manual():
     return files('tmt').joinpath('commands.md').read_text(encoding = 'utf-8')
 
-@pytest.mark.parametrize(('metadata', 'commit'), [
-    (None, 'unknown'), ('{"vcs_info":{"commit_id":"abc123"}}', 'abc123'),
-], ids=['missing', 'vcs'])
-def test_version(monkeypatch, run_cli, tmp_path, metadata, commit):
+@pytest.fixture
+def installed(monkeypatch):
     from importlib import metadata as package_metadata
 
-    dist = SimpleNamespace(version = '0.1.0', read_text = lambda name: metadata)
-    monkeypatch.setattr(package_metadata, 'distribution', lambda name: dist)
+    def install(direct_url):
+        dist = SimpleNamespace(version = '0.1.0', read_text = lambda name: direct_url)
+        monkeypatch.setattr(package_metadata, 'distribution', lambda name: dist)
+
+    return install
+
+@pytest.mark.parametrize(('direct_url', 'commit'), [
+    (None, 'unknown'), ('{"vcs_info":{"commit_id":"abc123"}}', 'abc123'),
+    ('{"dir_info":{},"url":"file:///nowhere"}', 'unknown'),
+], ids = ['missing', 'vcs', 'folder'])
+def test_version(monkeypatch, run_cli, tmp_path, installed, forbid_call, direct_url, commit):
+    installed(direct_url)
+    monkeypatch.setattr(subprocess, 'run', forbid_call)
     assert run_cli('--version') == (0, f'tmt 0.1.0, commit {commit}\n', '')
     assert list(tmp_path.iterdir()) == []
+
+@pytest.mark.parametrize(('folder', 'found'), [
+    ('repo', True), ('repo/inside', False), ('plain', False),
+], ids = ['checkout', 'inside', 'plain'])
+def test_version_editable(run_cli, tmp_path_factory, installed, folder, found):
+    root = tmp_path_factory.mktemp('editable')
+    (root / 'repo' / 'inside').mkdir(parents = True)
+    (root / 'repo' / 'inside' / 'file').write_text('x')
+    (root / 'plain').mkdir()
+
+    git = ['git', '-C', str(root / 'repo'), '-c', 'user.name=test', '-c', 'user.email=none', '-c', 'commit.gpgsign=false']
+    for args in (['init', '-q'], ['add', '.'], ['commit', '-q', '-m', 'x']):
+        subprocess.run([*git, *args], check = True)
+    head = subprocess.run([*git, 'rev-parse', 'HEAD'], capture_output = True, text = True, check = True).stdout.strip()
+
+    installed(json.dumps({'dir_info': {'editable': True}, 'url': (root / folder).as_uri()}))
+    assert run_cli('--version') == (0, f'tmt 0.1.0, commit {head if found else "unknown"}\n', '')
+
+def test_version_editable_without_git(monkeypatch, run_cli, tmp_path, installed):
+    def missing(*args, **kwargs): raise FileNotFoundError('git')
+
+    installed(json.dumps({'dir_info': {'editable': True}, 'url': tmp_path.as_uri()}))
+    monkeypatch.setattr(subprocess, 'run', missing)
+    assert run_cli('--version') == (0, 'tmt 0.1.0, commit unknown\n', '')
 
 @pytest.mark.parametrize('argv', [['--help'], ['-h'], ['help'], ['help', '--help']])
 def test_help_forms_need_no_setup(run_cli, tmp_path, manual, monkeypatch, forbid_call, argv):
