@@ -139,11 +139,11 @@ def test_batch_matches_single_stream(model_init, train_batched, assert_snapshots
     assert_snapshots_close(batched, single)
 
 @pytest.mark.parametrize(('idle', 'compare'), [
-    (None, (('parameters', 'optimizer'), 0, 0)), ([[80, 81, 82], [65, 90], [91, 92, 93, 91]], ())
+    (None, (('parameters', 'optimizer'), 1e-6, 1e-6)), ([[80, 81, 82], [65, 90], [91, 92, 93, 91]], ())
 ], ids = ['reset', 'reuse'])
 def test_batch_streams_restart(model_init, train_batched, assert_snapshots_close, monkeypatch, idle, compare):
-    # a float32 pool makes one batched stream sum exactly like train_step. An idle second row resets on different
-    # steps from row 0, so each row reuses slots the other freed
+    # a float32 pool makes one batched stream match train_step up to rounding: compiled CPU kernels may fuse
+    # multiply-adds. An idle second row resets on different steps from row 0, so each row reuses slots the other freed
     monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', mx.float32)
     docs = [[65, 66, 65, 67], [70, 71, 70, 72, 66]]
     single, batched = model_init({'layers': 2}), model_init({'layers': 2})
