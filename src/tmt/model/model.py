@@ -21,12 +21,24 @@ class Encoder(nn.Module):
     def __call__(self, x: mx.array) -> mx.array: return self.embed(x)
 
 class Decoder(nn.Module):
-    def __init__(self, config: blocks.Config, aux: blocks.Config) -> None:
+    def __init__(self, config: blocks.Config, aux: blocks.Config, encoder: Encoder | None = None) -> None:
         super().__init__()
-        self.decode = nn.Linear(config['dim'], aux['vocab'])
+
+        # tied: logits reuse the encoder table, read at call time so traced parameter updates apply.
+        # The getter is a plain attribute, so the shared table appears once in the parameter tree.
+        if encoder is None: self.decode = nn.Linear(config['dim'], aux['vocab'])
+        else:
+            self.bias = mx.zeros((aux['vocab'], ))
+            self._table = lambda: encoder.embed.weight
+
+    @property
+    def tied(self) -> bool: return 'decode' not in self
+
+    def logits(self, x: mx.array) -> mx.array:
+        return x @ self._table().T + self.bias if self.tied else self.decode(x)
 
     def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
-        logits = self.decode(x)
+        logits = self.logits(x)
         return logits, mx.softmax(logits)[256:257]
 
 class Optimizer:
@@ -45,10 +57,10 @@ class Optimizer:
         )
         return self.config['lr'][2] * (1.0 - 0.9 * progress)
 
-    def apply(self, model: Model, grads: blocks.GradTree) -> None:
+    def apply(self, model: Model, grads: blocks.GradTree, *pending: mx.array, wait: bool = True) -> None:
         if self.compiled is None:
             self.opt.update(model, grads)
-            self.evaluate(model)
+            self.evaluate(model, *pending, wait = wait)
 
             def update(params, gradients):
                 return self.opt.apply_gradients(gradients, params)
@@ -57,9 +69,11 @@ class Optimizer:
 
         else:
             model.update(self.compiled(model.trainable_parameters(), grads))
-            self.evaluate(model)
+            self.evaluate(model, *pending, wait = wait)
 
-    def evaluate(self, model: Model) -> None: mx.eval(model.parameters(), self.opt.state)
+    def evaluate(self, model: Model, *pending: mx.array, wait: bool = True) -> None:
+        # without waiting, the GPU runs the update while the caller builds the next one; reading a result waits for it
+        (mx.eval if wait else mx.async_eval)(model.parameters(), self.opt.state, *pending)
 
 class Model(nn.Module):
     def __init__(self, config: blocks.Config, merges: tokenizers.Merges | None = None) -> None:
@@ -69,12 +83,14 @@ class Model(nn.Module):
         self.config = config
 
         self.aux: blocks.Config = {'vocab': self.tokenizer.size}
+        self.batch_size: int | None = None
+        self._batch_grads: Any = None
 
         validation.key_exists(config['block'], blocks.BLOCKS)
         validation.key_exists(config['loss'], blocks.LOSSES)
 
         self.encoder = Encoder(config, self.aux)
-        self.decoder = Decoder(config, self.aux)
+        self.decoder = Decoder(config, self.aux, self.encoder if config.get('tie', False) else None)
 
         self.optimizer = Optimizer(config, self.aux)
 
@@ -164,33 +180,18 @@ class Model(nn.Module):
         )
 
         self.update(params)
+        sparse: list[tuple[mx.array, mx.array]] = []
 
         for i, block in enumerate(self.blocks):
             grad = grads['blocks'][i]
             templates = dict(util.tree_flatten(grad))
 
             adjusted, traces, aux = block.grads((byte, states[i], auxiliary[i]), grad, probegrads[i])
-            validation.arrays_match(dict(util.tree_flatten(adjusted)), templates, 'adjusted gradient')
-
-            grads['blocks'][i] = adjusted
-
-            if aux.get('encoder') is not None:
-                validation.array_match(aux['encoder'], grads['encoder']['embed']['weight'], 'encoder gradient')
-                grads['encoder']['embed']['weight'] += aux['encoder']
-
-            ids, rows = aux.get('encoder_ids'), aux.get('encoder_rows')
-            if ids is not None or rows is not None:
-                weight = grads['encoder']['embed']['weight']
-
-                validation.array(ids)
-                validation.array(rows)
-                validation.require(ids.ndim == 1 and ids.dtype == mx.int32, 'sparse encoder gradient ids should be a 1D int32 array')
-                validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'sparse encoder gradient rows')
-
-                grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
+            self.merge_grads(grads, i, templates, adjusted, aux, sparse)
 
             block.commit(states[i], traces)
 
+        self.scatter_sparse(grads, sparse)
         self.evaluate()
 
         mx.eval(loss, *terms.values())
@@ -198,6 +199,128 @@ class Model(nn.Module):
 
         self.optimizer.apply(self, grads)
         return loss, (output, stop)
+
+    def merge_grads(
+        self, grads: blocks.GradTree, i: int, templates: dict[str, mx.array], adjusted: blocks.GradTree, aux: blocks.Fields,
+        sparse: list[tuple[mx.array, mx.array]]
+    ) -> None:
+        validation.arrays_match(dict(util.tree_flatten(adjusted)), templates, 'adjusted gradient')
+
+        grads['blocks'][i] = adjusted
+
+        if aux.get('encoder') is not None:
+            validation.array_match(aux['encoder'], grads['encoder']['embed']['weight'], 'encoder gradient')
+            grads['encoder']['embed']['weight'] += aux['encoder']
+
+        ids, rows = aux.get('encoder_ids'), aux.get('encoder_rows')
+        if ids is not None or rows is not None:
+            weight = grads['encoder']['embed']['weight']
+
+            validation.array(ids)
+            validation.array(rows)
+            validation.require(ids.ndim == 1 and ids.dtype == mx.int32, 'sparse encoder gradient ids should be a 1D int32 array')
+            validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'sparse encoder gradient rows')
+
+            sparse.append((ids, rows))
+
+    @staticmethod
+    def scatter_sparse(grads: blocks.GradTree, sparse: list[tuple[mx.array, mx.array]]) -> None:
+        # layer by layer in block order, after the dense gradients, so the batched and single-stream paths sum alike
+        for ids, rows in sparse: grads['encoder']['embed']['weight'] = grads['encoder']['embed']['weight'].at[ids].add(rows)
+
+    # batched training: one optimizer update over parallel streams, averaging the per-stream objective
+
+    def batch_begin(self, size: int) -> None:
+        for block in self.blocks: block.batch_begin(size)
+        self.batch_size = size
+        self._batch_grads = self.batch_grads_fn(size)
+
+    def batch_end(self) -> None:
+        for block in self.blocks: block.batch_end()
+        self.batch_size = None
+        self._batch_grads = None
+
+    def batch_grads_fn(self, size: int) -> Any:
+        def grads(params, probes: list[mx.array], tokens: mx.array, tgt: mx.array, weight: mx.array):
+            def fwd(params, probes: list[mx.array]):
+                self.update(params)
+
+                x = enc = self.encoder(tokens)
+                states, auxiliary = [], []
+
+                for i, block in enumerate(self.blocks):
+                    (x, state, aux) = block.batch_call({'enc': enc, 'x': x}, probes[i])
+                    validation.array_match(x, enc, 'batched model block output x')
+                    block.validate_batch(size, block.statefields, state)
+
+                    states.append(state)
+                    auxiliary.append(aux)
+
+                output = self.decoder.logits(x)
+                terms = {}
+
+                loss, nll = self.loss.batch_loss({
+                    'x': x, 'output': output, 'weight': weight,
+                    'target': tgt, 'target_emb': mx.stop_gradient(self.encoder(tgt))
+                }, terms)
+                validation.array_shape(nll, (size, ), mx.float32, 'batched loss per-row nll')
+
+                return loss, (states, auxiliary, nll, terms)
+
+            return mx.value_and_grad(fwd, argnums = (0, 1))(params, probes)
+
+        # when every block names what its batched forward reads, compile forward and backward once per batch size:
+        # each call then replays the traced graph instead of rebuilding it, and its elementwise work fuses
+        inputs = [block.batch_inputs() for block in self.blocks]
+        if all(value is not None for value in inputs): return mx.compile(grads, inputs = inputs)
+        return grads
+
+    def batch_reset(self, rows: list[int]) -> None:
+        for block in self.blocks: block.batch_reset(rows)
+
+    def batch_dispatch(
+        self, currents: list[int], targets: list[int], weights: list[float], wait: bool = False
+    ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
+        """Queue one batched update and return its loss, per-row nll and loss terms. By default this does not wait for
+        the GPU: the caller can build the next update while this one runs, and reading a result waits for this one."""
+        size = self.batch_size
+        validation.require(size is not None, 'batched training needs batch_begin first')
+        for name, values in (('currents', currents), ('targets', targets), ('weights', weights)):
+            validation.require(len(values) == size, f'batched {name} should have {size} rows')
+
+        tokens = mx.array(currents, dtype = mx.int32)
+        tgt = mx.array(targets, dtype = mx.int32)
+        weight = mx.array(weights, dtype = mx.float32)
+        params = self.trainable_parameters()
+
+        try:
+            (loss, (states, auxiliary, nll, terms)), (grads, probegrads) = (
+                self._batch_grads(params, [block.batch_probe() for block in self.blocks], tokens, tgt, weight)
+            )
+
+        # tracing leaves placeholder parameters in the model, including when a validation inside the trace fails
+        finally: self.update(params)
+
+        sparse: list[tuple[mx.array, mx.array]] = []
+
+        for i, block in enumerate(self.blocks):
+            grad = grads['blocks'][i]
+            templates = dict(util.tree_flatten(grad))
+
+            adjusted, traces, aux = block.batch_grads(currents, (tokens, states[i], auxiliary[i]), grad, probegrads[i])
+            self.merge_grads(grads, i, templates, adjusted, aux, sparse)
+
+            block.batch_commit(states[i], traces)
+
+        self.scatter_sparse(grads, sparse)
+
+        # one evaluation per update: parameters, optimizer state, block runtime state, and metrics together
+        self.optimizer.apply(
+            self, grads, loss, nll, *terms.values(), *(field for block in self.blocks for field in block.batch_fields()),
+            wait = wait
+        )
+
+        return loss, nll, terms
 
     def __call__(self, inputs: ModelInputs, frozen: bool) -> tuple[mx.array, ...]:
         if frozen:

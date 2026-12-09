@@ -323,6 +323,28 @@ def test_block_checkpoint(block, tmp_path, block_init, model_snapshot, assert_sn
     loaded.restore(state)
     assert_snapshots_match(model_snapshot(loaded), resumed)
 
+@pytest.mark.parametrize('block', ['tmt0', 'matrixcache'])
+def test_tied_checkpoint(block, tmp_path, block_init, model_snapshot, assert_snapshots_match):
+    from tmt.runtime.checkpoint import save, load
+
+    model: Model = block_init(block, tie = True)
+    model.train_step((65, 66, False))
+
+    path = tmp_path / 'tied.safetensors'
+    save(path, model, model.config, None)
+
+    names = set(mx.load(path))
+    assert {'m.encoder.embed.weight', 'm.decoder.bias', 'o.decoder.bias.m'} <= names
+    assert not any('decoder.decode' in name for name in names)
+
+    loaded, resolved = load(path)
+    assert resolved['tie'] is True and loaded.decoder.tied
+    assert model_snapshot(loaded) == model_snapshot(model)
+
+    loaded.train_step((66, 67, False))
+    model.train_step((66, 67, False))
+    assert_snapshots_match(model_snapshot(loaded), model_snapshot(model))
+
 @pytest.mark.parametrize(('blocktype', 'message'), [
     (Unfrozen, 'must be frozen'),
     (Duplicate, 'duplicate block field')
@@ -520,12 +542,14 @@ def bptt_last_loss(model: Model, sequence: list[int]):
     for block, fields in zip(model.blocks, saved): block.restore(fields)
     return dict(util.tree_flatten(grads))
 
+@pytest.mark.parametrize('tie', [False, True], ids = ['untied', 'tied'])
 @pytest.mark.parametrize('layers', [1, 3], ids = ['one', 'three'])
-def test_tmt0_traces_match_bptt(monkeypatch, model_init, layers):
+def test_tmt0_traces_match_bptt(monkeypatch, model_init, layers, tie):
     # With learning frozen (rate 0), the trace gradient TMT0 hands the optimizer must equal the
     # full-history BPTT gradient of the same loss. Run on CPU: this checks the maths, not a backend.
+    # A tied head reads the table once per step and never feeds the state, so the traces stay exact.
     with mx.stream(mx.cpu):
-        model: Model = model_init({'block': 'tmt0', 'loss': 'tmt0', 'layers': layers, 'lr': (1, 2, 0.0)})
+        model: Model = model_init({'block': 'tmt0', 'loss': 'tmt0', 'layers': layers, 'lr': (1, 2, 0.0), 'tie': tie})
         model.reset()
 
         captured = {}
@@ -536,5 +560,51 @@ def test_tmt0_traces_match_bptt(monkeypatch, model_init, layers):
             model.train_step((current, target, False))
 
         expected = bptt_last_loss(model, sequence)
+        assert dict(util.tree_flatten(captured['grads'])).keys() == expected.keys()
+        assert ('decoder.bias' in expected) == tie and ('decoder.decode.weight' in expected) != tie
         for name, actual in util.tree_flatten(captured['grads']):
             assert mx.allclose(actual, expected[name], rtol = 1e-4, atol = 1e-6).item(), name
+
+# batched tmt0 pool
+
+def repeated_pool(model_init, spread, steps = 600):
+    model: Model = model_init({'spread': spread})
+    model.batch_begin(1)
+    model.batch_reset([0])
+    for _ in range(steps): model.batch_dispatch([65], [65], [1.0])
+
+    return model, model.blocks[0]._batch['poolrows']
+
+def test_tmt0_pool_dtype_follows_bound(monkeypatch, model_init, model_snapshot):
+    from tmt.runtime.checkpoint import DEFAULT_CONFIG
+
+    default: Model = model_init({'spread': DEFAULT_CONFIG['spread']})
+    default.batch_begin(1)
+    assert default.blocks[0]._batch['poolrows'].dtype == mx.float16
+
+    # a long half-life puts rows for a repeated token past what float16 can count
+    fallback, rows = repeated_pool(model_init, 4096)
+    assert rows.dtype == mx.float32
+
+    monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', mx.float32)
+    reference, expected = repeated_pool(model_init, 4096)
+    assert mx.array_equal(rows, expected).item()
+    assert model_snapshot(fallback) == model_snapshot(reference)
+
+    # forced float16 rows stop decaying and drift several percent from float32
+    monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', mx.float16)
+    monkeypatch.setattr(TMT0Block, 'POOL_BOUND', math.inf)
+    _, forced = repeated_pool(model_init, 4096)
+    assert forced.dtype == mx.float16
+    assert (mx.max(mx.abs(forced[0].astype(mx.float32) - expected[0]) / expected[0]) > 0.02).item()
+
+def test_float16_pool_tracks_float32(monkeypatch, model_init, train_batched, assert_snapshots_close):
+    models = {}
+    for dtype in (mx.float32, mx.float16):
+        monkeypatch.setattr(TMT0Block, 'POOL_DTYPE', dtype)
+        models[dtype] = model_init({'layers': 2})
+        models[dtype].batch_begin(2)
+        train_batched(models[dtype], [[[65, 66, 65, 67, 66]], [[70, 71, 70, 72, 70]]], [1.0, 1.0])
+        assert models[dtype].blocks[0]._batch['poolrows'].dtype == dtype
+
+    assert_snapshots_close(models[mx.float16], models[mx.float32])

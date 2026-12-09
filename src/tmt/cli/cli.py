@@ -35,7 +35,10 @@ def manual(topic: str | None = None) -> str:
     return heading + section.rstrip() + '\n'
 
 HELP_FLAGS = ('-h', '--help')
-has_help_flag = lambda args: any(flag in args for flag in HELP_FLAGS)
+def has_help_flag(args: Sequence[str]) -> bool:
+    # arguments after the '--' terminator are positional values, never help flags
+    options = args[:args.index('--')] if '--' in args else args
+    return any(flag in options for flag in HELP_FLAGS)
 
 def get_manual(argv: Sequence[str]) -> tuple[bool, str | None]:
     if not argv: return False, None

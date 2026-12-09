@@ -7,8 +7,10 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import mlx.core as mx
 import pytest
 
+from tmt.model import blocks
 from tmt.runtime import checkpoint, runtime
 from tmt.util.validation import ValidationError
 
@@ -17,22 +19,33 @@ def rows(path):
 
 @pytest.fixture
 def make_run(tmp_path, model_settings):
+    # data is the bytes of train.bin, or a dict of file name -> bytes for a train folder
     def create(*, name = 'run', data = b'abcdef', updates = 3,
-               intervals = (2, 100, 100, 100), resume = False, seed = 11, max_bytes = 4):
+               intervals = (2, 100, 100, 100), resume = False, seed = 11, max_bytes = 4, batch = 1, settings = {}, merges = None):
         train = tmp_path / 'train.bin'
         held = tmp_path / 'held.bin'
-        if not train.exists(): train.write_bytes(data)
+        if isinstance(data, dict):
+            (tmp_path / 'train').mkdir(exist_ok = True)
+            for file, contents in data.items(): (tmp_path / 'train' / file).write_bytes(contents)
+            train = tmp_path / 'train' / '*'
+        elif not train.exists(): train.write_bytes(data)
         if not held.exists(): held.write_bytes(b'WXYZ')
         path = tmp_path / name / 'model.safetensors'
         return runtime.TrainingRun(
-            path, str(train), str(held), None if resume else model_settings,
-            None, seed, updates, intervals, ('A', 7, 2), resume, max_bytes
+            path, str(train), str(held), None if resume else {**model_settings, **settings},
+            merges, seed, updates, intervals, ('A', 7, 2), resume, max_bytes, batch = batch
         )
 
     return create
 
 def manifest(run):
     return json.loads((run.manifest_dir / 'manifest.json').read_text())
+
+def is_reset(model):
+    return all(
+        value.shape[0] == 0 if name in block.dynamicfields else not mx.any(value).item()
+        for block, fields in zip(model.blocks, model.snapshot()) for name, value in fields.items()
+    )
 
 def train_inputs(run, monkeypatch):
     inputs_seen = []
@@ -81,7 +94,7 @@ def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settin
     assert final['model'] == checkpoint.group_config(model_settings)
     assert final['intervals'] == {'log': 3, 'save': 2, 'eval': 100, 'sample': 100}
     assert final['sampling'] == {'prompt': 'A', 'seed': 7, 'length': 2}
-    assert final['training'] == {'seed': 11, 'updates': 5, 'resume': False}
+    assert final['training'] == {'seed': 11, 'updates': 5, 'batch': 1, 'resume': False}
     assert final['data']['train']['files'] == [str((tmp_path / 'train.bin').resolve())]
     assert final['data']['eval']['files'] == [str((tmp_path / 'held.bin').resolve())]
     assert final['data']['eval']['max_bytes'] == 4
@@ -320,3 +333,129 @@ def test_loss_report_values(tmp_path, monkeypatch, model_settings, updates, inte
         assert row['elapsed'] == number * 2
         assert row['updates_per_sec'] == count / 2
         previous = end
+
+def test_batched_pass_interleaves_documents(make_run, spy, pairs):
+    training = make_run(data = {'a.bin': b'ABCD', 'b.bin': b'EF', 'c.bin': b'G'}, updates = 4, intervals = (4, 100, 100, 100), batch = 2)
+    docs = [Path(name).read_bytes() for name in training.files.paths]
+    assert docs == [b'ABCD', b'G', b'EF']   # seed 11 order fixes the stream schedule below
+
+    steps = spy(training.model, 'batch_dispatch')
+    resets = spy(training.model, 'batch_reset')
+    training.run()
+
+    # row 0 keeps the long document; row 1 finishes 'G', takes 'EF', then idles once the files run out
+    streams = [[(currents[r], targets[r]) for (currents, targets, weights), _ in steps if weights[r]] for r in range(2)]
+    assert streams == [pairs(docs[0]), pairs(docs[1]) + pairs(docs[2])]
+    assert [args[0] for args, _ in resets] == [[0, 1], [1], [], [1]]
+    assert len(steps) == 4 and steps[-1][0][2] == [1.0, 0.0]
+
+    scored = [n for (_, targets, weights), (_, nll, _) in steps for t, w, n in zip(targets, weights, nll.tolist()) if w and t != 256]
+    row, = rows(training.manifest_dir / 'loss.jsonl')
+    assert row['train_scored_bytes'] == len(scored) == 4
+    assert row['train_bpb'] == pytest.approx(sum(scored) / (math.log(2) * 4), rel = 1e-6)
+    assert manifest(training)['training'] == {'seed': 11, 'updates': 4, 'batch': 2, 'resume': False}
+
+    loaded, _ = checkpoint.load(training.checkpoint)
+    assert int(loaded.optimizer.opt.state['step'].item()) == 4
+
+def test_batched_pass_overlaps_updates(make_run, monkeypatch):
+    run = make_run(data = b'abcdefghij', updates = 7, intervals = (3, 100, 100, 100), batch = 2)
+    events = []
+    dispatch, tally = run.model.batch_dispatch, run.tally
+    monkeypatch.setattr(run.model, 'batch_dispatch', lambda *args: events.append('queue') or dispatch(*args))
+    monkeypatch.setattr(run, 'tally', lambda *args: tally(*args) or events.append(run.completed))
+    run.run()
+
+    # each update is queued before the previous one is read, except after the updates that report (3, 6) or end (7)
+    assert events == ['queue', 'queue', 1, 'queue', 2, 3, 'queue', 'queue', 4, 'queue', 5, 6, 'queue', 7]
+    assert [row['opt_step'] for row in rows(run.manifest_dir / 'loss.jsonl')] == [3, 6, 7]
+
+def test_batched_overlap_matches_sequential(make_run, model_snapshot, monkeypatch):
+    def train(name, due):
+        run = make_run(name = name, data = b'abcdefghij', updates = 6, intervals = (6, 100, 100, 100), batch = 2)
+        if due: monkeypatch.setattr(run, 'due', lambda completed: True)  # read every update before queuing the next
+        run.run()
+        return run, rows(run.manifest_dir / 'loss.jsonl')
+
+    (overlapped, overlapped_rows), (sequential, sequential_rows) = train('overlap', False), train('sequential', True)
+    for row in (*overlapped_rows, *sequential_rows): del row['elapsed'], row['updates_per_sec']
+    assert overlapped_rows == sequential_rows
+    assert model_snapshot(overlapped.model) == model_snapshot(sequential.model)
+
+def test_batched_interrupt_records_queued_update(make_run, monkeypatch):
+    run = make_run(data = b'abcdefghij', updates = 6, intervals = (100, 100, 100, 100), batch = 2)
+    dispatch, queued = run.model.batch_dispatch, []
+
+    def interrupt(*args):
+        queued.append(dispatch(*args))
+        if len(queued) == 2: run.interrupted = True
+        return queued[-1]
+
+    monkeypatch.setattr(run.model, 'batch_dispatch', interrupt)
+    with pytest.raises(KeyboardInterrupt): run.run()
+
+    # the update queued when the signal arrived is recorded before the save, as a sequential loop would
+    assert len(queued) == 2 and run.completed == 2
+    assert manifest(run)['progress'] == {'completed': 2, 'opt': {'initial': 0, 'current': 2}}
+
+def test_batched_save_holds_reset_state(make_run):
+    reference = make_run(name = 'single', updates = 1)
+    reference.run()
+
+    # an interrupt saves at the top of the first batched step, while the per-stream pool is live
+    run = make_run(updates = 4, batch = 2)
+    run.interrupted = True
+    with pytest.raises(KeyboardInterrupt): run.run()
+
+    assert set(mx.load(str(run.checkpoint))) == set(mx.load(str(reference.checkpoint)))
+    assert is_reset(checkpoint.load(run.checkpoint)[0])
+
+def test_batched_run_spans_passes(make_run, spy):
+    run = make_run(updates = 8, batch = 2)
+    begins = spy(run.model, 'batch_begin')
+    run.run()
+
+    assert [args for args, _ in begins] == [(2, ), (2, )]
+    assert run.opt_step == 8 and run.model.batch_size is None
+    assert manifest(run)['progress'] == {'completed': 8, 'opt': {'initial': 0, 'current': 8}}
+
+def test_batched_resume_resets_block_state(make_run):
+    first = make_run(updates = 2)
+    first.run()
+    assert not is_reset(checkpoint.load(first.checkpoint)[0])
+    resumed = make_run(updates = 2, resume = True, batch = 2)
+    resumed.run()
+    loaded, _ = checkpoint.load(resumed.checkpoint)
+    assert int(loaded.optimizer.opt.state['step'].item()) == 4
+    assert is_reset(loaded)
+
+@pytest.mark.parametrize(('held', 'options'), [
+    (b'WXYZ', {'max_bytes': 1}), (b'ab', {'merges': [(97, 98)]})
+], ids = ['budget-cut', 'bpe-single-token'])
+def test_held_out_without_targets_rejected_before_updates(make_run, tmp_path, monkeypatch, forbid_call, held, options):
+    from tmt.model.model import Model
+
+    # the held-out data has no target to score within the budget, after the run's own tokenization
+    (tmp_path / 'held.bin').write_bytes(held)
+    monkeypatch.setattr(Model, 'train_step', forbid_call)
+    with pytest.raises(ValidationError, match = 'at least 1 byte pair'): make_run(**options)
+    assert not (tmp_path / 'run').exists()
+
+def test_failed_manifest_omits_unsaved_checkpoint(make_run, monkeypatch):
+    run = make_run(updates = 2)
+    def fail(*args, **kwargs): raise OSError('injected')
+    monkeypatch.setattr(run, 'single_pass', fail)
+    with pytest.raises(OSError): run.run()
+    assert manifest(run)['run']['checkpoint'] is None
+    assert not run.checkpoint.exists()
+
+@pytest.mark.parametrize('missing', [*blocks.BATCH_METHODS, 'batch_loss'])
+def test_batched_run_rejects_unsupported(make_run, tmp_path, monkeypatch, missing):
+    # a block must override every batched method but batch_end, and a loss its batch_loss
+    loss = missing == 'batch_loss'
+    key, base, registry = ('loss', blocks.Loss, blocks.LOSSES) if loss else ('block', blocks.Block, blocks.BLOCKS)
+    methods = {name: (lambda self, *args, **kwargs: None) for name in blocks.BATCH_METHODS if name != missing}
+    monkeypatch.setitem(registry, 'partial', type('Partial', (base, ), {} if loss else methods))
+    with pytest.raises(ValidationError, match = f'{key} Partial does not support batched training'):
+        make_run(batch = 2, settings = {key: 'partial'})
+    assert not (tmp_path / 'run').exists()

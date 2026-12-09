@@ -29,16 +29,16 @@ def test_shared_training_arguments(argv):
     defaults = vars(parser.parse_args([*argv, '--seed', '11']))
     expected = {
         'data': 'data/train/**', 'eval_data': 'data/eval/**', 'name': 'model',
-        'updates': 10000, 'max_bytes': 8192, 'log_interval': 100,
+        'updates': 10000, 'batch': 1, 'max_bytes': 8192, 'log_interval': 100,
         'save_interval': 500, 'eval_interval': 1000, 'sample_interval': 500,
         'sample_prompt': 'The ', 'sample_seed': 11, 'sample_length': 256,
     }
     assert {key: defaults[key] for key in expected} == expected
-    options = shlex.split('--seed 22 --data train/* --eval-data eval/* --name custom --updates 3 --max-bytes 8 --log-interval 2 --save-interval 5 --eval-interval 6 --sample-interval 1 --sample-prompt X --sample-seed 33 --sample-length 4')
+    options = shlex.split('--seed 22 --data train/* --eval-data eval/* --name custom --updates 3 --batch 4 --max-bytes 8 --log-interval 2 --save-interval 5 --eval-interval 6 --sample-interval 1 --sample-prompt X --sample-seed 33 --sample-length 4')
     args = vars(parser.parse_args([*argv, *options]))
     overrides = {
         'seed': 22, 'data': 'train/*', 'eval_data': 'eval/*', 'name': 'custom',
-        'updates': 3, 'max_bytes': 8, 'log_interval': 2, 'save_interval': 5,
+        'updates': 3, 'batch': 4, 'max_bytes': 8, 'log_interval': 2, 'save_interval': 5,
         'eval_interval': 6, 'sample_interval': 1, 'sample_prompt': 'X',
         'sample_seed': 33, 'sample_length': 4,
     }
