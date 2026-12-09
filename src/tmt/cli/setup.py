@@ -9,7 +9,7 @@ import rich_click as click
 from rich.console import Console
 from rich.status import Status
 
-CONSOLE = Console()
+CONSOLE = Console(stderr = True)
 
 CONTEXT_SETTINGS = dict(help_option_names = ['-h', '--help'], show_default = True)
 
@@ -51,9 +51,14 @@ def arg_path(folder: bool, writeable: bool = False, exists: bool = False, option
     if option: tp = click.option
     else: tp = click.argument
 
+    if exists and writeable: modifier = 'Existing writeable f'
+    elif exists: modifier = 'Existing f'
+    elif writeable: modifier = 'Writeable f'
+    else: modifier = 'F'
+
     return functools.partial(tp, type = click.Path(
         path_type = Path, **kwargs
-    ), help = 'Folder path')
+    ), help = f'{modifier}{'older' if folder else 'ile'} path')
     
 arg_tokenizer = functools.partial(click.argument, type = click.Choice(
     ['huggingface', 'tiktoken']
@@ -62,21 +67,23 @@ arg_tokenizer = functools.partial(click.argument, type = click.Choice(
 arg_seed = functools.partial(click.argument, 'seed', type = int, help = 'RNG seed')
 
 opt_length = functools.partial(
-    click.option, '--length', type = int, default = 2048,
-    help = 'Evaluation length'
+    click.option, '--length', type = int, default = 8192,
+    help = 'Evaluation length, in bytes'
 )
 opt_steps = functools.partial(
-    click.option, '--steps', type = int, default = 1000,
+    click.option, '--steps', type = int, default = 10000,
     help = 'Steps'
 )
 
 opt_intervals = functools.partial(
     click.option, '--intervals', nargs = 4, type = (int, int, int, int), default = (100, 500, 1000, 500),
-    help = 'Intervals for logging, saving, evaluating, and sampling'
+    help = 'Intervals for logging, saving, evaluating, and sampling',
+    metavar = 'LOG SAVE EVAL SAMPLE'
 )
 opt_sample = functools.partial(
     click.option, '--sample', nargs = 3, type = (str, int, int), default = ('The ', 11, 256),
-    help = 'Sampling prompt, seed, and length'
+    help = 'Sampling prompt, seed, and length',
+    metavar = 'PROMPT SEED LENGTH'
 )
 
 def opt_data(

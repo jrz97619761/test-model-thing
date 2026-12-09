@@ -6,7 +6,7 @@ from pathlib import Path
 # commands
 
 @setup.command(click.command)()
-@setup.arg_path(folder = True, writeable = True)('path', help = 'Workspace path')
+@setup.arg_path(folder = True, writeable = True)('path', help = 'Workspace path (defaults to cwd)', required = False, default = '.')
 def init(path: Path):
     '''Initialize a TMT workspace.
     
@@ -200,7 +200,7 @@ def bench():
 @setup.arg_path(folder = False, writeable = True)('output', help = 'Output JSON path')
 @setup.opt_data(train = False, eval = True, dev = False, cola = False)()
 @setup.opt_length()
-@click.option('--window', type = int, multiple = True, help = 'BPB windows to test. Can be set multiple times')
+@click.option('--window', type = int, multiple = True, help = 'Bit-per-byte windows (can be set multiple times)')
 def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: tuple[int, ...]):
     '''Evaluate a checkpoint using bit-per-byte metrics.'''
 
@@ -253,8 +253,8 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 @setup.arg_path(folder = False, writeable = True)('output', help = 'Output text path')
 @click.argument('prompt', help = 'Generation prompt')
 @setup.arg_seed()
-@setup.opt_steps(help = 'Generation steps')
-@click.option('--temp', type = float, default = -1.0, help = 'Generation temperature')
+@click.option('--length', type = int, default = 512, help = 'Generation length')
+@click.option('--temp', type = float, default = -1.0, help = 'Generation temperature (defaults to model checkpoint temp)')
 def generate(checkpoint: Path, output: Path, prompt: str, seed: int, steps: int, temp: float):
     '''Generate text output using a checkpoint.'''
 
