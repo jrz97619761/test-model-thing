@@ -1,0 +1,61 @@
+name: tests
+
+on:
+  push:
+    branches: [dev, stable]
+  pull_request:
+    branches-ignore: [stable]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: |
+          python -m pip install 'mlx[cpu]'
+          python -m pip install -e '.[test]'
+      - name: Show MLX device
+        run: python -c "import mlx.core as mx; print(mx.__version__, mx.default_device())"
+      - name: Test
+        run: python -m pytest -q
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: |
+          python -m pip install mlx
+          python -m pip install -e '.[test]'
+      - name: Show MLX device
+        run: python -c "import mlx.core as mx; print(mx.__version__, mx.default_device(), mx.metal.is_available())"
+      - name: Test
+        run: python -m pytest -q
