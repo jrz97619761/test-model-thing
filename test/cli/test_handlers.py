@@ -44,22 +44,25 @@ def test_init_conflict_after_first_template_preserves_conflicting_file(tmp_path,
     assert not (tmp_path / 'run.example.json').exists()
 
 @pytest.mark.parametrize('format', ['huggingface', 'tiktoken'])
-def test_tokenizer_convert_and_exclusive_output(tmp_path, run_cli, format):
+def test_tokenizer_convert_and_overwrite_prompt(tmp_path, run_cli, format):
     source = tmp_path / 'source'
     if format == 'huggingface':
         source.write_text(json.dumps({'model': {'type': 'BPE', 'merges': ['a b']}}))
     else:
         rows = [(bytes([i]), i) for i in range(256)] + [(b'ab', 256)]
         source.write_text(''.join(f'{base64.b64encode(token).decode()} {rank}\n' for token, rank in rows))
-    args = ('tokenizer-convert', format, str(source), 'merges.json')
+    args = ('tokenizer', 'convert', format, str(source), 'merges.json')
     code, _, stderr = run_cli(*args)
     assert code == 0, stderr
     output = tmp_path / 'merges.json'
     assert json.loads(output.read_text()) == {'merges': [[97, 98]]}
-    before = output.read_bytes()
-    code, _, stderr = run_cli(*args)
-    assert code == 1 and 'exist' in stderr.lower()
-    assert output.read_bytes() == before
+    output.write_text('kept')
+    code, _, stderr = run_cli(*args, input = 'n\n')
+    assert code == 1 and 'converted' not in stderr.lower()
+    assert output.read_text() == 'kept'
+    code, _, stderr = run_cli(*args, input = 'y\n')
+    assert code == 0 and 'converted' in stderr.lower()
+    assert json.loads(output.read_text()) == {'merges': [[97, 98]]}
 
 @pytest.mark.parametrize(('format', 'contents'), [
     ('huggingface', '{"model": {"type": "WordPiece", "merges": ["a b"]}}'),

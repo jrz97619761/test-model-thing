@@ -12,9 +12,9 @@ def run_cli(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
 
-    def run(*argv):
+    def run(*argv, input = None):
         runner = CliRunner()
-        result = runner.invoke(tmt, list(argv))
+        result = runner.invoke(tmt, list(argv), input = input)
 
         return result.exit_code, result.output, result.stderr
 

@@ -75,8 +75,9 @@ def tokenizer_convert(format: str, input: Path, output: Path):
         tokenizers.BPE(merges)
         
         with setup.pause_status(status):
-            if setup.can_write(output):
-                files.write_json(output, {'merges': merges})
+            if not setup.can_write(output): raise click.Abort()
+
+        files.write_json(output, {'merges': merges})
 
     setup.CONSOLE.print(f'[green]Tokenizer converted. Path: [bold]{output.resolve()}[/bold][/green]')
 
