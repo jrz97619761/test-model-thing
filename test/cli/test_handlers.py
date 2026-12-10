@@ -30,6 +30,31 @@ def test_init_asks_before_overwriting_a_file(tmp_path, run_cli, answer, kept):
     assert (tmp_path / 'model.json').is_file()
     assert (tmp_path / 'runs').is_dir()
 
+@pytest.mark.parametrize(('flags', 'answer', 'kept'), [
+    ((), 'y', True), (('--wipe', ), 'n', True), (('--wipe', ), 'y', False),
+], ids = ['default', 'wipe-declined', 'wipe-accepted'])
+def test_init_wipes_folders_only_with_flag(tmp_path, run_cli, flags, answer, kept):
+    code, _, stderr = run_cli('init')
+    assert code == 0, stderr
+    saved = [tmp_path / 'runs/old/model.safetensors', tmp_path / 'data/train/doc.bin']
+    saved[0].parent.mkdir()
+    for path in saved: path.write_bytes(b'saved')
+
+    # 2 file prompts, then with --wipe 1 prompt each for runs and the 4 data folders
+    code, stdout, stderr = run_cli('init', *flags, input = f'{answer}\n' * 7)
+    assert code == 0, stderr
+    assert [path.exists() for path in saved] == [kept, kept]
+    assert (stdout + stderr).count('Wipe directory') == (5 if flags else 0)
+    assert (tmp_path / 'runs').is_dir()
+    assert {path.name for path in (tmp_path / 'data').iterdir()} == {'train', 'eval', 'dev', 'cola'}
+
+@pytest.mark.parametrize('path', ['exp[draft]', 'tag[/b]'], ids = ['tag', 'closing'])
+def test_init_prints_path_as_text(tmp_path, run_cli, path):
+    code, _, stderr = run_cli('init', path)
+    assert code == 0, stderr
+    # Rich wraps lines that are wider than the console
+    assert str((tmp_path / path).resolve()) in stderr.replace('\n', '')
+
 # tokenizer
 
 @pytest.mark.parametrize('format', ['huggingface', 'tiktoken'])
@@ -53,32 +78,35 @@ def test_tokenizer_convert_and_overwrite_prompt(tmp_path, run_cli, format):
     assert code == 0 and 'converted' in stderr.lower()
     assert json.loads(output.read_text()) == {'merges': [[97, 98]]}
 
-@pytest.mark.parametrize(('format', 'contents'), [
-    ('huggingface', '{"model": {"type": "WordPiece", "merges": ["a b"]}}'),
-    ('huggingface', '{"model": {"type": "BPE", "merges": []}}'),
-    ('tiktoken', 'not valid ranks'),
-], ids = ['wordpiece', 'empty', 'ranks'])
-def test_tokenizer_convert_rejects_invalid_source(tmp_path, run_cli, format, contents):
-    (tmp_path / 'bad').write_text(contents)
+@pytest.mark.parametrize(('format', 'contents', 'fragment'), [
+    ('huggingface', b'{"model": {"type": "WordPiece", "merges": ["a b"]}}', 'type BPE'),
+    ('huggingface', b'{"model": {"type": "BPE", "merges": []}}', 'no merges'),
+    ('tiktoken', b'not valid ranks', 'invalid tiktoken'),
+    ('tiktoken', b'\xff\xfe 0\n', "'bad' is not UTF-8"),
+], ids = ['wordpiece', 'empty', 'ranks', 'binary'])
+def test_tokenizer_convert_rejects_invalid_source(tmp_path, run_cli, format, contents, fragment):
+    (tmp_path / 'bad').write_bytes(contents)
     code, _, stderr = run_cli('tokenizer', 'convert', format, 'bad', 'out.json')
-    assert code == 1 and 'Traceback' not in stderr
+    assert code == 1 and fragment in stderr and 'Traceback' not in stderr
     assert not (tmp_path / 'out.json').exists()
 
 # train
 
-@pytest.mark.parametrize('name', ['', '.', '..', '/absolute', 'nested/name', 'nested\\name'])
-def test_train_rejects_invalid_run_name(workspace, run_cli, name):
-    code, _, stderr = run_cli('train', 'start', 'model.json', '11', '--data', 'train.bin', 'eval.bin', '--run', name)
+@pytest.mark.parametrize('option', ['--run', '--name'])
+@pytest.mark.parametrize('name', ['', '.', '..', '../x', '/absolute', 'nested/name', 'nested\\name'])
+def test_train_rejects_invalid_run_name(workspace, run_cli, option, name):
+    before = set(workspace.iterdir())
+    code, _, stderr = run_cli('train', 'start', 'model.json', '11', '--data', 'train.bin', 'eval.bin', option, name)
     assert code == 1 and 'valid file or folder name' in stderr
-    assert not (workspace / 'runs').exists()
+    assert set(workspace.iterdir()) == before
 
 @pytest.mark.parametrize(('seed', 'options', 'fragment'), [
-    ('-1', (), 'seed'), (str(2**64), (), 'seed'),
-    ('11', ('--sample', 'The ', '-1', '4'), 'seed'), ('11', ('--sample', 'The ', str(2**64), '4'), 'seed'),
-    ('11', ('--steps', '0'), 'updates'), ('11', ('--length', '0'), 'eval generation length'),
-    ('11', ('--intervals', '0', '1', '1', '1'), 'log_interval'), ('11', ('--intervals', '1', '-1', '1', '1'), 'save_interval'),
-    ('11', ('--intervals', '1', '1', '0', '1'), 'eval_interval'), ('11', ('--intervals', '1', '1', '1', '0'), 'sample_interval'),
-    ('11', ('--sample', 'The ', '11', '0'), 'sample_length'), ('11', ('--sample', '', '11', '4'), 'sample prompt'),
+    ('-1', (), "'seed'"), (str(2**64), (), "'seed'"),
+    ('11', ('--sample', 'The ', '-1', '4'), '--sample SEED'), ('11', ('--sample', 'The ', str(2**64), '4'), '--sample SEED'),
+    ('11', ('--steps', '0'), '--steps'), ('11', ('--length', '0'), '--length'),
+    ('11', ('--intervals', '0', '1', '1', '1'), '--intervals LOG'), ('11', ('--intervals', '1', '-1', '1', '1'), '--intervals SAVE'),
+    ('11', ('--intervals', '1', '1', '0', '1'), '--intervals EVAL'), ('11', ('--intervals', '1', '1', '1', '0'), '--intervals SAMPLE'),
+    ('11', ('--sample', 'The ', '11', '0'), '--sample LENGTH'), ('11', ('--sample', '', '11', '4'), '--sample PROMPT'),
 ])
 def test_train_invalid_values_before_model(workspace, run_cli, monkeypatch, forbid_call, seed, options, fragment):
     from tmt.runtime import runtime
@@ -101,6 +129,16 @@ def test_train_start_preserves_existing_checkpoint(workspace, run_cli, monkeypat
     assert path.read_bytes() == b'original checkpoint'
     assert list(path.parent.iterdir()) == [path]
 
+@pytest.mark.parametrize('contents', ['[]', '"merges"', 'null'], ids = ['list', 'string', 'null'])
+def test_train_rejects_non_object_bpe(workspace, run_cli, monkeypatch, forbid_call, contents):
+    from tmt.runtime import runtime
+
+    monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
+    (workspace / 'bpe.json').write_text(contents)
+    code, _, stderr = run_cli('train', 'start', 'model.json', '11', '--data', 'train.bin', 'eval.bin', '--bpe', 'bpe.json')
+    assert code == 1 and 'should be of type dict' in stderr and 'Traceback' not in stderr
+    assert not (workspace / 'runs').exists()
+
 @pytest.mark.parametrize('data', [('missing/*', 'eval.bin'), ('train.bin', 'missing/*')], ids = ['train', 'eval'])
 def test_train_input_failure_then_retry(workspace, run_cli, data):
     args = ['train', 'start', 'model.json', '11', '--run', 'retry', '--steps', '1']
@@ -116,9 +154,40 @@ def test_train_input_failure_then_retry(workspace, run_cli, data):
     assert manifest['progress']['completed'] == 1
 
 @pytest.mark.parametrize('command', [('start', 'model.json'), ('resume', 'model.safetensors')], ids = ['start', 'resume'])
-def test_train_names_the_unmatched_glob(workspace, saved_model, run_cli, command):
-    code, _, stderr = run_cli('train', *command, '11', '--data', 'nothing/*', 'eval.bin')
-    assert code == 1 and "no files matched glob 'nothing/*'" in stderr
+@pytest.mark.parametrize(('data', 'role', 'pattern'), [
+    (('nothing/*', 'eval.bin'), 'train', 'nothing/*'), (('train.bin', 'nothing/*'), 'eval', 'nothing/*'),
+], ids = ['train', 'eval'])
+def test_train_names_the_unmatched_glob(workspace, saved_model, run_cli, monkeypatch, forbid_call, command, data, role, pattern):
+    from tmt.runtime import runtime
+
+    monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
+    code, _, stderr = run_cli('train', *command, '11', '--data', *data)
+    assert code == 1 and f'no files matched {role} glob {pattern!r}' in stderr
+
+@pytest.mark.parametrize(('command', 'filled', 'role'), [
+    (('train', 'start', 'model.json', '11'), (), 'train'),
+    (('train', 'start', 'model.json', '11'), ('train', ), 'eval'),
+    (('train', 'resume', 'model.safetensors', '11'), (), 'train'),
+    (('train', 'resume', 'model.safetensors', '11'), ('train', ), 'eval'),
+    (('bench', 'eval', 'model.safetensors', 'score.json'), (), 'eval'),
+    (('sweep', 'grid.json', 'model.json', 'out', '11'), (), 'train'),
+    (('sweep', 'grid.json', 'model.json', 'out', '11'), ('train', ), 'eval'),
+    (('sweep', 'grid.json', 'model.json', 'out', '11'), ('train', 'eval'), 'dev'),
+], ids = ['start-train', 'start-eval', 'resume-train', 'resume-eval', 'bench', 'sweep-train', 'sweep-eval', 'sweep-dev'])
+def test_fresh_workspace_names_the_empty_glob(tmp_path, run_cli, monkeypatch, forbid_call, command, filled, role):
+    from tmt.runtime import checkpoint
+
+    code, _, stderr = run_cli('init')
+    assert code == 0, stderr
+    (tmp_path / 'model.safetensors').write_bytes(b'not loaded')
+    for folder in filled: (tmp_path / 'data' / folder / 'doc.bin').write_bytes(b'abcd')
+
+    monkeypatch.setattr(checkpoint, 'load', forbid_call)
+    monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
+    before = sorted(tmp_path.rglob('*'))
+    code, _, stderr = run_cli(*command)
+    assert code == 1 and f"no files matched {role} glob 'data/{role}/**'" in stderr
+    assert sorted(tmp_path.rglob('*')) == before
 
 @pytest.fixture
 def training_runs(monkeypatch):
@@ -126,7 +195,7 @@ def training_runs(monkeypatch):
 
     calls = []
     class Run:
-        def __init__(self, *args): calls.append(args)
+        def __init__(self, *args, **kwargs): calls.append((args, kwargs))
         def run(self): pass
 
     monkeypatch.setattr(runtime, 'TrainingRun', Run)
@@ -143,21 +212,38 @@ def test_train_start_dispatch(workspace, run_cli, monkeypatch, training_runs, ex
     monkeypatch.setattr(files, 'stamp', lambda _: 'fixed')
     code, _, stderr = run_cli('train', 'start', 'model.json', '13', '--data', 'train.bin', 'eval.bin', '--steps', '2', *extra)
     assert code == 0, stderr
-    args, = training_runs
+    (args, kwargs), = training_runs
     assert args[0] == Path(expected)
     assert args[1:3] == ('train.bin', 'eval.bin')
     assert args[3] is not None and args[4] is None
-    assert args[5:] == (13, 2, INTERVALS, SAMPLE, False, 8192, True)
+    assert args[5:] == (13, 2, INTERVALS, SAMPLE)
+    assert kwargs == {'resume': False, 'max_bytes': 8192, 'new': True}
 
 def test_train_resume_dispatch_and_defaults(workspace, saved_model, run_cli, training_runs):
-    (workspace / 'data/train').mkdir(parents = True)
-    (workspace / 'data/train/a').write_bytes(b'abcd')
+    for folder in ('train', 'eval'):
+        (workspace / 'data' / folder).mkdir(parents = True)
+        (workspace / 'data' / folder / 'a').write_bytes(b'abcd')
+
     code, _, stderr = run_cli('train', 'resume', 'model.safetensors', '13')
     assert code == 0, stderr
     assert training_runs == [(
-        Path('model.safetensors'), 'data/train/**', 'data/eval/**', None, None,
-        13, 10000, INTERVALS, SAMPLE, True, 8192, False,
+        (Path('model.safetensors'), 'data/train/**', 'data/eval/**', None, None, 13, 10000, INTERVALS, SAMPLE),
+        {'resume': True, 'max_bytes': 8192, 'new': False},
     )]
+
+@pytest.mark.parametrize(('module', 'listed', 'other'), [
+    ('block', 'BLOCKS', 'LOSSES'), ('loss', 'LOSSES', 'BLOCKS'),
+], ids = ['block', 'loss'])
+def test_train_list(run_cli, monkeypatch, module, listed, other):
+    from tmt.model import blocks
+
+    monkeypatch.setitem(getattr(blocks, listed), 'probe[x]', (object, 'Listed [here].'))
+    monkeypatch.setitem(getattr(blocks, other), 'unlisted', (object, 'Other registry.'))
+    code, stdout, stderr = run_cli('train', 'list', module)
+    assert code == 0, stderr
+    registry = getattr(blocks, listed)
+    assert stdout.splitlines() == [f'{name}: {desc}' for name, (_, desc) in registry.items()]
+    assert stdout.splitlines()[-1] == 'probe[x]: Listed [here].'
 
 # inspect
 
@@ -206,12 +292,29 @@ def test_bench_eval_output_and_no_target(workspace, saved_model, run_cli):
     assert not (workspace / 'missing.json').exists()
 
 @pytest.mark.parametrize(('extra', 'fragment'), [
-    (('--length', '0'), 'eval generation length'), (('--window', '0'), 'window'),
+    (('--length', '0'), "'--length'"), (('--window', '1', '--window', '0'), "'--window'"),
 ], ids = ['length', 'window'])
-def test_bench_eval_invalid_options(workspace, saved_model, run_cli, extra, fragment):
+def test_bench_eval_invalid_options(workspace, saved_model, run_cli, monkeypatch, forbid_call, extra, fragment):
+    from tmt.runtime import checkpoint
+
+    monkeypatch.setattr(checkpoint, 'load', forbid_call)
     code, _, stderr = run_cli('bench', 'eval', str(saved_model), 'score.json', '--data', 'eval.bin', *extra)
     assert code == 1 and fragment in stderr
     assert not (workspace / 'score.json').exists()
+
+@pytest.mark.parametrize('command', [
+    ('bench', 'eval', '{}', 'model.safetensors', '--data', 'eval.bin'),
+    ('bench', 'bench', '{}', './model.safetensors', '11'),
+    ('generate', '{}', 'model.safetensors', 'prompt', '11'),
+], ids = ['eval', 'bench', 'generate'])
+def test_output_cannot_replace_checkpoint(workspace, saved_model, run_cli, monkeypatch, forbid_call, command):
+    from tmt.runtime import checkpoint
+
+    original = saved_model.read_bytes()
+    monkeypatch.setattr(checkpoint, 'load', forbid_call)
+    code, _, stderr = run_cli(*(str(saved_model) if part == '{}' else part for part in command))
+    assert code == 1 and 'is the checkpoint' in stderr
+    assert saved_model.read_bytes() == original
 
 @pytest.mark.parametrize('command', [('eval',), ('bench', '11')], ids = ['eval', 'bench'])
 def test_bench_missing_output_folder_before_checkpoint_load(workspace, saved_model, run_cli, monkeypatch, forbid_call, command):
@@ -309,6 +412,10 @@ def test_seed_rejected_before_checkpoint_load(workspace, saved_model, run_cli, m
 ], ids = ['defaults', 'options'])
 def test_sweep_dispatch(workspace, run_cli, monkeypatch, extra, expected):
     from tmt.runtime import runtime
+
+    for folder in ('train', 'eval', 'dev'):
+        (workspace / 'data' / folder).mkdir(parents = True)
+        (workspace / 'data' / folder / 'a').write_bytes(b'abcd')
 
     calls = []
     monkeypatch.setattr(runtime, 'sweep', lambda *args: calls.append(args))
