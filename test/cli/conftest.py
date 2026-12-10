@@ -8,15 +8,16 @@ from pathlib import Path
 @pytest.fixture
 def run_cli(tmp_path, monkeypatch):
     from click.testing import CliRunner
-    from tmt.cli.setup import tmt
+    # Importing cli is what registers the commands on the group.
+    from tmt.cli import cli
 
     monkeypatch.chdir(tmp_path)
 
-    def run(*argv):
+    def run(*argv, input = None):
         runner = CliRunner()
-        result = runner.invoke(tmt, list(argv))
+        result = runner.invoke(cli.setup.tmt, list(argv), input = input)
 
-        return result.exit_code, result.output, result.stderr
+        return result.exit_code, result.stdout, result.stderr
 
     return run
 

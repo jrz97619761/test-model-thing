@@ -75,8 +75,9 @@ def tokenizer_convert(format: str, input: Path, output: Path):
         tokenizers.BPE(merges)
         
         with setup.pause_status(status):
-            if setup.can_write(output):
-                files.write_json(output, {'merges': merges})
+            if not setup.can_write(output): raise click.Abort()
+
+        files.write_json(output, {'merges': merges})
 
     setup.CONSOLE.print(f'[green]Tokenizer converted. Path: [bold]{output.resolve()}[/bold][/green]')
 
@@ -114,7 +115,7 @@ def train_start(
 
     if run is not None: validation.file_name(run)
 
-    validation.require(glob.glob(data[0], recursive = True), f'no files matched {data!r}')
+    validation.require(glob.glob(data[0], recursive = True), f'no files matched glob {data[0]!r}')
     validation.positive(length, 'eval generation length')
 
     with setup.CONSOLE.status('Loading model config'):
@@ -167,7 +168,7 @@ def train_resume(
     
     import glob
 
-    validation.require(glob.glob(data[0], recursive = True), f'no files matched {data!r}')
+    validation.require(glob.glob(data[0], recursive = True), f'no files matched glob {data[0]!r}')
     validation.positive(length, 'eval generation length')
 
     with setup.CONSOLE.status('Training model'):
@@ -211,6 +212,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     validation.positive(length, 'eval generation length')
+    validation.file_parent(output)
 
     with setup.CONSOLE.status('Evaluating model'):
         files.write_json(output, benchmark.bpb_score(
@@ -238,6 +240,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     validation.seed(seed)
+    validation.file_parent(output)
 
     with setup.CONSOLE.status('Benchmarking model'):
         files.write_json(output, benchmark.benchmark(
@@ -255,7 +258,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 @setup.arg_seed()
 @click.option('--length', type = int, default = 512, help = 'Generation length')
 @click.option('--temp', type = float, default = -1.0, help = 'Generation temperature (defaults to model checkpoint temp)')
-def generate(checkpoint: Path, output: Path, prompt: str, seed: int, steps: int, temp: float):
+def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int, temp: float):
     '''Generate text output using a checkpoint.'''
 
     import tmt.util.validation as validation
@@ -269,7 +272,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, steps: int,
     with setup.CONSOLE.status('Generating output'):
         generated = runtime.generate(
             checkpoint_tmt.load(checkpoint)[0],
-            prompt, steps, seed, temp
+            prompt, length, seed, temp
         )
 
         with open(output, 'wb') as file: file.write(generated)
