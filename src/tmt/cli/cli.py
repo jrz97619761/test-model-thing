@@ -191,6 +191,22 @@ def train_inspect(checkpoint: Path):
     summary = runtime.inspect(checkpoint)
     click.echo(json.dumps(summary))
 
+@setup.command(train.command)('list')
+@setup.arg_module('module')
+def train_list(module: str):
+    '''List all available modules of a specific type.'''
+    
+    from tmt.model.blocks import BLOCKS, LOSSES
+    from typing import Any
+
+    registry: dict[str, tuple[Any, str]] = {}
+    match module:
+        case 'block': registry = BLOCKS
+        case 'loss': registry = LOSSES
+
+    for name, (_, desc) in registry.items():
+        setup.CONSOLE.print(f'[bold cyan]{name}:[/bold cyan] {desc}')
+
 @setup.command(click.group)()
 def bench():
     '''Benchmark a model checkpoint.'''

@@ -61,7 +61,10 @@ def show_version(ctx: click.Context, param: click.Parameter, value: bool) -> Non
     help = 'Show the version and exit.'
 )
 def tmt():
-    '''test-model-thing command line interface.'''
+    '''test-model-thing command line interface.
+
+    The current model config version is 2.
+    '''
     pass
 
 # exception handling
@@ -108,6 +111,10 @@ def arg_path(folder: bool, writeable: bool = False, exists: bool = False, option
 arg_tokenizer = functools.partial(click.argument, type = click.Choice(
     ['huggingface', 'tiktoken']
 ), help = 'Tokenizer format')
+
+arg_module = functools.partial(click.argument, type = click.Choice(
+    ['block', 'loss']
+), help = 'Module type')
 
 arg_seed = functools.partial(click.argument, 'seed', type = int, help = 'RNG seed')
 

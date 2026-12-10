@@ -289,11 +289,11 @@ class TMT0Loss(Loss):
 
 # register
 
-BLOCKS: dict[str, Any] = {
-    'tmt0': TMT0Block
+BLOCKS: dict[str, tuple[Any, str]] = {
+    'tmt0': (TMT0Block, 'Mamba-inspired recurrent trace unit block.')
 }
 
-LOSSES: dict[str, Any] = {
-    'ceonly': CEOnlyLoss,
-    'tmt0': TMT0Loss
+LOSSES: dict[str, tuple[Any, str]] = {
+    'ceonly': (CEOnlyLoss, 'Crossentropy loss.'),
+    'tmt0': (TMT0Loss, 'Combination of crossentropy, variance, and latent prediction loss.')
 }

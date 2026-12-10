@@ -59,8 +59,8 @@ class NoWeights(Block):
 
 @pytest.fixture
 def block_init(monkeypatch, model_init):
-    monkeypatch.setitem(BLOCKS, 'matrixcache', MatrixCache)
-    monkeypatch.setitem(BLOCKS, 'noweights', NoWeights)
+    monkeypatch.setitem(BLOCKS, 'matrixcache', (MatrixCache, ''))
+    monkeypatch.setitem(BLOCKS, 'noweights', (NoWeights, ''))
 
     def create(block, **overrides):
         return model_init({'block': block, 'layers': 2, **overrides})
@@ -329,7 +329,7 @@ def test_block_checkpoint(block, tmp_path, block_init, model_snapshot, assert_sn
     (Duplicate, 'duplicate block field')
 ], ids = ['unfrozen', 'duplicate'])
 def test_block_invalid_def(monkeypatch, blocktype, message, model_init):
-    monkeypatch.setitem(BLOCKS, 'invalid', blocktype)
+    monkeypatch.setitem(BLOCKS, 'invalid', (blocktype, ''))
 
     with pytest.raises(ValidationError, match = message):
         model_init({'block': 'invalid'})
@@ -351,7 +351,7 @@ def test_block_invalid_fwd(monkeypatch, fault, model_init):
 
             return output, state, aux
 
-    monkeypatch.setitem(BLOCKS, 'invalid', Invalid)
+    monkeypatch.setitem(BLOCKS, 'invalid', (Invalid, ''))
     model: Model = model_init({'block': 'invalid'})
 
     with pytest.raises(ValidationError, match = 'block'): model.step(mx.array(65), frozen = True)
@@ -382,7 +382,7 @@ def test_block_invalid_bwd(monkeypatch, fault, message, forbid_call, model_init)
 
             return grads, traces, enc
 
-    monkeypatch.setitem(BLOCKS, 'invalid', Invalid)
+    monkeypatch.setitem(BLOCKS, 'invalid', (Invalid, ''))
     model: Model = model_init({'block': 'invalid', 'layers': 2})
     
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
@@ -468,7 +468,7 @@ class DenseTMT0Block(Block):
         return grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, {'encoder': probegrad * decay_embedtrace}
 
 def test_tmt0_compact_matches_dense(monkeypatch, model_init):
-    monkeypatch.setitem(BLOCKS, 'tmt0dense', DenseTMT0Block)
+    monkeypatch.setitem(BLOCKS, 'tmt0dense', (DenseTMT0Block, ''))
 
     compact: Model = model_init({'block': 'tmt0', 'layers': 2})
     dense: Model = model_init({'block': 'tmt0dense', 'layers': 2})

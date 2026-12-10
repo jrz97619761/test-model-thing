@@ -80,8 +80,8 @@ class Model(nn.Module):
 
         self.optimizer = Optimizer(config, self.aux)
 
-        self.blocks: list[blocks.Block] = [blocks.BLOCKS[config['block']](config, self.aux) for _ in range(config['layers'])]
-        self.loss: blocks.Loss = blocks.LOSSES[config['loss']](config, self.aux)
+        self.blocks: list[blocks.Block] = [blocks.BLOCKS[config['block']][0](config, self.aux) for _ in range(config['layers'])]
+        self.loss: blocks.Loss = blocks.LOSSES[config['loss']][0](config, self.aux)
 
         for block in self.blocks:
             validation.instance(block, blocks.Block, 'block')
