@@ -129,6 +129,8 @@ def test_benchmark_rejects_bad_cola_without_output(workspace, run_cli, benchmark
 
 def test_module_benchmark_interrupt(tmp_path):
     (tmp_path / 'model.safetensors').write_bytes(b'')
+    (tmp_path / 'data/cola').mkdir(parents = True)
+    (tmp_path / 'data/cola/dev.tsv').write_text('toy\t1\t\tWe run.\n')
     script = '''
 import runpy
 import sys

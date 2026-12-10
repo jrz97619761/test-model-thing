@@ -30,9 +30,12 @@ def check_globs(**globs: str) -> None:
     import os.path
 
     for role, pattern in globs.items():
+        matched = [path for path in glob.iglob(pattern, recursive = True) if os.path.isfile(path)]
+
+        validation.require(matched, f'no files matched {role} glob {pattern!r}')
         validation.require(
-            any(os.path.isfile(path) for path in glob.iglob(pattern, recursive = True)),
-            f'no files matched {role} glob {pattern!r}'
+            any(os.path.getsize(path) for path in matched),
+            f'{role} glob {pattern!r} matched only empty files'
         )
 
 def check_output(output: Path, checkpoint: Path) -> None:
@@ -49,8 +52,8 @@ def check_output(output: Path, checkpoint: Path) -> None:
 def print_done(message: str, path: Path) -> None:
     from rich.markup import escape
 
-    # a path can hold text that reads as markup, like "[draft]"
-    setup.CONSOLE.print(f'[green]{message} Path: [bold]{escape(str(path.resolve()))}[/bold][/green]')
+    # a path can hold text that reads as markup, like "[draft]"; soft wrap keeps it on one line in logs
+    setup.CONSOLE.print(f'[green]{message} Path: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)
 
 # commands
 
@@ -320,7 +323,11 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     validation.seed(seed)
+    validation.positive(epochs, '--epochs')
+    validation.require(0 <= split <= 1, '\'--split\' must be between 0 and 1')
+
     check_output(output, checkpoint)
+    validation.require(Path(data).is_file(), f'CoLA file {data!r} does not exist')
 
     with setup.CONSOLE.status('Benchmarking model'):
         files.write_json(output, benchmark.benchmark(
@@ -350,6 +357,11 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     validation.seed(seed)
+    validation.require(prompt, '\'PROMPT\' cannot be empty')
+    with validation.trycatch(UnicodeEncodeError, '\'PROMPT\' is not valid UTF-8'): prompt.encode('utf-8')
+    validation.require(length >= 0, '\'--length\' cannot be negative')
+    validation.finite(temp, '--temp')
+
     check_output(output, checkpoint)
 
     with setup.CONSOLE.status('Generating output'):

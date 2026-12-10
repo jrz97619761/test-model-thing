@@ -172,10 +172,14 @@ def opt_data(
 
     defaults = tuple(globs.values())
 
+    # CoLA reads one TSV file; the other data sets are globs of raw-byte documents
+    if cola: text, metavar = 'CoLA TSV file path', 'PATH'
+    else: text, metavar = f'Dataset globs, in this order: {format_iterable(tuple(globs.keys()))}', ' '.join(name.upper() for name in globs)
+
     return functools.partial(
         click.option, '--data', type = str, nargs = len(globs),
         default = defaults if len(globs) > 1 else defaults[0],
-        help = f'{len(globs)} dataset glob(s), including: {format_iterable(tuple(globs.keys()))}'
+        help = text, metavar = metavar
     )
 
 # cli handling

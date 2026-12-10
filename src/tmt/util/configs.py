@@ -60,6 +60,10 @@ def group_config(config: Config) -> GroupedConfig:
 def ungroup_config(config: GroupedConfig) -> Config:
     validation.key_difference(config, ['core', 'hparams'], 'grouped config', strict = False)
 
+    # custom is the only optional section, so any other top-level key is a typo that would be ignored
+    extra = sorted(set(config) - {'core', 'hparams', 'custom'})
+    validation.require(not extra, f'mapping \'grouped config\' has extra keys: {validation.format_iterable(extra)}')
+
     validation.key_difference(config['core'], ['modules', 'dimensions'], 'grouped config -> core')
     validation.key_difference(config['core']['modules'], ['block', 'loss'], 'grouped config -> core -> modules')
     validation.key_difference(config['core']['dimensions'], ['dim', 'layers', 'spread'], 'grouped config -> core -> dimensions')

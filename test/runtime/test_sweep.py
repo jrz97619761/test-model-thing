@@ -34,7 +34,8 @@ def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
     ({'dim': [0]}, "config key 'dim'.*positive"),
     ({'block': ['missing']}, "unknown key 'missing'"),
     ({'dim': 4}, "axis 'dim' should be of type list"),
-], ids = ['list', 'empty-axis', 'seed-low', 'seed-high', 'tokenizer', 'dim-zero', 'unknown-block', 'axis-scalar'])
+    ({'layer': [1]}, "sweep grid key 'layer' is not a model setting"),
+], ids = ['list', 'empty-axis', 'seed-low', 'seed-high', 'tokenizer', 'dim-zero', 'unknown-block', 'axis-scalar', 'misspelled'])
 def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid, message):
     paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
@@ -94,6 +95,25 @@ def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
         manifest = json.loads((folder / 'manifest.json').read_text())
         assert manifest['run']['status'] == 'complete'
         assert manifest['training']['seed'] == row['training']['seed']
+
+def test_sweep_varies_list_settings(tmp_path, model_settings):
+    settings = {**model_settings, 'probe': (1, 2)}
+    paths, grid, config = setup_sweep(tmp_path, settings, {'lr': [[1, 2, 0.001], [1, 3, 0.002]], 'probe': [[3, 4]]})
+    output = tmp_path / 'out'
+    run_sweep(paths, grid, config, output)
+    rows = [json.loads(line) for line in (output / 'results.jsonl').read_text().splitlines()]
+    assert [row['model']['hparams']['opt'] for row in rows] == [
+        {'lower': 1, 'upper': 2, 'rate': 0.001}, {'lower': 1, 'upper': 3, 'rate': 0.002},
+    ]
+    assert [row['model']['custom'] for row in rows] == [{'probe': [3, 4]}] * 2
+
+def test_sweep_candidate_tuplifies_list_values(model_settings):
+    config = {**checkpoint.validate_config(model_settings), 'probe': (1, 2)}
+    runtime.validate_grid({'lr': [[1, 2, 0.001]], 'probe': [[3, 4]]}, config)
+    index, seed, candidate = runtime.sweep_candidate(1, 11, ['lr', 'probe', 'seed'], ([1, 2, 0.001], [3, 4], 22), config)
+    assert (index, seed) == (1, 22)
+    # a tuple never equals a list, so this also checks that JSON lists became tuples
+    assert candidate == {**config, 'lr': (1, 2, 0.001), 'probe': (3, 4)}
 
 @pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
 def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch, error, status):

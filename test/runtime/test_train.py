@@ -208,6 +208,22 @@ def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call
                             seed, updates, intervals, sampling)
     assert not list(tmp_path.iterdir())
 
+@pytest.mark.parametrize(('held', 'merges', 'max_bytes', 'message'), [
+    (b'WXYZ', None, 1, r"at least 1 byte pair \(eval glob '.*held.bin', byte budget 1\)"),
+    (b'AB', [[65, 66]], 2, r"eval glob '.*held.bin' has no next-token target within the byte budget 2 after tokenization"),
+], ids = ['byte', 'bpe'])
+def test_eval_budget_without_target_before_folders(tmp_path, monkeypatch, model_settings, forbid_call, held, merges, max_bytes, message):
+    (tmp_path / 'train.bin').write_bytes(b'ABABC')
+    (tmp_path / 'held.bin').write_bytes(held)
+    if merges is None: monkeypatch.setattr(runtime.model, 'Model', forbid_call)
+    path = tmp_path / 'runs' / 'r' / 'model.safetensors'
+    with pytest.raises(ValidationError, match = message):
+        runtime.TrainingRun(
+            path, str(tmp_path / 'train.bin'), str(tmp_path / 'held.bin'), model_settings, merges, 11, 1,
+            (1, 1, 1, 1), ('A', 1, 2), max_bytes = max_bytes
+        )
+    assert not (tmp_path / 'runs').exists()
+
 @pytest.mark.parametrize('resume', [False, True], ids = ['fresh', 'resume'])
 @pytest.mark.parametrize('phase', ['update', 'sample', 'eval', 'save'])
 def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, model_settings, model_snapshot, assert_snapshots_match, resume, phase):

@@ -242,9 +242,11 @@ class ByteFiles:
 
             yield data
 
-    def validate(self, size: int = -1) -> ByteFiles:
-        targets = sum(max(len(document), 0) for document in self.get(size))
-        validation.require(targets, 'byte documents require at least 1 byte pair')
+    def validate(self, size: int = -1, role: str | None = None) -> ByteFiles:
+        # a document of n bytes holds n - 1 byte pairs, so a 1-byte budget has none
+        targets = sum(max(len(document) - 1, 0) for document in self.get(size))
+        where = '' if role is None else f' ({role} glob {self.pattern!r}, byte budget {size})'
+        validation.require(targets, f'byte documents require at least 1 byte pair{where}')
 
         return self
 

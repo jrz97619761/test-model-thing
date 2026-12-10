@@ -59,9 +59,10 @@ def test_config_save_load(tmp_path, custom):
     ({'custom': [1]}, 'grouped config -> custom should be of type dict'),
     ({'custom': 'dim'}, 'grouped config -> custom should be of type dict'),
     ({'custom': None}, 'grouped config -> custom should be of type dict'),
+    ({'custon': {'probe': 1}}, "mapping 'grouped config' has extra keys: 'custon'"),
 ], ids = [
     'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping',
-    'custom-list', 'custom-string', 'custom-null'
+    'custom-list', 'custom-string', 'custom-null', 'extra-top'
 ])
 def test_config_reject_invalid(tmp_path, contents, message):
     path: Path = tmp_path / 'model.json'

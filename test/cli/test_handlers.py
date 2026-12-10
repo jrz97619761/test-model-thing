@@ -6,6 +6,7 @@ import pytest
 
 INTERVALS = (100, 500, 1000, 500)
 SAMPLE = ('The ', 11, 256)
+LONG = 'long' * 30
 
 # init
 
@@ -189,6 +190,38 @@ def test_fresh_workspace_names_the_empty_glob(tmp_path, run_cli, monkeypatch, fo
     assert code == 1 and f"no files matched {role} glob 'data/{role}/**'" in stderr
     assert sorted(tmp_path.rglob('*')) == before
 
+@pytest.mark.parametrize(('command', 'data', 'role'), [
+    (('train', 'start', 'model.json', '11'), ('empty/**', 'eval.bin'), 'train'),
+    (('train', 'start', 'model.json', '11'), ('train.bin', 'empty/**'), 'eval'),
+    (('sweep', 'grid.json', 'model.json', 'out', '11'), ('train.bin', 'eval.bin', 'empty/**'), 'dev'),
+], ids = ['start-train', 'start-eval', 'sweep-dev'])
+def test_glob_of_empty_files_rejected(workspace, run_cli, monkeypatch, forbid_call, command, data, role):
+    from tmt.runtime import runtime
+
+    (workspace / 'empty').mkdir()
+    for name in ('a.bin', 'b.bin'): (workspace / 'empty' / name).write_bytes(b'')
+    monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
+    monkeypatch.setattr(runtime, 'sweep', forbid_call)
+    before = sorted(workspace.rglob('*'))
+    code, _, stderr = run_cli(*command, '--data', *data)
+    assert code == 1 and f"{role} glob 'empty/**' matched only empty files" in stderr
+    assert sorted(workspace.rglob('*')) == before
+
+@pytest.mark.parametrize(('eval_data', 'extra', 'fragment'), [
+    (b'efgh', ('--length', '1'), "byte pair (eval glob 'eval.bin', byte budget 1)"),
+    (b'AB', ('--length', '2', '--bpe', 'bpe.json'), "eval glob 'eval.bin' has no next-token target within the byte budget 2"),
+], ids = ['byte', 'bpe'])
+def test_train_eval_budget_without_target_before_run_folder(workspace, run_cli, monkeypatch, forbid_call, eval_data, extra, fragment):
+    from tmt.runtime import runtime
+
+    (workspace / 'eval.bin').write_bytes(eval_data)
+    (workspace / 'bpe.json').write_text(json.dumps({'merges': [[65, 66]]}))
+    monkeypatch.setattr(runtime.model.Model, 'train_step', forbid_call)
+    code, _, stderr = run_cli('train', 'start', 'model.json', '11', '--data', 'train.bin', 'eval.bin', '--run', 'short', *extra)
+    # the error box wraps long messages
+    assert code == 1 and fragment in ' '.join(stderr.replace('│', '').split())
+    assert not (workspace / 'runs').exists()
+
 @pytest.fixture
 def training_runs(monkeypatch):
     from tmt.runtime import runtime
@@ -218,6 +251,16 @@ def test_train_start_dispatch(workspace, run_cli, monkeypatch, training_runs, ex
     assert args[3] is not None and args[4] is None
     assert args[5:] == (13, 2, INTERVALS, SAMPLE)
     assert kwargs == {'resume': False, 'max_bytes': 8192, 'new': True}
+
+@pytest.mark.parametrize(('command', 'saved'), [
+    (('init', LONG), LONG),
+    (('train', 'start', 'model.json', '11', '--data', 'train.bin', 'eval.bin', '--run', LONG), f'runs/{LONG}/model.safetensors'),
+], ids = ['init', 'train'])
+def test_success_line_keeps_long_path_on_one_line(workspace, run_cli, training_runs, command, saved):
+    code, _, stderr = run_cli(*command)
+    assert code == 0, stderr
+    # stderr is not a terminal here, so a wrapped path would break across lines
+    assert str((workspace / saved).resolve()) in stderr
 
 def test_train_resume_dispatch_and_defaults(workspace, saved_model, run_cli, training_runs):
     for folder in ('train', 'eval'):
@@ -337,25 +380,44 @@ def test_bench_bench_dispatch_and_output(workspace, saved_model, run_cli, monkey
         calls.append((cola, seed, epochs, split))
         return {'bpb': {'full': {'bpb': 1}}, 'cola': []}
 
+    cola = workspace / expected[0]
+    cola.parent.mkdir(parents = True, exist_ok = True)
+    cola.write_text('toy\t1\t\tWe run.\n')
     monkeypatch.setattr(benchmark, 'benchmark', score)
     code, _, stderr = run_cli('bench', 'bench', str(saved_model), 'score.json', '7', *extra)
     assert code == 0, stderr
     assert calls == [expected]
     assert json.loads((workspace / 'score.json').read_text()) == {'bpb': {'full': {'bpb': 1}}, 'cola': []}
 
-def test_bench_bench_invalid_epochs_leaves_no_output(workspace, saved_model, run_cli):
-    code, _, stderr = run_cli('bench', 'bench', str(saved_model), 'score.json', '11', '--epochs', '0')
-    assert code == 1 and 'epochs' in stderr
+@pytest.mark.parametrize(('extra', 'fragment'), [
+    (('--epochs', '0'), "'--epochs'"),
+    (('--split', '-0.1'), "'--split' must be between 0 and 1"),
+    (('--split', '1.5'), "'--split' must be between 0 and 1"),
+    (('--split', 'nan'), "'--split' must be between 0 and 1"),
+    (('--data', 'missing.tsv'), "CoLA file 'missing.tsv' does not exist"),
+], ids = ['epochs', 'split-low', 'split-high', 'split-nan', 'missing-cola'])
+def test_bench_bench_invalid_options_before_checkpoint_load(workspace, saved_model, run_cli, monkeypatch, forbid_call, extra, fragment):
+    from tmt.runtime import checkpoint
+
+    (workspace / 'data/cola').mkdir(parents = True)
+    (workspace / 'data/cola/dev.tsv').write_text('toy\t1\t\tWe run.\n')
+    monkeypatch.setattr(checkpoint, 'load', forbid_call)
+    code, _, stderr = run_cli('bench', 'bench', str(saved_model), 'score.json', '11', *extra)
+    assert code == 1 and fragment in stderr
     assert not (workspace / 'score.json').exists()
 
 # generate
 
-@pytest.mark.parametrize(('extra', 'fragment'), [
-    (('--length=-1',), 'negative generation'), (('--temp=nan',), 'temperature'),
-    (('--temp=inf',), 'temperature'), (('--temp=-inf',), 'temperature'),
-])
-def test_generate_invalid_options(workspace, saved_model, run_cli, extra, fragment):
-    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '11', *extra)
+@pytest.mark.parametrize(('prompt', 'extra', 'fragment'), [
+    ('', (), "'PROMPT' cannot be empty"), ('\udcff', (), "'PROMPT' is not valid UTF-8"),
+    ('prompt', ('--length=-1', ), "'--length' cannot be negative"), ('prompt', ('--temp=nan', ), "'--temp' should be finite"),
+    ('prompt', ('--temp=inf', ), "'--temp' should be finite"), ('prompt', ('--temp=-inf', ), "'--temp' should be finite"),
+], ids = ['empty', 'utf8', 'length', 'nan', 'inf', '-inf'])
+def test_generate_invalid_options(workspace, saved_model, run_cli, monkeypatch, forbid_call, prompt, extra, fragment):
+    from tmt.runtime import checkpoint
+
+    monkeypatch.setattr(checkpoint, 'load', forbid_call)
+    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', prompt, '11', *extra)
     assert code == 1 and fragment in stderr
     assert not (workspace / 'out.bin').exists()
 
@@ -382,10 +444,7 @@ def test_generate_output(workspace, saved_model, run_cli, extra, limit):
     assert code == 0, stderr
     assert len((workspace / 'out.bin').read_bytes()) <= limit
 
-def test_generate_validation(workspace, saved_model, run_cli):
-    code, _, stderr = run_cli('generate', str(saved_model), 'empty.bin', '', '11')
-    assert code == 1 and 'prompt' in stderr
-    assert not (workspace / 'empty.bin').exists()
+def test_generate_missing_output_folder(workspace, saved_model, run_cli):
     code, _, stderr = run_cli('generate', str(saved_model), 'missing/out.bin', 'x', '11')
     assert code == 1 and 'parent folder' in stderr
 

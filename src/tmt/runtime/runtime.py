@@ -165,7 +165,7 @@ class TrainingRun:
         # file handling
 
         self.files = checkpoint.ByteFiles(data).shuffle(self.seed)
-        self.eval_files = checkpoint.ByteFiles(eval_data).validate(self.max_bytes)
+        self.eval_files = checkpoint.ByteFiles(eval_data).validate(self.max_bytes, 'eval')
 
         if resume: self.model, self.config = checkpoint.load(self.path)
         else:
@@ -176,6 +176,14 @@ class TrainingRun:
                 checkpoint.seed(self.seed)
                 self.model = model.Model(config, merges)
                 self.config = config
+
+        # BPE can merge a short eval budget into single tokens, which leaves eval nothing to score;
+        # check before training so the first eval cannot fail after steps that were never saved
+        documents = list(self.eval_files.get(self.max_bytes))
+        validation.require(
+            benchmark.bpb_targets(self.model, documents, [self.model.tokenizer.encode(document) for document in documents]),
+            f'eval glob {self.eval_files.pattern!r} has no next-token target within the byte budget {self.max_bytes} after tokenization'
+        )
 
         # directories
 
@@ -459,6 +467,12 @@ def validate_grid(grid: Any, config: configs.Config) -> None:
         validation.instance(key, str, 'sweep grid key')
         validation.require(key != 'tokenizer', 'sweep grid cannot set tokenizer, use train start --bpe')
 
+        # a misspelled key would otherwise become a new custom setting, and every candidate would match
+        validation.require(
+            key == 'seed' or key in config,
+            f'sweep grid key {key!r} is not a model setting; add custom settings to the base config\'s custom section first'
+        )
+
         validation.instance(axis, list, f'sweep grid axis {key!r}')
         validation.require(axis, f'sweep grid axis {key!r} must be nonempty')
 
@@ -466,7 +480,7 @@ def validate_grid(grid: Any, config: configs.Config) -> None:
             if key == 'seed': validation.seed(value, 'sweep grid seed')
             else:
                 candidate = dict(config)
-                candidate[key] = value
+                candidate[key] = validation.tuplify(value)  # JSON lists become tuples, as in a loaded config
                 checkpoint.validate_config(candidate)
 
 def sweep_manifest(
@@ -531,7 +545,7 @@ type SweepCandidate = tuple[int, int, configs.Config]
 type SweepExecution = tuple[model.Model, Path, dict[str, Any]]
 
 def sweep_candidate(index: int, seed: int, keys: list[str], values: tuple[Any, ...], config: configs.Config) -> SweepCandidate:
-    overrides = dict(zip(keys, values))
+    overrides = {key: validation.tuplify(value) for key, value in zip(keys, values)}
     run_seed = overrides.pop('seed', seed)
 
     run_config = dict(config)
@@ -608,8 +622,8 @@ def sweep(
     keys = list(grid)
 
     train_files = checkpoint.ByteFiles(data)
-    eval_files = checkpoint.ByteFiles(eval_data).validate(max_bytes)
-    dev_files = checkpoint.ByteFiles(dev_data).validate(max_bytes)
+    eval_files = checkpoint.ByteFiles(eval_data).validate(max_bytes, 'eval')
+    dev_files = checkpoint.ByteFiles(dev_data).validate(max_bytes, 'dev')
 
     output = Path(output_path)
     validation.require(

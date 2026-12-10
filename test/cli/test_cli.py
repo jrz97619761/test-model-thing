@@ -65,6 +65,18 @@ def test_help_needs_no_setup(run_cli, tmp_path, monkeypatch, forbid_call, comman
     assert 'Usage' in stdout
     assert list(tmp_path.iterdir()) == []
 
+@pytest.mark.parametrize(('command', 'expected'), [
+    (('bench', 'bench'), '--data PATH CoLA TSV file path [default: data/cola/dev.tsv]'),
+    (('train', 'start'), "--data TRAIN EVAL Dataset globs, in this order: 'train', 'eval' [default:"),
+    (('sweep', ), "--data TRAIN EVAL DEV Dataset globs, in this order: 'train', 'eval', 'dev' [default:"),
+    (('bench', 'eval'), "--data EVAL Dataset globs, in this order: 'eval' [default:"),
+], ids = ['bench', 'start', 'sweep', 'eval'])
+def test_data_help_names_each_input(run_cli, command, expected):
+    code, stdout, stderr = run_cli(*command, '--help')
+    assert code == 0, stderr
+    # the help table wraps each column, so compare the text with borders and line breaks removed
+    assert expected in ' '.join(stdout.replace('│', '').split())
+
 @pytest.mark.parametrize('argv', [
     ['train', 'start', 'model.json'], ['train', 'resume', 'model.safetensors'],
     ['sweep', 'grid.json', 'model.json', 'output'],
