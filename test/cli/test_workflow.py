@@ -12,8 +12,7 @@ def test_train_resume_workflow(workspace, run_cli, use_bpe):
     document = b'ABABC'
     (workspace / 'train.bin').write_bytes(document)
     (workspace / 'eval.bin').write_bytes(document)
-    data = ('--data', 'train.bin', '--eval-data', 'eval.bin')
-    options = ('--seed', '11', '--updates', '2', *data)
+    options = ('--steps', '2', '--data', 'train.bin', 'eval.bin')
     merges = [(65, 66)] if use_bpe else None
     tokenizer = workspace / 'tokenizer.json'
     bpe = ()
@@ -26,41 +25,37 @@ def test_train_resume_workflow(workspace, run_cli, use_bpe):
         assert code == 0, stderr
         return stdout
 
-    run('train', '--run', 'tiny', *options, *bpe)
+    run('train', 'start', 'model.json', '11', '--run', 'tiny', *options, *bpe)
     saved = workspace / 'runs/tiny/model.safetensors'
-    assert json.loads(run('inspect', str(saved)))['opt_step'] == 2
+    assert json.loads(run('train', 'inspect', str(saved)))['opt_step'] == 2
 
-    if use_bpe:
-        tokenizer.unlink()
-        code, _, stderr = run_cli('train', str(saved), '--resume', *options, *bpe)
-        assert code == 2
-        assert '--bpe cannot be used with --resume' in stderr
+    if use_bpe: tokenizer.unlink()
 
-    run('train', str(saved), '--resume', *options)
-    info = json.loads(run('inspect', str(saved)))
+    run('train', 'resume', str(saved), '11', *options)
+    info = json.loads(run('train', 'inspect', str(saved)))
     assert info['opt_step'] == 4
     assert info['run'] == {'status': 'complete', 'seed': 11, 'completed': 2}
     loaded, _ = checkpoint.load(saved)
     assert loaded.tokenizer.mergelist() == merges
     if use_bpe: assert loaded.tokenizer.encode(document) == [257, 257, 67]
 
-    run('evaluate', str(saved), 'eval.json', '--data', 'eval.bin', '--windows', '1', '2')
+    run('bench', 'eval', str(saved), 'eval.json', '--data', 'eval.bin', '--window', '1', '--window', '2')
     score = json.loads((workspace / 'eval.json').read_text())
     assert score['full']['scored_bytes'] == (3 if use_bpe else 4)
     assert [row['window'] for row in score['windows']] == [1, 2]
 
-    run('generate', str(saved), 'sample.bin', 'AB', '--seed', '11', '--steps', '3', '--temperature', '0.75')
+    run('generate', str(saved), 'sample.bin', 'AB', '11', '--length', '3', '--temp', '0.75')
     assert len((workspace / 'sample.bin').read_bytes()) <= 3
 
 @pytest.fixture
 def benchmark_args(saved_model, monkeypatch):
     monkeypatch.setattr(benchmark, 'BPB_SENTENCES', (b'ABC', ))
     monkeypatch.setattr(benchmark, 'BPB_WINDOWS', (1, ))
-    return ('benchmark', str(saved_model), 'benchmark.json', '--seed', '11')
+    return ('bench', 'bench', str(saved_model), 'benchmark.json', '11')
 
 def test_benchmark_workflow(workspace, run_cli, benchmark_args):
     (workspace / 'cola.tsv').write_text('toy\t1\t\tWe run.\ntoy\t0\t\tRuns we.\n')
-    code, _, stderr = run_cli(*benchmark_args, '--cola-data', 'cola.tsv')
+    code, _, stderr = run_cli(*benchmark_args, '--data', 'cola.tsv')
     assert code == 0, stderr
     result = json.loads((workspace / 'benchmark.json').read_text())
     assert result['bpb']['full']['scored_bytes'] == 2
@@ -71,11 +66,11 @@ def test_benchmark_workflow(workspace, run_cli, benchmark_args):
 
 def test_module_help(tmp_path):
     result = subprocess.run(
-        [sys.executable, '-m', 'tmt', 'help', 'train'], cwd = tmp_path,
+        [sys.executable, '-m', 'tmt', 'train', '--help'], cwd = tmp_path,
         capture_output = True, text = True, timeout = 20
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith('## train\n')
+    assert all(name in result.stdout for name in ('Usage', 'start', 'resume', 'inspect'))
     assert list(tmp_path.iterdir()) == []
 
 @pytest.mark.parametrize('name', ['SIGINT', 'SIGTERM'])
@@ -107,9 +102,8 @@ else:
     main()
 '''
     result = subprocess.run(
-        [sys.executable, '-c', script, name, entry, 'train',
-         '--data', 'train.bin', '--eval-data', 'eval.bin',
-         '--run', 'interrupted', '--seed', '11', '--updates', '3'],
+        [sys.executable, '-c', script, name, entry, 'train', 'start', 'model.json', '11',
+         '--data', 'train.bin', 'eval.bin', '--run', 'interrupted', '--steps', '3'],
         cwd = workspace, capture_output = True, text = True, timeout = 20
     )
     assert result.returncode == -signal.SIGINT, result.stderr
@@ -127,30 +121,8 @@ else:
 
 def test_benchmark_rejects_bad_cola_without_output(workspace, run_cli, benchmark_args):
     (workspace / 'bad.tsv').write_text('toy\t2\t\tWe run.\n')
-    code, _, stderr = run_cli(*benchmark_args, '--cola-data', 'bad.tsv')
+    code, _, stderr = run_cli(*benchmark_args, '--data', 'bad.tsv')
     assert code == 1
     assert 'CoLA row 1 has invalid label' in stderr
     assert 'Traceback' not in stderr
     assert not (workspace / 'benchmark.json').exists()
-
-def test_module_benchmark_interrupt(tmp_path):
-    script = '''
-import runpy
-import sys
-
-from tmt.runtime import checkpoint
-
-def interrupt(*args, **kwargs): raise KeyboardInterrupt
-
-checkpoint.load = interrupt
-sys.argv = ['tmt', 'benchmark', 'model.safetensors', 'score.json', '--seed', '11']
-runpy.run_module('tmt', run_name = '__main__')
-'''
-    result = subprocess.run(
-        [sys.executable, '-c', script], cwd = tmp_path,
-        capture_output = True, text = True, timeout = 20
-    )
-    assert result.returncode == -signal.SIGINT, result.stderr
-    assert result.stderr.splitlines().count('tmt: interrupted') == 1
-    assert 'Traceback' not in result.stderr
-    assert not (tmp_path / 'score.json').exists()

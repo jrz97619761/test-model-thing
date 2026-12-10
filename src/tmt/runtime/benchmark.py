@@ -5,9 +5,10 @@ import mlx.nn as nn
 import mlx.optimizers as opt
 
 import tmt.util.validation as validation
+import tmt.util.configs as configs
+
 import tmt.runtime.checkpoint as checkpoint
 import tmt.model.model as model
-import tmt.model.blocks as blocks
 
 import math
 from typing import Any, Iterable, Sequence
@@ -17,7 +18,7 @@ from typing import Any, Iterable, Sequence
 type CoLAData = list[tuple[bytes, int]]
 
 class CoLAHead(nn.Module):
-    def __init__(self, config: blocks.Config) -> None:
+    def __init__(self, config: configs.Config) -> None:
         super().__init__()
         self.head = nn.Linear(config['dim'], 2)
         self.opt = opt.AdamW(learning_rate = 1e-3)

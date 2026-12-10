@@ -3,7 +3,8 @@ import pytest
 from pathlib import Path
 import json
 
-from tmt.runtime.checkpoint import DEFAULT_CONFIG, load_config, group_config, ungroup_config
+from tmt.runtime.checkpoint import load_config, validate_config
+from tmt.util.configs import DEFAULT_CONFIG, group_config, ungroup_config
 from tmt.util.validation import ValidationError, tuplify
 
 def test_config_grouping():
@@ -38,7 +39,7 @@ def test_config_save_load(tmp_path, custom):
     config = {**DEFAULT_CONFIG, **custom}
     path: Path = tmp_path / 'model.json'
 
-    path.write_text(json.dumps(group_config(config)))
+    path.write_text(json.dumps(group_config(validate_config(config))))
     assert load_config(path) == config
 
     loaded: dict = tuplify(json.loads(path.read_text()))
