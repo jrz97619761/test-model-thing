@@ -80,7 +80,6 @@ def invoke_wrapper(ctx):
 
     try: return invoke(ctx)
     except click.ClickException: raise
-    except click.exceptions.Exit: pass
     except (ValidationError, OSError) as err: raise click.ClickException(str(err)) from err
     except KeyboardInterrupt as err: raise Interrupted() from err
 
@@ -141,7 +140,7 @@ arg_seed = functools.partial(click.argument, 'seed', type = int, help = 'RNG see
 
 opt_length = functools.partial(
     click.option, '--length', type = int, default = 8192,
-    help = 'Evaluation length, in bytes'
+    help = 'Held-out evaluation input budget, in bytes'
 )
 opt_steps = functools.partial(
     click.option, '--steps', type = int, default = 10000,
@@ -192,5 +191,8 @@ def can_write(path: Path) -> bool:
     if not path.exists(): return True
 
     else:
+        from rich.markup import escape
         from rich.prompt import Confirm
-        return Confirm.ask(f'{'Wipe directory' if path.is_dir() else 'Overwrite file'} [bold]{str(path)}[/bold]?', default = False)
+
+        prompt = f'{'Wipe directory' if path.is_dir() else 'Overwrite file'} [bold]{escape(str(path))}[/bold]?'
+        return Confirm.ask(prompt, console = CONSOLE, default = False)

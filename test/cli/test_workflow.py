@@ -126,3 +126,26 @@ def test_benchmark_rejects_bad_cola_without_output(workspace, run_cli, benchmark
     assert 'CoLA row 1 has invalid label' in stderr
     assert 'Traceback' not in stderr
     assert not (workspace / 'benchmark.json').exists()
+
+def test_module_benchmark_interrupt(tmp_path):
+    (tmp_path / 'model.safetensors').write_bytes(b'')
+    script = '''
+import runpy
+import sys
+
+from tmt.runtime import checkpoint
+
+def interrupt(*args, **kwargs): raise KeyboardInterrupt
+
+checkpoint.load = interrupt
+sys.argv = ['tmt', 'bench', 'bench', 'model.safetensors', 'score.json', '11']
+runpy.run_module('tmt', run_name = '__main__')
+'''
+    result = subprocess.run(
+        [sys.executable, '-c', script], cwd = tmp_path,
+        capture_output = True, text = True, timeout = 20
+    )
+    assert result.returncode == -signal.SIGINT, result.stderr
+    assert result.stderr.splitlines().count('tmt: interrupted') == 1
+    assert 'Traceback' not in result.stderr
+    assert not (tmp_path / 'score.json').exists()

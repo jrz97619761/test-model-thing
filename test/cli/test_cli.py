@@ -50,7 +50,8 @@ def test_version_editable_without_git(monkeypatch, run_cli, tmp_path, installed)
 
 COMMANDS = [
     (), ('init', ), ('tokenizer', ), ('tokenizer', 'convert'), ('train', ), ('train', 'start'), ('train', 'resume'),
-    ('train', 'inspect'), ('bench', ), ('bench', 'eval'), ('bench', 'bench'), ('generate', ), ('sweep', ),
+    ('train', 'inspect'), ('train', 'list'), ('bench', ), ('bench', 'eval'), ('bench', 'bench'), ('generate', ),
+    ('sweep', ),
 ]
 
 @pytest.mark.parametrize('flag', ['--help', '-h'])
@@ -87,3 +88,25 @@ def test_usage_errors(run_cli, tmp_path, argv):
     code, stdout, _ = run_cli(*argv)
     assert (code, stdout) == (2, '')
     assert list(tmp_path.iterdir()) == []
+
+def test_command_exit_code(run_cli, monkeypatch):
+    import rich_click as click
+    from tmt.cli import setup
+
+    @click.command()
+    @click.pass_context
+    def stop(ctx): ctx.exit(3)
+
+    monkeypatch.setitem(setup.tmt.commands, 'stop', stop)
+    assert run_cli('stop') == (3, '', '')
+
+def test_init_prompt_on_stderr(run_cli, tmp_path):
+    # Brackets in the path would be read as Rich markup and dropped from the prompt.
+    grid = tmp_path / 'ws[draft]' / 'grid.json'
+    grid.parent.mkdir()
+    grid.write_text('existing')
+    code, stdout, stderr = run_cli('init', grid.parent.name, input = 'n\n')
+    assert (code, stdout) == (0, '')
+    assert grid.read_text() == 'existing'
+    # Rich wraps long prompts to the console width.
+    assert ''.join(f'Overwrite file {grid}?'.split()) in ''.join(stderr.split())
