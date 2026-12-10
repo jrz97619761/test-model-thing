@@ -17,7 +17,7 @@ def run_cli(tmp_path, monkeypatch):
         runner = CliRunner()
         result = runner.invoke(cli.setup.tmt, list(argv), input = input)
 
-        return result.exit_code, result.output, result.stderr
+        return result.exit_code, result.stdout, result.stderr
 
     return run
 
