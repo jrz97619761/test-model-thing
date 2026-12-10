@@ -1,4 +1,5 @@
 import json
+import signal
 import subprocess
 import sys
 
@@ -105,7 +106,8 @@ else:
          '--data', 'train.bin', 'eval.bin', '--run', 'interrupted', '--steps', '3'],
         cwd = workspace, capture_output = True, text = True, timeout = 20
     )
-    assert result.returncode != 0, result.stderr
+    assert result.returncode == -signal.SIGINT, result.stderr
+    assert result.stderr.splitlines().count('tmt: interrupted') == 1
     assert 'Traceback' not in result.stderr
 
     run = workspace / 'runs/interrupted'

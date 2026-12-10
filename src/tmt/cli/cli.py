@@ -334,4 +334,8 @@ for cmd in (
     init, tokenizer, train, bench, generate, sweep
 ): setup.tmt.add_command(cmd)
 
-def main(): setup.tmt()
+@setup.wrap_interrupt
+def main():
+    # an uncaught KeyboardInterrupt makes Python exit by SIGINT, so shells and loops see the interrupt
+    try: setup.tmt()
+    except setup.Interrupted: raise KeyboardInterrupt from None
