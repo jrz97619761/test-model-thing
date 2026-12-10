@@ -67,6 +67,8 @@ def ungroup_config(config: GroupedConfig) -> Config:
     validation.key_difference(config['hparams'], ['opt', 'temp'], 'grouped config -> hparams')
     validation.key_difference(config['hparams']['opt'], ['lower', 'upper', 'rate'], 'grouped config -> hparams -> opt')
 
+    validation.instance(config.get('custom', {}), dict, 'grouped config -> custom')
+
     flattened = {}
 
     flattened.update(config['core']['modules'])

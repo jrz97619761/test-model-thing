@@ -7,8 +7,8 @@ from pathlib import Path
 # jsons
 
 def read_json(path: validation.FilePath) -> Any:
-    with open(path) as file:
-        with validation.trycatch(json.JSONDecodeError, f'invalid json in path \'{path}\'', True):
+    with open(path, encoding = 'utf-8') as file:
+        with validation.trycatch((ValueError, RecursionError), f'invalid json in path \'{path}\'', True):
             return json.load(file)
 
 def write_json(path: validation.FilePath, obj: Any, exclusive: bool = False) -> Any:

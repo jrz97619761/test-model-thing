@@ -36,17 +36,18 @@ def cola_load(path: validation.FilePath) -> CoLAData:
     data = []
 
     with open(path, encoding = 'utf-8') as file:
-        for row, line in enumerate(file, start = 1):
-            if not line.strip(): continue
-            split = line.rstrip('\r\n').split('\t')
+        with validation.trycatch(UnicodeDecodeError, f'CoLA file \'{path}\' is not valid utf-8', True):
+            for row, line in enumerate(file, start = 1):
+                if not line.strip(): continue
+                split = line.rstrip('\r\n').split('\t')
 
-            validation.require(len(split) == 4, f'CoLA row {row} has {len(split)} columns, expected 4')
-            with validation.trycatch(ValueError, f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1'):
-                label = int(split[1])
-            validation.require(label in (0, 1), f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1')
-            validation.require(split[3].strip(), f'CoLA row {row} has empty sentence')
+                validation.require(len(split) == 4, f'CoLA row {row} has {len(split)} columns, expected 4')
+                with validation.trycatch(ValueError, f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1'):
+                    label = int(split[1])
+                validation.require(label in (0, 1), f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1')
+                validation.require(split[3].strip(), f'CoLA row {row} has empty sentence')
 
-            data.append((split[3].encode('utf-8'), label))
+                data.append((split[3].encode('utf-8'), label))
 
     validation.require(len(data) >= 2, 'CoLA data must contain at least two valid 4-column rows')
     return data

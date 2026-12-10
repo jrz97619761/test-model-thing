@@ -21,19 +21,34 @@ def setup_sweep(tmp_path, model_settings, grid):
         path.write_bytes(b'abcd')
     return paths, grid_path, config
 
-def run_sweep(paths, grid, config, output, seed = 11):
+def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
     return runtime.sweep(*(str(path) for path in paths), grid, config, output,
-                         'run', seed, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
+                         name, seed, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
 
-@pytest.mark.parametrize('grid', [[], {'seed': []}, {'seed': [-1]},
-                                 {'seed': [2 ** 64]}, {'tokenizer': [None]},
-                                 {'dim': [0]}, {'block': ['missing']}, {'dim': 4}])
-def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid):
+@pytest.mark.parametrize(('grid', 'message'), [
+    ([], 'sweep grid should be of type dict'),
+    ({'seed': []}, "axis 'seed' must be nonempty"),
+    ({'seed': [-1]}, 'sweep grid seed'),
+    ({'seed': [2 ** 64]}, 'sweep grid seed'),
+    ({'tokenizer': [None]}, 'cannot set tokenizer, use train start --bpe'),
+    ({'dim': [0]}, "config key 'dim'.*positive"),
+    ({'block': ['missing']}, "unknown key 'missing'"),
+    ({'dim': 4}, "axis 'dim' should be of type list"),
+], ids = ['list', 'empty-axis', 'seed-low', 'seed-high', 'tokenizer', 'dim-zero', 'unknown-block', 'axis-scalar'])
+def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid, message):
     paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match = message):
         run_sweep(paths, grid_path, config, tmp_path / 'out')
     assert not (tmp_path / 'out').exists()
+
+@pytest.mark.parametrize('name', ['', '.', '..', '../esc', 'a/b', 'a\\b'],
+                         ids = ['empty', 'dot', 'dot-dot', 'parent', 'slash', 'backslash'])
+def test_sweep_invalid_name_precedes_file_access(tmp_path, monkeypatch, forbid_call, name):
+    monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
+    with pytest.raises(ValidationError, match = 'not a valid file or folder name'):
+        run_sweep(['missing'] * 3, 'missing', 'missing', tmp_path / 'sweeps' / 'out', name = name)
+    assert not any(tmp_path.iterdir())
 
 @pytest.mark.parametrize('seed', [-1, 2 ** 64])
 def test_sweep_invalid_seed_precedes_file_access(tmp_path, monkeypatch, forbid_call, seed):

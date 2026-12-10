@@ -56,6 +56,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     validation.finite(temp, 'temperature')
 
     validation.require(prompt, 'prompt cannot be empty')
+    with validation.trycatch(UnicodeEncodeError, 'prompt is not valid utf-8'): prompt.encode('utf-8')
     validation.require(steps >= 0, 'cannot have negative generation length')
 
     model.reset()
@@ -212,6 +213,7 @@ class TrainingRun:
         validation.seed(seed)
         validation.seed(sampling[1])
         validation.require(sampling[0], 'sample prompt is empty')
+        with validation.trycatch(UnicodeEncodeError, 'sample prompt is not valid utf-8'): sampling[0].encode('utf-8')
 
         for name, value in zip(
             ('updates', 'sample_length', 'log_interval', 'save_interval', 'eval_interval', 'sample_interval'),
@@ -455,7 +457,7 @@ def validate_grid(grid: Any, config: configs.Config) -> None:
     validation.instance(grid, dict, 'sweep grid')
     for key, axis in grid.items():
         validation.instance(key, str, 'sweep grid key')
-        validation.require(key != 'tokenizer', 'sweep grid cannot set tokenizer, use train --bpe')
+        validation.require(key != 'tokenizer', 'sweep grid cannot set tokenizer, use train start --bpe')
 
         validation.instance(axis, list, f'sweep grid axis {key!r}')
         validation.require(axis, f'sweep grid axis {key!r} must be nonempty')
@@ -597,6 +599,7 @@ def sweep(
     name: str, seed: int, updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int],
     max_bytes: int = -1
 ) -> dict[str, Any]:    
+    validation.file_name(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
     config = checkpoint.load_config(config_path)
 

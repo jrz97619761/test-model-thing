@@ -196,10 +196,11 @@ def test_sampling_and_evaluation_schedule_preserve_training(make_run, model_snap
     (2**64, 1, (1, 1, 1, 1), ('A', 7, 1)),
     (11, 1, (1, 1, 1, 1), ('A', -1, 1)),
     (11, 1, (1, 1, 1, 1), ('', 7, 1)),
+    (11, 1, (1, 1, 1, 1), ('\udcff', 7, 1)),
     (11, 0, (1, 1, 1, 1), ('A', 7, 1)),
     (11, 1, (1, 1, 1, 1), ('A', 7, 0)),
     *[(11, 1, tuple(0 if i == j else 1 for i in range(4)), ('A', 7, 1)) for j in range(4)],
-], ids=['seed-low', 'seed-high', 'sample-seed', 'prompt', 'updates', 'length', 'log', 'save', 'eval', 'sample'])
+], ids=['seed-low', 'seed-high', 'sample-seed', 'prompt', 'prompt-utf8', 'updates', 'length', 'log', 'save', 'eval', 'sample'])
 def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call, seed, updates, intervals, sampling):
     monkeypatch.setattr(checkpoint, 'ByteFiles', forbid_call)
     with pytest.raises(ValidationError):

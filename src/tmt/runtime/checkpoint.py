@@ -103,6 +103,7 @@ def validate_headers(path: validation.FilePath) -> tuple[configs.Config, tokeniz
     validation.require(raw_config.get('version') == configs.VERSION, 'checkpoint version is not 2')
 
     validation.instance(raw_config.get('tokenizer'), dict, 'tokenizer metadata')
+    validation.instance(raw_config['tokenizer'].get('merges'), list | None, 'tokenizer merges')
 
     return {
         key: validation.tuplify(value)

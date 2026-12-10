@@ -56,8 +56,12 @@ def test_config_save_load(tmp_path, custom):
     ({'core': {}}, 'grouped config -> core.*has missing keys'),
     ({'hparams': {'opt': {}}}, 'grouped config -> hparams.*has missing keys.*temp'),
     ({'core': []}, 'mapping should be of type'),
+    ({'custom': [1]}, 'grouped config -> custom should be of type dict'),
+    ({'custom': 'dim'}, 'grouped config -> custom should be of type dict'),
+    ({'custom': None}, 'grouped config -> custom should be of type dict'),
 ], ids = [
-    'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping'
+    'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping',
+    'custom-list', 'custom-string', 'custom-null'
 ])
 def test_config_reject_invalid(tmp_path, contents, message):
     path: Path = tmp_path / 'model.json'
@@ -219,8 +223,9 @@ def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch, 
 @pytest.mark.parametrize(('mutation', 'message'), [
     ('no-tensors', 'no tensors'), ('bad-json', 'invalid json'),
     ('version', 'version'), ('model', 'model config'), ('tokenizer', 'tokenizer metadata'),
+    ('merges', 'tokenizer merges'),
     ('block', "unknown key 'unknown'.*'tmt0'"), ('loss', "unknown key 'unknown'.*'ceonly'"),
-], ids = ['no-tensors', 'json', 'version', 'model', 'tokenizer', 'block', 'loss'])
+], ids = ['no-tensors', 'json', 'version', 'model', 'tokenizer', 'merges', 'block', 'loss'])
 def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monkeypatch, forbid_call, mutation, message):
     import mlx.core as mx
     from tmt.runtime import checkpoint
@@ -230,6 +235,7 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monke
     if mutation == 'version': config['version'] = 1
     if mutation == 'model': config['model'] = None
     if mutation == 'tokenizer': config['tokenizer'] = None
+    if mutation == 'merges': config['tokenizer']['merges'] = 5
     if mutation in ('block', 'loss'): config['model'][mutation] = 'unknown'
     meta = '{' if mutation == 'bad-json' else json.dumps(config)
     envelope = {'__metadata__': {'tmt': meta}}
