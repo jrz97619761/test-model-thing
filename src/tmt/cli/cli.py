@@ -1,14 +1,19 @@
 import tmt.cli.setup as setup
 import rich_click as click
 
+import tmt.util.validation as validation
+import tmt.util.files as files
+import tmt.util.configs as configs
+
+import tmt.model.tokenizers as tokenizers
+
 from pathlib import Path
+from rich.status import Status
 
 # checks
 
 def check_training(seed: int, intervals: tuple[int, ...], sample: tuple[str, int, int], length: int, steps: int) -> None:
     '''Check the training options under their CLI names, before any model or folder exists.'''
-
-    import tmt.util.validation as validation
 
     validation.seed(seed)
     validation.positive(steps, '--steps')
@@ -23,8 +28,6 @@ def check_training(seed: int, intervals: tuple[int, ...], sample: tuple[str, int
 
 def check_globs(**globs: str) -> None:
     '''Require each data glob to match a file. A recursive glob also matches its folders, which hold no data.'''
-
-    import tmt.util.validation as validation
 
     import glob
     import os.path
@@ -41,13 +44,15 @@ def check_globs(**globs: str) -> None:
 def check_output(output: Path, checkpoint: Path) -> None:
     '''Require an output path whose folder exists and that isn't the checkpoint, which writing would replace.'''
 
-    import tmt.util.validation as validation
-
     validation.file_parent(output)
     validation.require(
         not (output.exists() and output.samefile(checkpoint)),
         f'output {str(output)!r} is the checkpoint'
     )
+
+def check_merges(merges: list, path: Path) -> None:
+    validation.require(merges, f'{str(path)!r} gave no merges, is the tokenizer file empty or invalid?')
+    tokenizers.BPE(merges)
 
 def print_done(message: str, path: Path) -> None:
     from rich.markup import escape
@@ -57,8 +62,8 @@ def print_done(message: str, path: Path) -> None:
 
 # commands
 
-@setup.command(click.command)()
-@setup.arg_path(folder = True, writeable = True)('path', help = 'Workspace path (defaults to cwd)', required = False, default = '.')
+@click.command()
+@setup.arg_path(folder = True, writable = True)('path', help = 'Workspace path (defaults to cwd)', required = False, default = '.')
 @click.option('--wipe', is_flag = True, help = 'Ask to delete the files in each existing runs and data folder')
 def init(path: Path, wipe: bool):
     '''Initialize a TMT workspace.
@@ -69,33 +74,23 @@ def init(path: Path, wipe: bool):
     With --wipe, asks before deleting the files in each existing runs and data folder.
     '''
 
-    import tmt.util.files as files
-    import tmt.util.configs as configs
-
     from rich.markup import escape
 
     workspace = path.resolve()
     workspace.mkdir(parents = True, exist_ok = True)
 
-    def make_folder(folder: Path, status) -> None:
+    def make_folder(folder: Path, status: Status) -> None:
         # a symlinked folder points outside the workspace, so --wipe neither deletes through it nor removes the link
         if wipe and folder.is_symlink():
             setup.CONSOLE.print(f'[yellow]Not wiping {escape(str(folder))}: it is a symlink.[/yellow]', soft_wrap = True)
 
-        elif wipe:
-            with setup.pause_status(status):
-                if setup.can_write(folder): files.wipe(folder)
+        elif wipe and setup.can_write(folder, status): files.wipe(folder)
 
         folder.mkdir(parents = True, exist_ok = True)
 
     with setup.CONSOLE.status('Setting up workspace...') as status:
-        for file, value in {
-            f'model.json': configs.group_config(configs.DEFAULT_CONFIG),
-            f'grid.json': configs.DEFAULT_GRID
-        }.items():
-            with setup.pause_status(status):
-                if setup.can_write(workspace / file):
-                    files.write_json(workspace / file, value)
+        for file, value in (('model.json', configs.group_config(configs.DEFAULT_CONFIG)), ('grid.json', configs.DEFAULT_GRID)):
+            if setup.can_write(workspace / file, status): files.write_json(workspace / file, value)
 
         make_folder(workspace / 'runs', status)
 
@@ -104,25 +99,20 @@ def init(path: Path, wipe: bool):
 
     print_done('Workspace initialized.', path)
 
-@setup.command(click.group)()
+@click.group()
 def tokenizer():
     '''Import and convert tokenizer files.'''
     pass
 
-@setup.command(tokenizer.command)('convert')
+@tokenizer.command('convert')
 @setup.arg_tokenizer('format')
 @setup.arg_path(folder = False, exists = True)('input', help = 'Raw tokenizer path')
-@setup.arg_path(folder = False, writeable = True)('output', help = 'Converted output path')
+@setup.arg_path(folder = False, writable = True)('output', help = 'Converted output path')
 def tokenizer_convert(format: str, input: Path, output: Path):
     '''Convert third-party tokenizer formats to the TMT format.
     
     The TMT format is a JSON with a nonempty merges list of token ID pairs. 
     '''
-
-    import tmt.model.tokenizers as tokenizers
-
-    import tmt.util.files as files
-    import tmt.util.validation as validation
 
     with setup.CONSOLE.status('Converting tokenizer'):
         match format:
@@ -133,31 +123,27 @@ def tokenizer_convert(format: str, input: Path, output: Path):
 
                 merges = tokenizers.BPEConverter.tiktoken(ranks)
 
-    validation.require(merges, f'{str(input)} gave no merges, is the tokenizer file empty or invalid?')
-
     with setup.CONSOLE.status('Writing converted JSON to file') as status:
-        tokenizers.BPE(merges)
-        
-        with setup.pause_status(status):
-            if not setup.can_write(output): raise click.Abort()
+        check_merges(merges, input)
+        if not setup.can_write(output, status): raise click.Abort()
 
         files.write_json(output, {'merges': merges})
 
     print_done('Tokenizer converted.', output)
 
-@setup.command(click.group)()
+@click.group()
 def train():
     '''Train and inspect model checkpoints.'''
     pass
 
-@setup.command(train.command)('start')
+@train.command('start')
 @setup.arg_path(folder = False, exists = True)('config', help = 'Model config path')
 @setup.arg_seed()
-@setup.opt_data(train = True, eval = True, dev = False, cola = False)()
+@setup.opt_data('train', 'eval')
 @setup.opt_intervals()
 @setup.opt_sample()
 @setup.opt_length()
-@setup.opt_steps(help = 'Optimizer steps')
+@setup.opt_steps()
 @setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path')
 @click.option('--run', type = str, help = 'Custom run folder name')
 @click.option('--name', type = str, default = 'model', help = 'Model checkpoint name')
@@ -168,11 +154,7 @@ def train_start(
     bpe: Path | None, run: str | None, name: str):
     '''Configure and train a new model.'''
 
-    import tmt.util.validation as validation
-    import tmt.util.files as files
-
-    import tmt.model.tokenizers as tokenizers
-    import tmt.runtime.checkpoint as checkpoint
+    import tmt.runtime.checkpoint as checkpoint_tmt
     import tmt.runtime.runtime as runtime
 
     if run is not None: validation.file_name(run)
@@ -182,25 +164,18 @@ def train_start(
     check_globs(train = data, eval = eval_data)
 
     with setup.CONSOLE.status('Loading model config'):
-        loaded_config = checkpoint.load_config(config)
+        loaded_config = checkpoint_tmt.load_config(config)
         merges = None
 
         if bpe is not None:
-            loaded_bpe = files.read_json(bpe)
-            validation.instance(loaded_bpe, dict, f'BPE tokenizer {str(bpe)!r}')
-            validation.require(
-                loaded_bpe.get('merges', []),
-                f'{bpe.resolve()} gave no merges, is the tokenizer file empty or invalid?'
-            )
-
-            merges: list = loaded_bpe['merges']
-            tokenizers.BPE(merges)
+            merges = tokenizers.BPEConverter.tmt(files.read_json(bpe))
+            check_merges(merges, bpe)
 
     file = run or files.stamp('file')
     checkpoint_path = Path('runs') / file / (name + '.safetensors')
 
     validation.require(
-        not Path(checkpoint_path).exists(),
+        not checkpoint_path.exists(),
         f'checkpoint {checkpoint_path} exists; use \'train resume\', or remove it'
     )
 
@@ -213,14 +188,14 @@ def train_start(
 
     print_done(f'Training for {steps} steps complete.', checkpoint_path)
 
-@setup.command(train.command)('resume')
-@setup.arg_path(folder = False, exists = True, writeable = True)('checkpoint', help = 'Model checkpoint path')
+@train.command('resume')
+@setup.arg_path(folder = False, exists = True, writable = True)('checkpoint', help = 'Model checkpoint path')
 @setup.arg_seed()
-@setup.opt_data(train = True, eval = True, dev = False, cola = False)()
+@setup.opt_data('train', 'eval')
 @setup.opt_intervals()
 @setup.opt_sample()
 @setup.opt_length()
-@setup.opt_steps(help = 'Optimizer steps')
+@setup.opt_steps()
 def train_resume(
     checkpoint: Path, seed: int, data: str, eval_data: str,
     intervals: tuple[int, ...], sample: tuple[str, int, int], length: int, steps: int
@@ -241,7 +216,7 @@ def train_resume(
 
     print_done(f'Training for {steps} steps complete.', checkpoint)
 
-@setup.command(train.command)('inspect')
+@train.command('inspect')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
 def train_inspect(checkpoint: Path):
     '''Inspect a checkpoint.'''
@@ -252,37 +227,33 @@ def train_inspect(checkpoint: Path):
     summary = runtime.inspect(checkpoint)
     click.echo(json.dumps(summary))
 
-@setup.command(train.command)('list')
+@train.command('list')
 @setup.arg_module('module')
 def train_list(module: str):
     '''List all available modules of a specific type.'''
     
     from tmt.model.blocks import BLOCKS, LOSSES
-    from typing import Any
 
     from rich.console import Console
     from rich.markup import escape
 
-    registry: dict[str, tuple[Any, str]] = {}
-    match module:
-        case 'block': registry = BLOCKS
-        case 'loss': registry = LOSSES
+    registry = {'block': BLOCKS, 'loss': LOSSES}[module]
 
     # the listing is data, so it goes to stdout, one unwrapped line per module
     console = Console(soft_wrap = True)
 
-    for name, (_, desc) in registry.items():
-        console.print(f'[bold cyan]{escape(name)}:[/bold cyan] {escape(desc)}')
+    for name, entry in registry.items():
+        console.print(f'[bold cyan]{escape(name)}:[/bold cyan] {escape(entry.desc)}')
 
-@setup.command(click.group)()
+@click.group()
 def bench():
     '''Benchmark a model checkpoint.'''
     pass
 
-@setup.command(bench.command)('eval')
+@bench.command('eval')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
-@setup.arg_path(folder = False, writeable = True)('output', help = 'Output JSON path')
-@setup.opt_data(train = False, eval = True, dev = False, cola = False)()
+@setup.arg_path(folder = False, writable = True)('output', help = 'Output JSON path')
+@setup.opt_data('eval')
 @setup.opt_length()
 @click.option(
     '--window', type = int, multiple = True,
@@ -290,9 +261,6 @@ def bench():
 )
 def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: tuple[int, ...]):
     '''Evaluate a checkpoint using bit-per-byte metrics.'''
-
-    import tmt.util.validation as validation
-    import tmt.util.files as files
 
     import tmt.runtime.benchmark as benchmark
     import tmt.runtime.checkpoint as checkpoint_tmt
@@ -313,18 +281,15 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
 
     print_done('Evaluation complete.', output)
 
-@setup.command(bench.command)('bench')
+@bench.command('bench')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
-@setup.arg_path(folder = False, writeable = True)('output', help = 'Output JSON path')
+@setup.arg_path(folder = False, writable = True)('output', help = 'Output JSON path')
 @setup.arg_seed()
-@setup.opt_data(train = False, eval = False, dev = False, cola = True)()
+@setup.opt_data('cola')
 @click.option('--epochs', type = int, default = 1, help = 'CoLA classifier epochs')
 @click.option('--split', type = float, default = 0.5, help = 'CoLA train fraction')
 def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: int, split: float):
     '''Benchmark a checkpoint using bit-per-byte metrics and CoLA (corpus of linguistic acceptability).'''
-
-    import tmt.util.validation as validation
-    import tmt.util.files as files
 
     import tmt.runtime.benchmark as benchmark
     import tmt.runtime.checkpoint as checkpoint_tmt
@@ -345,9 +310,9 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 
     print_done('Benchmarking complete.', output)
 
-@setup.command(click.command)()
+@click.command()
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
-@setup.arg_path(folder = False, writeable = True)('output', help = 'Output text path')
+@setup.arg_path(folder = False, writable = True)('output', help = 'Output text path')
 @click.argument('prompt', help = 'Generation prompt')
 @setup.arg_seed()
 @click.option('--length', type = int, default = 512, help = 'Generation length')
@@ -358,15 +323,13 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int, temp: float):
     '''Generate text output using a checkpoint.'''
 
-    import tmt.util.validation as validation
-
     import tmt.runtime.runtime as runtime
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     validation.seed(seed)
     validation.require(prompt, '\'PROMPT\' cannot be empty')
     with validation.trycatch(UnicodeEncodeError, '\'PROMPT\' is not valid UTF-8'): prompt.encode('utf-8')
-    validation.require(length >= 0, '\'--length\' cannot be negative')
+    validation.positive(length, '--length', strict = False)
     validation.finite(temp, '--temp')
 
     check_output(output, checkpoint)
@@ -381,16 +344,16 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 
     print_done('Generation complete.', output)
 
-@setup.command(click.command)()
+@click.command()
 @setup.arg_path(folder = False, exists = True)('grid', help = 'Grid JSON path')
 @setup.arg_path(folder = False, exists = True)('config', help = 'Base model config JSON path')
-@setup.arg_path(folder = True, writeable = True)('output', help = 'Output folder')
+@setup.arg_path(folder = True, writable = True)('output', help = 'Output folder')
 @setup.arg_seed()
-@setup.opt_data(train = True, eval = True, dev = True, cola = False)()
+@setup.opt_data('train', 'eval', 'dev')
 @setup.opt_intervals()
 @setup.opt_sample()
 @setup.opt_length()
-@setup.opt_steps(help = 'Optimizer steps')
+@setup.opt_steps()
 @click.option('--name', type = str, default = 'model', help = 'Base model checkpoint name')
 def sweep(
     grid: Path, config: Path, output: Path, seed: int,

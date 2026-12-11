@@ -87,6 +87,7 @@ def invoke_wrapper(ctx):
 tmt.invoke = invoke_wrapper
 
 def wrap_interrupt(fn):
+    @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         try: fn(*args, **kwargs)
 
@@ -105,30 +106,10 @@ def wrap_interrupt(fn):
 
 # shortcuts
 
-def command(fn) -> functools.partial:
-    return functools.partial(fn, context_settings = CONTEXT_SETTINGS)
+def arg_path(folder: bool, writable: bool = False, exists: bool = False, option: bool = False) -> functools.partial:
+    path = click.Path(path_type = Path, exists = exists, writable = writable, file_okay = not folder, dir_okay = folder)
+    return functools.partial(click.option if option else click.argument, type = path)
 
-def arg_path(folder: bool, writeable: bool = False, exists: bool = False, option: bool = False) -> functools.partial:
-    kwargs = {}
-
-    if exists: kwargs['exists'] = True
-    if writeable: kwargs['writable'] = True
-
-    if folder: kwargs['file_okay'] = False
-    else: kwargs['dir_okay'] = False
-
-    if option: tp = click.option
-    else: tp = click.argument
-
-    if exists and writeable: modifier = 'Existing writeable f'
-    elif exists: modifier = 'Existing f'
-    elif writeable: modifier = 'Writeable f'
-    else: modifier = 'F'
-
-    return functools.partial(tp, type = click.Path(
-        path_type = Path, **kwargs
-    ), help = f'{modifier}{'older' if folder else 'ile'} path')
-    
 arg_tokenizer = functools.partial(click.argument, type = click.Choice(
     ['huggingface', 'tiktoken']
 ), help = 'Tokenizer format')
@@ -145,7 +126,7 @@ opt_length = functools.partial(
 )
 opt_steps = functools.partial(
     click.option, '--steps', type = int, default = 10000,
-    help = 'Steps'
+    help = 'Optimizer steps'
 )
 
 opt_intervals = functools.partial(
@@ -159,34 +140,31 @@ opt_sample = functools.partial(
     metavar = 'PROMPT SEED LENGTH'
 )
 
-def opt_data(train: bool, eval: bool, dev: bool, cola: bool):
+DATA_ROLES = {
+    'train': ('--data', 'data/train/**', 'Training document glob'),
+    'eval': ('--eval-data', 'data/eval/**', 'Held-out evaluation document glob'),
+    'dev': ('--dev-data', 'data/dev/**', 'Sweep development document glob'),
+    'cola': ('--data', 'data/cola/dev.tsv', 'CoLA TSV file path')
+}
+
+def opt_data(*roles: str):
     '''Data options, one flag per data set so each can change on its own.
 
     Training and sweeps take the train glob as --data, plus --eval-data and --dev-data.
     A command with a single data set takes it as --data.
     '''
 
-    roles = {}
-
-    if train: roles['train'] = ('data/train/**', 'Training document glob')
-    if eval: roles['eval'] = ('data/eval/**', 'Held-out evaluation document glob')
-    if dev: roles['dev'] = ('data/dev/**', 'Sweep development document glob')
-    if cola: roles['cola'] = ('data/cola/dev.tsv', 'CoLA TSV file path')
-
-    flags = {'train': '--data', 'eval': '--eval-data', 'dev': '--dev-data', 'cola': '--data'}
-    if len(roles) == 1: flags = dict.fromkeys(roles, '--data')
-
     def decorate(fn):
         # click lists options in reverse order of application, so apply the last one first
-        for role, (default, text) in reversed(roles.items()):
-            fn = click.option(
-                flags[role], type = str, default = default, help = text,
-                metavar = 'PATH' if role == 'cola' else 'GLOB'
-            )(fn)
+        for role in reversed(roles):
+            flag, default, text = DATA_ROLES[role]
+            if len(roles) == 1: flag = '--data'
+
+            fn = click.option(flag, type = str, default = default, help = text, metavar = 'PATH' if role == 'cola' else 'GLOB')(fn)
 
         return fn
 
-    return lambda: decorate
+    return decorate
 
 # cli handling
 
@@ -197,12 +175,13 @@ def pause_status(status: Status) -> Generator[None, None, None]:
     try: yield
     finally: status.start()
 
-def can_write(path: Path) -> bool:
+def can_write(path: Path, status: Status) -> bool:
+    '''Ask before replacing an existing path, with the status spinner paused for the prompt.'''
+
     if not path.exists(): return True
 
-    else:
-        from rich.markup import escape
-        from rich.prompt import Confirm
+    from rich.markup import escape
+    from rich.prompt import Confirm
 
-        prompt = f'{'Wipe directory' if path.is_dir() else 'Overwrite file'} [bold]{escape(str(path))}[/bold]?'
-        return Confirm.ask(prompt, console = CONSOLE, default = False)
+    prompt = f'{'Wipe directory' if path.is_dir() else 'Overwrite file'} [bold]{escape(str(path))}[/bold]?'
+    with pause_status(status): return Confirm.ask(prompt, console = CONSOLE, default = False)

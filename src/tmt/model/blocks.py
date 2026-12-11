@@ -5,7 +5,7 @@ import mlx.nn as nn
 import mlx.utils as util
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 import tmt.util.validation as validation
 import tmt.util.configs as configs
@@ -22,6 +22,10 @@ type FwdOutput = tuple[mx.array, Fields, Fields]
 type BwdOutput = tuple[GradTree, Fields, Fields]
 
 type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
+
+class Entry(NamedTuple):
+    cls: Any
+    desc: str
 
 # base classes
 
@@ -289,11 +293,11 @@ class TMT0Loss(Loss):
 
 # register
 
-BLOCKS: dict[str, tuple[Any, str]] = {
-    'tmt0': (TMT0Block, 'Mamba-inspired recurrent trace unit block.')
+BLOCKS: dict[str, Entry] = {
+    'tmt0': Entry(TMT0Block, 'Mamba-inspired recurrent trace unit block.')
 }
 
-LOSSES: dict[str, tuple[Any, str]] = {
-    'ceonly': (CEOnlyLoss, 'Crossentropy loss.'),
-    'tmt0': (TMT0Loss, 'Combination of crossentropy, variance, and latent prediction loss.')
+LOSSES: dict[str, Entry] = {
+    'ceonly': Entry(CEOnlyLoss, 'Crossentropy loss.'),
+    'tmt0': Entry(TMT0Loss, 'Combination of crossentropy, variance, and latent prediction loss.')
 }

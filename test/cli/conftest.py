@@ -21,6 +21,28 @@ def run_cli(tmp_path, monkeypatch):
 
     return run
 
+@pytest.fixture
+def record_calls(monkeypatch):
+    def record(module, name, result = None):
+        calls = []
+
+        def fake(*args, **kwargs):
+            calls.append((args, kwargs))
+            return result
+
+        monkeypatch.setattr(module, name, fake)
+        return calls
+
+    return record
+
+# output
+
+@pytest.fixture
+def unwrap():
+    # Rich wraps long lines and draws box borders, so compare text with both removed
+    def join(text): return ' '.join(text.replace('│', '').split())
+    return join
+
 # workspace
 
 @pytest.fixture
@@ -35,6 +57,16 @@ def workspace(tmp_path: Path, model_settings) -> Path:
         (tmp_path / f'{name}.bin').write_bytes(data)
 
     return tmp_path
+
+@pytest.fixture
+def data_folders(tmp_path):
+    def fill(*roles):
+        for role in roles:
+            folder = tmp_path / 'data' / role
+            folder.mkdir(parents = True, exist_ok = True)
+            (folder / 'a').write_bytes(b'abcd')
+
+    return fill
 
 @pytest.fixture
 def saved_model(workspace, model_init):
