@@ -12,7 +12,7 @@ def test_train_resume_workflow(workspace, run_cli, use_bpe):
     document = b'ABABC'
     (workspace / 'train.bin').write_bytes(document)
     (workspace / 'eval.bin').write_bytes(document)
-    options = ('--steps', '2', '--data', 'train.bin', 'eval.bin')
+    options = ('--steps', '2', '--data', 'train.bin', '--eval-data', 'eval.bin')
     merges = [(65, 66)] if use_bpe else None
     tokenizer = workspace / 'tokenizer.json'
     bpe = ()
@@ -103,7 +103,7 @@ else:
 '''
     result = subprocess.run(
         [sys.executable, '-c', script, name, entry, 'train', 'start', 'model.json', '11',
-         '--data', 'train.bin', 'eval.bin', '--run', 'interrupted', '--steps', '3'],
+         '--data', 'train.bin', '--eval-data', 'eval.bin', '--run', 'interrupted', '--steps', '3'],
         cwd = workspace, capture_output = True, text = True, timeout = 20
     )
     assert result.returncode == -signal.SIGINT, result.stderr

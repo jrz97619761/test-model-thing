@@ -80,6 +80,7 @@ def invoke_wrapper(ctx):
 
     try: return invoke(ctx)
     except click.ClickException: raise
+    except BrokenPipeError: raise  # click exits quietly when stdout's reader is gone
     except (ValidationError, OSError) as err: raise click.ClickException(str(err)) from err
     except KeyboardInterrupt as err: raise Interrupted() from err
 
@@ -158,29 +159,34 @@ opt_sample = functools.partial(
     metavar = 'PROMPT SEED LENGTH'
 )
 
-def opt_data(
-    train: bool, eval: bool, dev: bool, cola: bool
-) -> functools.partial:
-    from tmt.util.validation import format_iterable
-    
-    globs = {}
+def opt_data(train: bool, eval: bool, dev: bool, cola: bool):
+    '''Data options, one flag per data set so each can change on its own.
 
-    if train: globs['train'] = 'data/train/**'
-    if eval: globs['eval'] = 'data/eval/**'
-    if dev: globs['dev'] = 'data/dev/**'
-    if cola: globs['cola'] = 'data/cola/dev.tsv'
+    Training and sweeps take the train glob as --data, plus --eval-data and --dev-data.
+    A command with a single data set takes it as --data.
+    '''
 
-    defaults = tuple(globs.values())
+    roles = {}
 
-    # CoLA reads one TSV file; the other data sets are globs of raw-byte documents
-    if cola: text, metavar = 'CoLA TSV file path', 'PATH'
-    else: text, metavar = f'Dataset globs, in this order: {format_iterable(tuple(globs.keys()))}', ' '.join(name.upper() for name in globs)
+    if train: roles['train'] = ('data/train/**', 'Training document glob')
+    if eval: roles['eval'] = ('data/eval/**', 'Held-out evaluation document glob')
+    if dev: roles['dev'] = ('data/dev/**', 'Sweep development document glob')
+    if cola: roles['cola'] = ('data/cola/dev.tsv', 'CoLA TSV file path')
 
-    return functools.partial(
-        click.option, '--data', type = str, nargs = len(globs),
-        default = defaults if len(globs) > 1 else defaults[0],
-        help = text, metavar = metavar
-    )
+    flags = {'train': '--data', 'eval': '--eval-data', 'dev': '--dev-data', 'cola': '--data'}
+    if len(roles) == 1: flags = dict.fromkeys(roles, '--data')
+
+    def decorate(fn):
+        # click lists options in reverse order of application, so apply the last one first
+        for role, (default, text) in reversed(roles.items()):
+            fn = click.option(
+                flags[role], type = str, default = default, help = text,
+                metavar = 'PATH' if role == 'cola' else 'GLOB'
+            )(fn)
+
+        return fn
+
+    return lambda: decorate
 
 # cli handling
 

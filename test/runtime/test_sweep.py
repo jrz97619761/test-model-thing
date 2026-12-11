@@ -30,12 +30,13 @@ def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
     ({'seed': []}, "axis 'seed' must be nonempty"),
     ({'seed': [-1]}, 'sweep grid seed'),
     ({'seed': [2 ** 64]}, 'sweep grid seed'),
+    ({'seed': [True]}, "'sweep grid seed' should be an integer, not a boolean"),
     ({'tokenizer': [None]}, 'cannot set tokenizer, use train start --bpe'),
     ({'dim': [0]}, "config key 'dim'.*positive"),
     ({'block': ['missing']}, "unknown key 'missing'"),
     ({'dim': 4}, "axis 'dim' should be of type list"),
     ({'layer': [1]}, "sweep grid key 'layer' is not a model setting"),
-], ids = ['list', 'empty-axis', 'seed-low', 'seed-high', 'tokenizer', 'dim-zero', 'unknown-block', 'axis-scalar', 'misspelled'])
+], ids = ['list', 'empty-axis', 'seed-low', 'seed-high', 'seed-bool', 'tokenizer', 'dim-zero', 'unknown-block', 'axis-scalar', 'misspelled'])
 def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid, message):
     paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
@@ -114,6 +115,12 @@ def test_sweep_candidate_tuplifies_list_values(model_settings):
     assert (index, seed) == (1, 22)
     # a tuple never equals a list, so this also checks that JSON lists became tuples
     assert candidate == {**config, 'lr': (1, 2, 0.001), 'probe': (3, 4)}
+
+def test_sweep_candidate_whole_number_temperature_is_float(model_settings):
+    config = checkpoint.validate_config(model_settings)
+    runtime.validate_grid({'temp': [1]}, config)
+    _, _, candidate = runtime.sweep_candidate(1, 11, ['temp'], (1, ), config)
+    assert type(candidate['temp']) is float and candidate['temp'] == 1.0
 
 @pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
 def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch, error, status):

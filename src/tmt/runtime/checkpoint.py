@@ -257,7 +257,7 @@ class ByteFiles:
         return self
 
     def filenames(self) -> list[str]:
-        return [str(Path(path).resolve()) for path in self.paths]
+        return [str(Path(path).resolve()) for path in self.paths if not Path(path).is_dir()]
 
     @staticmethod
     def load(pattern: validation.FilePath, size: int = -1) -> Iterator[bytes]:

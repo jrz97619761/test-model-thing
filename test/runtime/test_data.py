@@ -14,7 +14,7 @@ def test_byte_files_order_and_shared_budget(tmp_path):
     files = ByteFiles(pattern)
 
     assert [Path(path).name for path in files.paths] == ['a', 'b', 'c', 'd', 'directory']
-    assert files.filenames() == [str((tmp_path / name).resolve()) for name in ('a', 'b', 'c', 'd', 'directory')]
+    assert files.filenames() == [str((tmp_path / name).resolve()) for name in ('a', 'b', 'c', 'd')]
     assert list(files.get()) == [b'abcd', b'efgh']
     assert list(files.get(6)) == [b'abcd', b'ef']
     assert list(ByteFiles.load(pattern, 1)) == [b'a']

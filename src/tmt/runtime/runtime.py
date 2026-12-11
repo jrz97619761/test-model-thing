@@ -146,7 +146,7 @@ class TrainingRun:
             path: validation.FilePath, data: validation.FilePath, eval_data: validation.FilePath,
             config: configs.Config | None, merges: tokenizers.Merges | None, seed: int, updates: int,
             intervals: tuple[int, int, int, int], sampling: tuple[str, int, int],
-            resume: bool = False, max_bytes: int = -1, new: bool = False
+            resume: bool = False, max_bytes: int = -1
         ):
         TrainingRun.validate(seed, updates, intervals, sampling)
 
@@ -480,7 +480,7 @@ def validate_grid(grid: Any, config: configs.Config) -> None:
             if key == 'seed': validation.seed(value, 'sweep grid seed')
             else:
                 candidate = dict(config)
-                candidate[key] = validation.tuplify(value)  # JSON lists become tuples, as in a loaded config
+                candidate[key] = configs.normalize(key, value)  # as a loaded config would hold it
                 checkpoint.validate_config(candidate)
 
 def sweep_manifest(
@@ -545,7 +545,7 @@ type SweepCandidate = tuple[int, int, configs.Config]
 type SweepExecution = tuple[model.Model, Path, dict[str, Any]]
 
 def sweep_candidate(index: int, seed: int, keys: list[str], values: tuple[Any, ...], config: configs.Config) -> SweepCandidate:
-    overrides = {key: validation.tuplify(value) for key, value in zip(keys, values)}
+    overrides = {key: configs.normalize(key, value) for key, value in zip(keys, values)}
     run_seed = overrides.pop('seed', seed)
 
     run_config = dict(config)

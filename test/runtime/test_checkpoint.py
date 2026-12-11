@@ -83,7 +83,8 @@ def test_config_reject_invalid(tmp_path, contents, message):
     ('modules', 'block', 'missing-block', 'unknown key.*missing-block'),
     ('modules', 'loss', 'missing-loss', 'unknown key.*missing-loss'),
     ('modules', 'block', 1, 'type mismatch.*block'),
-    ('hparams', 'temp', 1, 'type mismatch.*temp'),
+    ('hparams', 'temp', True, 'type mismatch.*temp'),
+    ('hparams', 'temp', '1', 'type mismatch.*temp'),
     ('hparams', 'temp', -0.1, 'positive'),
     ('hparams', 'temp', float('nan'), 'positive'),
     ('hparams', 'temp', float('inf'), 'finite'),
@@ -104,7 +105,7 @@ def test_config_reject_invalid(tmp_path, contents, message):
     ('custom', 'lr', 'override', 'custom model config attempts to override'),
 ], ids = [
     'dim-bool', 'layers-float', 'spread-string', 'dim-zero', 'layers-negative', 'spread-zero',
-    'unknown-block', 'unknown-loss', 'block-type', 'temp-type', 'temp-negative', 'temp-nan',
+    'unknown-block', 'unknown-loss', 'block-type', 'temp-bool', 'temp-string', 'temp-negative', 'temp-nan',
     'temp-inf', 'temp-negative-inf', 'lower-negative', 'upper-negative', 'rate-negative',
     'rate-nan', 'rate-inf', 'rate-negative-inf', 'equal-bounds',
     'extra-modules', 'extra-dimensions', 'extra-opt',
@@ -132,7 +133,19 @@ def test_config_accepts_zero_rate_and_temperature(tmp_path):
     assert config['temp'] == 0.0
     assert config['lr'] == (0, 1, 0.0)
 
-@pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11'])
+@pytest.mark.parametrize('value', [0, 1], ids = ['zero', 'one'])
+def test_config_whole_number_temperature_loads_as_float(tmp_path, value):
+    data = group_config(DEFAULT_CONFIG)
+    data['hparams']['temp'] = value
+    data['custom'] = {'count': value}
+    path = tmp_path / 'model.json'
+    path.write_text(json.dumps(data))
+    config = load_config(path)
+    assert type(config['temp']) is float and config['temp'] == value
+    # a custom key has no float default, so its whole number stays an integer
+    assert type(config['count']) is int
+
+@pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11', True])
 def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call):
     import random
     import mlx.core as mx

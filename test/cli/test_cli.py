@@ -65,17 +65,24 @@ def test_help_needs_no_setup(run_cli, tmp_path, monkeypatch, forbid_call, comman
     assert 'Usage' in stdout
     assert list(tmp_path.iterdir()) == []
 
-@pytest.mark.parametrize(('command', 'expected'), [
-    (('bench', 'bench'), '--data PATH CoLA TSV file path [default: data/cola/dev.tsv]'),
-    (('train', 'start'), "--data TRAIN EVAL Dataset globs, in this order: 'train', 'eval' [default:"),
-    (('sweep', ), "--data TRAIN EVAL DEV Dataset globs, in this order: 'train', 'eval', 'dev' [default:"),
-    (('bench', 'eval'), "--data EVAL Dataset globs, in this order: 'eval' [default:"),
-], ids = ['bench', 'start', 'sweep', 'eval'])
-def test_data_help_names_each_input(run_cli, command, expected):
+TRAIN_HELP = '--data GLOB Training document glob [default: data/train/**]'
+EVAL_HELP = '--eval-data GLOB Held-out evaluation document glob [default: data/eval/**]'
+DEV_HELP = '--dev-data GLOB Sweep development document glob [default: data/dev/**]'
+
+@pytest.mark.parametrize(('command', 'expected', 'absent'), [
+    (('bench', 'bench'), ('--data PATH CoLA TSV file path [default: data/cola/dev.tsv]', ), ('--eval-data', '--dev-data')),
+    (('bench', 'eval'), ('--data GLOB Held-out evaluation document glob [default: data/eval/**]', ), ('--eval-data', '--dev-data')),
+    (('train', 'start'), (TRAIN_HELP, EVAL_HELP), ('--dev-data', )),
+    (('train', 'resume'), (TRAIN_HELP, EVAL_HELP), ('--dev-data', )),
+    (('sweep', ), (TRAIN_HELP, EVAL_HELP, DEV_HELP), ()),
+], ids = ['bench', 'eval', 'start', 'resume', 'sweep'])
+def test_data_help_names_each_input(run_cli, command, expected, absent):
     code, stdout, stderr = run_cli(*command, '--help')
     assert code == 0, stderr
     # the help table wraps each column, so compare the text with borders and line breaks removed
-    assert expected in ' '.join(stdout.replace('│', '').split())
+    text = ' '.join(stdout.replace('│', '').split())
+    assert all(line in text for line in expected)
+    assert not any(flag in text for flag in absent)
 
 @pytest.mark.parametrize('argv', [
     ['train', 'start', 'model.json'], ['train', 'resume', 'model.safetensors'],
@@ -111,6 +118,18 @@ def test_command_exit_code(run_cli, monkeypatch):
 
     monkeypatch.setitem(setup.tmt.commands, 'stop', stop)
     assert run_cli('stop') == (3, '', '')
+
+def test_broken_pipe_exits_quietly(run_cli, monkeypatch):
+    import errno
+    import rich_click as click
+    from tmt.cli import setup
+
+    @click.command()
+    def pipe(): raise BrokenPipeError(errno.EPIPE, 'Broken pipe')
+
+    monkeypatch.setitem(setup.tmt.commands, 'pipe', pipe)
+    # click exits 1 without an error box once the reader of stdout is gone
+    assert run_cli('pipe') == (1, '', '')
 
 def test_init_prompt_on_stderr(run_cli, tmp_path):
     # Brackets in the path would be read as Rich markup and dropped from the prompt.

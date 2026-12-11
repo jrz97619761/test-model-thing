@@ -72,11 +72,17 @@ def init(path: Path, wipe: bool):
     import tmt.util.files as files
     import tmt.util.configs as configs
 
+    from rich.markup import escape
+
     workspace = path.resolve()
     workspace.mkdir(parents = True, exist_ok = True)
 
     def make_folder(folder: Path, status) -> None:
-        if wipe:
+        # a symlinked folder points outside the workspace, so --wipe neither deletes through it nor removes the link
+        if wipe and folder.is_symlink():
+            setup.CONSOLE.print(f'[yellow]Not wiping {escape(str(folder))}: it is a symlink.[/yellow]', soft_wrap = True)
+
+        elif wipe:
             with setup.pause_status(status):
                 if setup.can_write(folder): files.wipe(folder)
 
@@ -156,7 +162,7 @@ def train():
 @click.option('--run', type = str, help = 'Custom run folder name')
 @click.option('--name', type = str, default = 'model', help = 'Model checkpoint name')
 def train_start(
-    config: Path, seed: int, data: tuple[str, ...],
+    config: Path, seed: int, data: str, eval_data: str,
     intervals: tuple[int, ...], sample: tuple[str, int, int],
     length: int, steps: int,
     bpe: Path | None, run: str | None, name: str):
@@ -173,7 +179,7 @@ def train_start(
     validation.file_name(name)
 
     check_training(seed, intervals, sample, length, steps)
-    check_globs(train = data[0], eval = data[1])
+    check_globs(train = data, eval = eval_data)
 
     with setup.CONSOLE.status('Loading model config'):
         loaded_config = checkpoint.load_config(config)
@@ -200,9 +206,9 @@ def train_start(
 
     with setup.CONSOLE.status('Training model'):
         runtime.TrainingRun(
-            checkpoint_path, data[0], data[1], loaded_config, merges,
+            checkpoint_path, data, eval_data, loaded_config, merges,
             seed, steps, intervals, sample,
-            resume = False, max_bytes = length, new = True
+            resume = False, max_bytes = length
         ).run()
 
     print_done(f'Training for {steps} steps complete.', checkpoint_path)
@@ -216,7 +222,7 @@ def train_start(
 @setup.opt_length()
 @setup.opt_steps(help = 'Optimizer steps')
 def train_resume(
-    checkpoint: Path, seed: int, data: tuple[str, ...],
+    checkpoint: Path, seed: int, data: str, eval_data: str,
     intervals: tuple[int, ...], sample: tuple[str, int, int], length: int, steps: int
 ):
     '''Resume training a model.'''
@@ -224,13 +230,13 @@ def train_resume(
     import tmt.runtime.runtime as runtime
 
     check_training(seed, intervals, sample, length, steps)
-    check_globs(train = data[0], eval = data[1])
+    check_globs(train = data, eval = eval_data)
 
     with setup.CONSOLE.status('Training model'):
         runtime.TrainingRun(
-            checkpoint, data[0], data[1], None, None,
+            checkpoint, data, eval_data, None, None,
             seed, steps, intervals, sample,
-            resume = True, max_bytes = length, new = False
+            resume = True, max_bytes = length
         ).run()
 
     print_done(f'Training for {steps} steps complete.', checkpoint)
@@ -296,6 +302,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
 
     check_output(output, checkpoint)
     check_globs(eval = data)
+    checkpoint_tmt.ByteFiles(data).validate(length, 'eval')
 
     with setup.CONSOLE.status('Evaluating model'):
         files.write_json(output, benchmark.bpb_score(
@@ -386,7 +393,8 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 @setup.opt_steps(help = 'Optimizer steps')
 @click.option('--name', type = str, default = 'model', help = 'Base model checkpoint name')
 def sweep(
-    grid: Path, config: Path, output: Path, seed: int, data: tuple[str, ...],
+    grid: Path, config: Path, output: Path, seed: int,
+    data: str, eval_data: str, dev_data: str,
     intervals: tuple[int, ...], sample: tuple[str, int, int],
     length: int, steps: int, name: str
 ):
@@ -395,11 +403,11 @@ def sweep(
     import tmt.runtime.runtime as runtime
 
     check_training(seed, intervals, sample, length, steps)
-    check_globs(train = data[0], eval = data[1], dev = data[2])
+    check_globs(train = data, eval = eval_data, dev = dev_data)
 
     with setup.CONSOLE.status('Sweeping through grid'):
         runtime.sweep(
-            data[0], data[1], data[2],
+            data, eval_data, dev_data,
             grid, config, output,
             name, seed, steps,
             intervals, sample, length

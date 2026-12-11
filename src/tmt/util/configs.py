@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import tmt.util.validation as validation
 
+from typing import Any
+
 type ConfigValue = int | float | bool | str | tuple[ConfigValue, ...]
 type Config = dict[str, ConfigValue]
 
@@ -32,6 +34,16 @@ DEFAULT_GRID: Grid = {
 
     'seed': [11, 22]
 }
+
+def normalize(key: str, value: Any) -> ConfigValue:
+    '''JSON lists become tuples, and a whole number where the default is a float becomes a float, so "temp": 1 works.'''
+
+    value = validation.tuplify(value)
+
+    default = DEFAULT_CONFIG.get(key)
+    if isinstance(default, float) and isinstance(value, int) and not isinstance(value, bool): return float(value)
+
+    return value
 
 def group_config(config: Config) -> GroupedConfig:
     return {
@@ -87,6 +99,6 @@ def ungroup_config(config: GroupedConfig) -> Config:
         validation.require(key not in flattened, 'custom model config attempts to override base config option')
 
         value = config['custom'][key]
-        flattened[key] = validation.tuplify(value)
+        flattened[key] = value
 
-    return flattened
+    return {key: normalize(key, value) for key, value in flattened.items()}
