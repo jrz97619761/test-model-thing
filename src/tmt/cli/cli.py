@@ -168,7 +168,10 @@ def train_start(
         merges = None
 
         if bpe is not None:
-            merges = tokenizers.BPEConverter.tmt(files.read_json(bpe))
+            loaded_bpe = files.read_json(bpe)
+            validation.instance(loaded_bpe, dict, f'BPE tokenizer {str(bpe)!r}')
+
+            merges = tokenizers.BPEConverter.tmt(loaded_bpe)
             check_merges(merges, bpe)
 
     file = run or files.stamp('file')
@@ -329,7 +332,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
     validation.seed(seed)
     validation.require(prompt, '\'PROMPT\' cannot be empty')
     with validation.trycatch(UnicodeEncodeError, '\'PROMPT\' is not valid UTF-8'): prompt.encode('utf-8')
-    validation.positive(length, '--length', strict = False)
+    validation.require(length >= 0, '\'--length\' cannot be negative')
     validation.finite(temp, '--temp')
 
     check_output(output, checkpoint)

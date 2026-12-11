@@ -161,7 +161,7 @@ def test_train_rejects_non_object_bpe(workspace, run_cli, monkeypatch, forbid_ca
     monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
     (workspace / 'bpe.json').write_text(contents)
     code, _, stderr = run_cli(*TRAIN_START, '--bpe', 'bpe.json')
-    assert code == 1 and 'should be of type dict' in stderr and 'Traceback' not in stderr
+    assert code == 1 and "BPE tokenizer 'bpe.json' should be of type dict" in stderr and 'Traceback' not in stderr
     assert not (workspace / 'runs').exists()
 
 @pytest.mark.parametrize('data', [
@@ -418,7 +418,7 @@ def test_bench_bench_invalid_options_before_checkpoint_load(workspace, saved_mod
 
 @pytest.mark.parametrize(('prompt', 'extra', 'fragment'), [
     ('', (), "'PROMPT' cannot be empty"), ('\udcff', (), "'PROMPT' is not valid UTF-8"),
-    ('prompt', ('--length=-1', ), "number '--length' should be positive"), ('prompt', ('--temp=nan', ), "'--temp' should be finite"),
+    ('prompt', ('--length=-1', ), "'--length' cannot be negative"), ('prompt', ('--temp=nan', ), "'--temp' should be finite"),
     ('prompt', ('--temp=inf', ), "'--temp' should be finite"), ('prompt', ('--temp=-inf', ), "'--temp' should be finite"),
 ], ids = ['empty', 'utf8', 'length', 'nan', 'inf', '-inf'])
 def test_generate_invalid_options(workspace, saved_model, run_cli, monkeypatch, forbid_call, prompt, extra, fragment):
