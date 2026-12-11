@@ -8,9 +8,15 @@ from pathlib import Path
 @pytest.fixture
 def run_cli(tmp_path, monkeypatch):
     from click.testing import CliRunner
+    from rich.console import Console
+    import rich_click.rich_click
     # Importing cli is what registers the commands on the group.
-    from tmt.cli import cli
+    from tmt.cli import cli, setup
 
+    # rich-click and the shared console read GITHUB_ACTIONS, FORCE_COLOR and PY_COLORS at import, so drop forced color
+    monkeypatch.delenv('FORCE_COLOR', raising = False)
+    monkeypatch.setattr(rich_click.rich_click, 'FORCE_TERMINAL', None)
+    monkeypatch.setattr(setup, 'CONSOLE', Console(stderr = True))
     monkeypatch.chdir(tmp_path)
 
     def run(*argv, input = None):
