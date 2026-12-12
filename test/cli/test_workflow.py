@@ -1,18 +1,12 @@
 import json
-import os
 import signal
 import subprocess
 import sys
 
 import pytest
 
-def run_plain(*argv, cwd):
-    # Drop the variables that force color so stderr and help stay plain text
-    env = {key: value for key, value in os.environ.items() if key not in ('GITHUB_ACTIONS', 'FORCE_COLOR', 'PY_COLORS')}
-    return subprocess.run([sys.executable, *argv], cwd = cwd, env = env, capture_output = True, text = True, timeout = 20)
-
 def run_script(script, *args, cwd):
-    return run_plain('-c', script, *args, cwd = cwd)
+    return subprocess.run([sys.executable, '-c', script, *args], cwd = cwd, capture_output = True, text = True, timeout = 20)
 
 def assert_interrupted(result):
     assert result.returncode == -signal.SIGINT, result.stderr
@@ -81,7 +75,7 @@ def test_benchmark_workflow(workspace, run_cli, benchmark_args):
         assert sum(epoch[part][name] for name in ('tp', 'tn', 'fp', 'fn')) == 1
 
 def test_module_help(tmp_path):
-    result = run_plain('-m', 'tmt', 'train', '--help', cwd = tmp_path)
+    result = subprocess.run([sys.executable, '-m', 'tmt', 'train', '--help'], cwd = tmp_path, capture_output = True, text = True, timeout = 20)
     assert result.returncode == 0, result.stderr
     assert all(name in result.stdout for name in ('Usage', 'start', 'resume', 'inspect'))
     assert list(tmp_path.iterdir()) == []

@@ -8,15 +8,9 @@ from pathlib import Path
 @pytest.fixture
 def run_cli(tmp_path, monkeypatch):
     from click.testing import CliRunner
-    from rich.console import Console
-    import rich_click.rich_click
     # Importing cli is what registers the commands on the group.
-    from tmt.cli import cli, setup
+    from tmt.cli import cli
 
-    # rich-click and the shared console read GITHUB_ACTIONS, FORCE_COLOR and PY_COLORS at import, so drop forced color
-    monkeypatch.delenv('FORCE_COLOR', raising = False)
-    monkeypatch.setattr(rich_click.rich_click, 'FORCE_TERMINAL', None)
-    monkeypatch.setattr(setup, 'CONSOLE', Console(stderr = True))
     monkeypatch.chdir(tmp_path)
 
     def run(*argv, input = None):
@@ -42,6 +36,18 @@ def record_calls(monkeypatch):
     return record
 
 # output
+
+@pytest.fixture(autouse = True)
+def plain_output(monkeypatch):
+    from rich.console import Console
+    import rich_click.rich_click
+    from tmt.cli import setup
+
+    # Subprocesses inherit the plain environment, but rich-click and the shared console read it at import
+    for name in ('GITHUB_ACTIONS', 'FORCE_COLOR', 'PY_COLORS'):
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setattr(rich_click.rich_click, 'FORCE_TERMINAL', None)
+    monkeypatch.setattr(setup, 'CONSOLE', Console(stderr = True))
 
 @pytest.fixture
 def unwrap():
