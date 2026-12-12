@@ -20,12 +20,12 @@ def test_model_recurrence(model_init):
     decay = mx.sigmoid(layer.decay)
 
     expected_state = mx.array(encoded)
-    (_, first_states, _), _ = model.step(byte, frozen = True)
-    assert mx.allclose(first_states[0]['states'], expected_state, atol = 1e-06).item()
+    first, _ = model.step(byte, frozen = True)
+    assert mx.allclose(first.states[0]['states'], expected_state, atol = 1e-06).item()
 
     expected_state = decay * expected_state + encoded
-    (_, second_states, _), _ = model.step(byte, frozen = True)
-    assert mx.allclose(second_states[0]['states'], expected_state, atol = 1e-06).item()
+    second, _ = model.step(byte, frozen = True)
+    assert mx.allclose(second.states[0]['states'], expected_state, atol = 1e-06).item()
 
 def test_model_loss(model_init):
     model: Model = model_init()

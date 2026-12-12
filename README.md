@@ -92,6 +92,7 @@ Some example TMT commands below:
 tmt train start model.json 325 --run run
 tmt train resume runs/run/model.safetensors 325
 tmt train inspect runs/run/model.safetensors
+tmt train list block
 
 tmt generate runs/run/model.safetensors sample.bin "The " 325 --temp 0.75
 
@@ -102,6 +103,8 @@ tmt sweep grid.json model.json sweeps/demo 325
 
 tmt tokenizer convert tiktoken bpe.tiktoken bpe.json
 ```
+
+To add your own block or loss, register it in `BLOCKS` or `LOSSES` in `src/tmt/model/blocks.py` with a short description. That description is what `tmt train list block` and `tmt train list loss` show.
 
 ## Contributing
 

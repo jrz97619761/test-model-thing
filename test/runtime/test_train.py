@@ -15,6 +15,8 @@ from tmt.util.validation import ValidationError
 import tmt.util.files as files
 import tmt.util.configs as configs
 
+SAMPLING = configs.Sampling('A', 7, 2)
+
 def rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
@@ -29,7 +31,7 @@ def make_run(tmp_path, model_settings):
         path = tmp_path / name / 'model.safetensors'
         return runtime.TrainingRun(
             path, str(train), str(held), None if resume else model_settings,
-            None, seed, updates, intervals, ('A', 7, 2), resume, max_bytes
+            None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes
         )
 
     return create
@@ -105,7 +107,7 @@ def test_resume_order_uses_local_seed(make_run, tmp_path):
             random.seed(unrelated)
             before = random.getstate()
             resumed = runtime.TrainingRun(run.checkpoint, str(data / '*'), str(tmp_path / 'held.bin'),
-                                          None, None, 19, 1, (2, 2, 2, 2), ('A', 7, 2), True, 4)
+                                          None, None, 19, 1, configs.Intervals(2, 2, 2, 2), SAMPLING, True, 4)
             assert resumed.files.paths == expected
             assert resumed.files.filenames() == [str(Path(p).resolve()) for p in expected]
             assert random.getstate() == before
@@ -205,7 +207,7 @@ def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call
     monkeypatch.setattr(checkpoint, 'ByteFiles', forbid_call)
     with pytest.raises(ValidationError):
         runtime.TrainingRun(tmp_path / 'model.safetensors', 'missing', 'missing', None, None,
-                            seed, updates, intervals, sampling)
+                            seed, updates, configs.Intervals(*intervals), configs.Sampling(*sampling))
     assert not list(tmp_path.iterdir())
 
 @pytest.mark.parametrize(('held', 'merges', 'max_bytes', 'message'), [
@@ -220,7 +222,7 @@ def test_eval_budget_without_target_before_folders(tmp_path, monkeypatch, model_
     with pytest.raises(ValidationError, match = message):
         runtime.TrainingRun(
             path, str(tmp_path / 'train.bin'), str(tmp_path / 'held.bin'), model_settings, merges, 11, 1,
-            (1, 1, 1, 1), ('A', 1, 2), max_bytes = max_bytes
+            configs.Intervals(1, 1, 1, 1), configs.Sampling('A', 1, 2), max_bytes = max_bytes
         )
     assert not (tmp_path / 'runs').exists()
 
@@ -239,10 +241,10 @@ def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, mod
         expected.reset()
     expected.train_step((65, 66, False))
 
-    intervals = (5, 1 if phase == 'save' else 5, 1 if phase == 'eval' else 5, 1 if phase == 'sample' else 5)
+    intervals = configs.Intervals(5, 1 if phase == 'save' else 5, 1 if phase == 'eval' else 5, 1 if phase == 'sample' else 5)
     training = runtime.TrainingRun(
         saved, str(train), str(held), None if resume else model_settings, None, 11, 3,
-        intervals, ('A', 11, 1), resume = resume, max_bytes = 8
+        intervals, SAMPLING._replace(seed = 11, length = 1), resume = resume, max_bytes = 8
     )
     target, name = {
         'update': (training.model, 'train_step'), 'sample': (training, 'report_sample'),
@@ -285,7 +287,7 @@ def test_train_bpb(tmp_path, monkeypatch, model_settings, docs, merges, updates,
 
     training = runtime.TrainingRun(
         path, str(data / '*'), str(held / '*'), model_settings, merges, 11, updates,
-        (updates, 10_000, 10_000, 10_000), ('A', 1, 4), max_bytes = 64
+        configs.Intervals(updates, 10_000, 10_000, 10_000), configs.Sampling('A', 1, 4), max_bytes = 64
     )
 
     calls = []
@@ -313,7 +315,7 @@ def test_loss_report_values(tmp_path, monkeypatch, model_settings, updates, inte
     data = tmp_path / 'train.bin'; data.write_bytes(b'abcdef')
     held = tmp_path / 'held.bin'; held.write_bytes(b'WXYZ')
     run = runtime.TrainingRun(tmp_path / 'model.safetensors', str(data), str(held), model_settings, None,
-                      11, updates, (interval, 100, 100, 100), ('A', 7, 1), max_bytes=4)
+                      11, updates, configs.Intervals(interval, 100, 100, 100), SAMPLING._replace(length = 1), max_bytes=4)
     losses, components = [], []
     original = run.model.train_step
     def capture(inputs, metrics=None):

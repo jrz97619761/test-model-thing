@@ -5,7 +5,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.utils as util
 
-from tmt.model.blocks import BLOCKS, Entry, Block, TMT0Block, FieldNames, Fields, FwdOutput, GradTree, BwdOutput
+from tmt.model.blocks import BLOCKS, Entry, Block, TMT0Block, FieldNames, Fields, FwdOutput, BwdInput, GradTree, BwdOutput
 from tmt.model.model import Model
 from tmt.util.validation import ValidationError
 from tmt.util.configs import Config
@@ -42,7 +42,7 @@ class MatrixCache(Block):
             self.proj(inputs['enc']) + matrix.mean(axis = 0) + self.cache.mean(axis = 0)
         )
 
-        return output, {'matrix': matrix, 'cache': cache}, {}
+        return FwdOutput(output, {'matrix': matrix, 'cache': cache}, {})
 
 class Unfrozen(MatrixCache):
     def __init__(self, config: Config, aux: Config) -> None:
@@ -55,7 +55,7 @@ class Duplicate(MatrixCache):
 
 class NoWeights(Block):
     def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput:
-        return inputs['x'] + mx.tanh(inputs['enc']), {}, {}
+        return FwdOutput(inputs['x'] + mx.tanh(inputs['enc']), {}, {})
 
 @pytest.fixture
 def block_init(monkeypatch, model_init):
@@ -349,7 +349,7 @@ def test_block_invalid_fwd(monkeypatch, fault, model_init):
                 case 'dtype': state['cache'] = state['cache'].astype(mx.float16)
                 case 'output': output = output[None, :]
 
-            return output, state, aux
+            return FwdOutput(output, state, aux)
 
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(Invalid, ''))
     model: Model = model_init({'block': 'invalid'})
@@ -369,7 +369,7 @@ def test_block_invalid_fwd(monkeypatch, fault, model_init):
 ])
 def test_block_invalid_bwd(monkeypatch, fault, message, forbid_call, model_init):
     class Invalid(MatrixCache):
-        def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
             enc, traces = {}, {}
 
             match fault:
@@ -380,7 +380,7 @@ def test_block_invalid_bwd(monkeypatch, fault, message, forbid_call, model_init)
                 case 'encoder': enc = {'encoder': mx.zeros((1, ))}
                 case 'trace': traces = {'history': mx.zeros((2, ))}
 
-            return grads, traces, enc
+            return BwdOutput(grads, traces, enc)
 
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(Invalid, ''))
     model: Model = model_init({'block': 'invalid', 'layers': 2})
@@ -453,19 +453,19 @@ class DenseTMT0Block(Block):
         state = (decay * self.states) + inputs['enc'] + probe
         pred = inputs['x'] + self.silu(self.weights(self.norm(state)))
 
-        return pred, {'states': state}, {'decay': decay}
+        return FwdOutput(pred, {'states': state}, {'decay': decay})
 
-    def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        decay = output[2]['decay']
+    def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        decay = inputs.aux['decay']
 
-        c_range = (mx.arange(self.aux['vocab']) == output[0])[:, None].astype(mx.float32)
+        c_range = (mx.arange(self.aux['vocab']) == inputs.token)[:, None].astype(mx.float32)
         decay_embedtrace = self.embedtrace * decay
 
         embedtrace = decay_embedtrace + c_range
         decaytrace = (decay * self.decaytrace) + (decay * (1.0 - decay) * self.states)
 
         grads['decay'] = probegrad * decaytrace
-        return grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, {'encoder': probegrad * decay_embedtrace}
+        return BwdOutput(grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, {'encoder': probegrad * decay_embedtrace})
 
 def test_tmt0_compact_matches_dense(monkeypatch, model_init):
     monkeypatch.setitem(BLOCKS, 'tmt0dense', Entry(DenseTMT0Block, ''))

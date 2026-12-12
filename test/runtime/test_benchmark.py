@@ -174,8 +174,8 @@ def test_benchmark_real_model(tmp_path, model_init, monkeypatch):
     assert result['bpb']['full']['targets'] == 4
     assert [entry['epoch'] for entry in result['cola']] == [1, 2]
     assert [call[1] for call in calls] == [True, False, True, False]
-    assert [row[0] for row in calls[0][0]] == [b'alpha', b'beta']
-    assert [row[0] for row in calls[1][0]] == [b'gamma', b'delta']
+    assert [sentence for sentence, _ in calls[0][0]] == [b'alpha', b'beta']
+    assert [sentence for sentence, _ in calls[1][0]] == [b'gamma', b'delta']
     assert calls[0][2] != calls[0][3]
     assert all(call[2] == call[3] for call in calls if not call[1])
     for epoch in result['cola']:

@@ -123,6 +123,11 @@ def test_config_rejects_grouped_fields(tmp_path, group, key, value, message):
     with pytest.raises(ValidationError, match = message):
         load_config(path)
 
+@pytest.mark.parametrize('lr', [(1, 2), (1, 2, 0.001, 4)], ids = ['short', 'long'])
+def test_config_rejects_lr_length(lr):
+    with pytest.raises(ValidationError, match = 'should hold lower, upper and rate'):
+        validate_config({**DEFAULT_CONFIG, 'lr': lr})
+
 def test_config_accepts_zero_rate_and_temperature(tmp_path):
     data = group_config(DEFAULT_CONFIG)
     data['hparams']['temp'] = 0.0

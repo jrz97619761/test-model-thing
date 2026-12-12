@@ -11,6 +11,7 @@ from rich.status import Status
 
 import tmt.util.validation as validation
 import tmt.util.files as files
+import tmt.util.configs as configs
 
 CONSOLE = Console(stderr = True)
 
@@ -136,12 +137,12 @@ opt_steps = functools.partial(
 opt_intervals = functools.partial(
     click.option, '--intervals', nargs = 4, type = (int, int, int, int), default = (100, 500, 1000, 500),
     help = 'Intervals for logging, saving, evaluating, and sampling',
-    metavar = 'LOG SAVE EVAL SAMPLE'
+    metavar = 'LOG SAVE EVAL SAMPLE', callback = lambda ctx, param, value: configs.Intervals(*value)
 )
 opt_sample = functools.partial(
     click.option, '--sample', nargs = 3, type = (str, int, int), default = ('The ', 11, 256),
     help = 'Sampling prompt, seed, and length',
-    metavar = 'PROMPT SEED LENGTH'
+    metavar = 'PROMPT SEED LENGTH', callback = lambda ctx, param, value: configs.Sampling(*value)
 )
 
 DATA_ROLES = {
@@ -172,7 +173,7 @@ def opt_data(*roles: str):
 
 # option checks
 
-def check_training(seed: int, intervals: tuple[int, ...], sample: tuple[str, int, int], length: int, steps: int) -> None:
+def check_training(seed: int, intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int) -> None:
     '''Check the training options under their CLI names, before any model or folder exists.'''
 
     validation.seed(seed)

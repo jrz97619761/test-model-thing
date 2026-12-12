@@ -23,7 +23,7 @@ def setup_sweep(tmp_path, model_settings, grid):
 
 def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
     return runtime.sweep(*(str(path) for path in paths), grid, config, output,
-                         name, seed, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
+                         name, seed, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4)
 
 @pytest.mark.parametrize(('grid', 'message'), [
     ([], 'sweep grid should be of type dict'),
@@ -119,7 +119,7 @@ def test_sweep_candidate_tuplifies_list_values(model_settings):
 def test_sweep_candidate_whole_number_temperature_is_float(model_settings):
     config = checkpoint.validate_config(model_settings)
     runtime.validate_grid({'temp': [1]}, config)
-    _, _, candidate = runtime.sweep_candidate(1, 11, ['temp'], (1, ), config)
+    candidate = runtime.sweep_candidate(1, 11, ['temp'], (1, ), config).config
     assert type(candidate['temp']) is float and candidate['temp'] == 1.0
 
 @pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
@@ -131,7 +131,7 @@ def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeyp
         calls.append(candidate)
         if len(calls) == 2:
             raise error('injected failure')
-        return SimpleNamespace(count = lambda: 7), output / 'first.safetensors', {'full': {'bpb': 8.0}}
+        return runtime.SweepRun(SimpleNamespace(count = lambda: 7), output / 'first.safetensors', {'full': {'bpb': 8.0}})
     monkeypatch.setattr(runtime, 'sweep_run', run)
     with pytest.raises(error):
         run_sweep(paths, grid, config, output)

@@ -305,7 +305,7 @@ def test_inspect_checkpoint_and_manifest(workspace, saved_model, run_cli):
     assert code == 0, stderr
     summary = json.loads(stdout)
     assert summary['opt_step'] == 0 and summary['param_count'] > 0
-    assert summary['config'] == group_config(validate_config(load(saved_model)[1]))
+    assert summary['config'] == group_config(validate_config(load(saved_model).config))
     assert summary['run'] is None
     manifest = workspace / 'manifest/model/manifest.json'
     manifest.parent.mkdir(parents = True)

@@ -89,7 +89,7 @@ def train():
 @click.option('--name', type = str, default = 'model', help = 'Model checkpoint name')
 def train_start(
     config: Path, seed: int, data: str, eval_data: str,
-    intervals: tuple[int, ...], sample: tuple[str, int, int],
+    intervals: configs.Intervals, sample: configs.Sampling,
     length: int, steps: int,
     bpe: Path | None, run: str | None, name: str):
     '''Configure and train a new model.'''
@@ -141,7 +141,7 @@ def train_start(
 @setup.opt_steps()
 def train_resume(
     checkpoint: Path, seed: int, data: str, eval_data: str,
-    intervals: tuple[int, ...], sample: tuple[str, int, int], length: int, steps: int
+    intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int
 ):
     '''Resume training a model.'''
 
@@ -215,7 +215,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
 
     with setup.CONSOLE.status('Evaluating model'):
         files.write_json(output, benchmark.bpb_score(
-            checkpoint_tmt.load(checkpoint)[0],
+            checkpoint_tmt.load(checkpoint).model,
             list(checkpoint_tmt.ByteFiles.load(data, length)),
             window
         ))
@@ -241,7 +241,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 
     with setup.CONSOLE.status('Benchmarking model'):
         files.write_json(output, benchmark.benchmark(
-            checkpoint_tmt.load(checkpoint)[0],
+            checkpoint_tmt.load(checkpoint).model,
             data, seed,
             epochs, split
         ))
@@ -269,7 +269,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 
     with setup.CONSOLE.status('Generating output'):
         generated = runtime.generate(
-            checkpoint_tmt.load(checkpoint)[0],
+            checkpoint_tmt.load(checkpoint).model,
             prompt, length, seed, temp
         )
 
@@ -291,7 +291,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 def sweep(
     grid: Path, config: Path, output: Path, seed: int,
     data: str, eval_data: str, dev_data: str,
-    intervals: tuple[int, ...], sample: tuple[str, int, int],
+    intervals: configs.Intervals, sample: configs.Sampling,
     length: int, steps: int, name: str
 ):
     '''Sweep through, train, and compare models of various configurations.'''

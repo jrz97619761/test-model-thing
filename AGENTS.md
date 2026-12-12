@@ -6,6 +6,7 @@ TMT is an experimental MLX language model and CLI. Use [README.md](README.md) fo
 
 - Check `git status --short`, preserve existing work, and keep changes within the task. Preserve the author's voice in the README and vision.
 - Use the implementation and active tests to resolve documentation discrepancies. When changing flags, config fields, or output paths, update the help strings and affected regression tests in the same change.
+- Register a new block or loss in `BLOCKS` or `LOSSES` in `src/tmt/model/blocks.py` as `Entry(cls, desc)`. `tmt train list` prints the description, and the README tells humans the same.
 - Use a fresh temporary workspace and small synthetic inputs for smoke checks. Record the seed, config, data selection, and byte budget when comparing experiment results.
 
 ## Contracts to preserve

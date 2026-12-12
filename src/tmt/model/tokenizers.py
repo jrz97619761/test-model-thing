@@ -39,8 +39,9 @@ class BPE(Tokenizer):
                 validation.require(0 <= token < self.size, f'bpe merge must be pair of two existing non-stop tokens, not {token}')
                 validation.require(tuple(pair) not in self.ranks, f'bpe pair {tuple(pair)} is duplicated')
 
+            first, second = pair
             self.ranks[tuple(pair)] = self.size
-            self.vocab.append(self.vocab[pair[0]] + self.vocab[pair[1]])
+            self.vocab.append(self.vocab[first] + self.vocab[second])
 
     def encode(self, data: bytes) -> list[int]: return BPE.merge(data, self.ranks)
 
@@ -123,8 +124,9 @@ class BPEConverter:
 
             validation.require(''.join(pair) not in ids, f'byte pair {tuple(pair)} is duplicated')
 
-            ids[''.join(pair)] = 257 + len(merges)
-            merges.append((ids[pair[0]], ids[pair[1]]))
+            first, second = pair
+            ids[first + second] = 257 + len(merges)
+            merges.append((ids[first], ids[second]))
 
         return merges
 

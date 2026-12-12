@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import tmt.util.validation as validation
 
-from typing import Any
+from typing import Any, NamedTuple
 
 type ConfigValue = int | float | bool | str | tuple[ConfigValue, ...]
 type Config = dict[str, ConfigValue]
@@ -11,6 +11,21 @@ type GroupedConfig = dict[str, ConfigValue | dict[str, ConfigValue]]
 type Grid = dict[str, list[ConfigValue]]
 
 VERSION = 2
+
+class Intervals(NamedTuple):
+    '''Training steps between each log, save, eval and sample.'''
+
+    log: int
+    save: int
+    eval: int
+    sample: int
+
+class Sampling(NamedTuple):
+    '''Prompt, seed and length of the samples taken during training.'''
+
+    prompt: str
+    seed: int
+    length: int
 
 DEFAULT_CONFIG: Config = {
     'dim': 512,
@@ -46,6 +61,8 @@ def normalize(key: str, value: Any) -> ConfigValue:
     return value
 
 def group_config(config: Config) -> GroupedConfig:
+    lower, upper, rate = config['lr']
+
     return {
         'core': {
             'modules': {
@@ -60,9 +77,9 @@ def group_config(config: Config) -> GroupedConfig:
         },
         'hparams': {
             'opt': {
-                'lower': config['lr'][0],
-                'upper': config['lr'][1],
-                'rate': config['lr'][2]
+                'lower': lower,
+                'upper': upper,
+                'rate': rate
             },
             'temp': config['temp']
         },

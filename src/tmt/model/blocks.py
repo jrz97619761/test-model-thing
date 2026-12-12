@@ -18,8 +18,22 @@ type GradTree = dict[str, GradValue]
 type FieldNames = tuple[str, ...]
 type Fields = dict[str, mx.array | None]
 
-type FwdOutput = tuple[mx.array, Fields, Fields]
-type BwdOutput = tuple[GradTree, Fields, Fields]
+class FwdOutput(NamedTuple):
+    x: mx.array
+    states: Fields
+    aux: Fields
+
+class BwdInput(NamedTuple):
+    '''What grads() gets for one block: the step's input token, and the states and aux that block's forward returned.'''
+
+    token: mx.array
+    states: Fields
+    aux: Fields
+
+class BwdOutput(NamedTuple):
+    grads: GradTree
+    traces: Fields
+    aux: Fields
 
 type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
 
@@ -53,10 +67,10 @@ class Block(nn.Module):
 
     def features(self, x: mx.array) -> mx.array: return x
 
-    def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput: return inputs['x'], {}, {}
+    def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput: return FwdOutput(inputs['x'], {}, {})
 
-    def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        return grads, {}, {}
+    def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        return BwdOutput(grads, {}, {})
 
     def validate_runtime(self, fields: Fields) -> None: return None
 
@@ -196,11 +210,11 @@ class TMT0Block(Block):
         state = (decay * self.states) + inputs['enc'] + probe
         pred = inputs['x'] + self.silu(self.weights(self.norm(state)))
 
-        return pred, {'states': state}, {'decay': decay}
+        return FwdOutput(pred, {'states': state}, {'decay': decay})
 
-    def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        token = int(output[0].item())   # output[0] is the input token array built from a Python int: no GPU wait
-        decay = output[2]['decay']
+    def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        token = int(inputs.token.item())   # the token array is built from a Python int: no GPU wait
+        decay = inputs.aux['decay']
 
         decayed = self.embedrows * decay
         enc_rows = probegrad * decayed
@@ -217,7 +231,7 @@ class TMT0Block(Block):
         grads['decay'] = probegrad * decaytrace
 
         self._pending = token
-        return (
+        return BwdOutput(
             grads,
             {'decaytrace': decaytrace, 'embedids': ids, 'embedrows': rows},
             {'encoder_ids': self.embedids, 'encoder_rows': enc_rows}

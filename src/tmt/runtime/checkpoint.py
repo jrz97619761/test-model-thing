@@ -7,7 +7,7 @@ import random
 import stat
 import tempfile
 
-from typing import Any, Generator, Iterator, Literal
+from typing import Any, Generator, Iterator, Literal, NamedTuple
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -55,10 +55,13 @@ def validate_config(config: configs.Config) -> configs.Config:
     for key in ('dim', 'layers', 'spread'): validation.positive(config[key], f'config key \'{key}\'')
     validation.positive(config['temp'], 'config key \'temp\'', strict = False)
 
+    validation.require(len(config['lr']) == 3, 'config key \'lr\' should hold lower, upper and rate')
     for value in config['lr']: validation.positive(value, 'config learning rate key', strict = False)
-    validation.require(config['lr'][1] > config['lr'][0], 'invalid learning rate bounds')
 
-    for value, name in zip((config['temp'], config['lr'][2]), ('temp', 'lr rate')): validation.finite(value, name)
+    lower, upper, rate = config['lr']
+    validation.require(upper > lower, 'invalid learning rate bounds')
+
+    for value, name in zip((config['temp'], rate), ('temp', 'lr rate')): validation.finite(value, name)
 
     return config
 
@@ -169,7 +172,11 @@ def save(path: validation.FilePath, m: model.Model, config: configs.Config, merg
     finally:
         temp.unlink(missing_ok = True)
 
-def load(path: validation.FilePath) -> tuple[model.Model, configs.Config]:
+class Loaded(NamedTuple):
+    model: model.Model
+    config: configs.Config
+
+def load(path: validation.FilePath) -> Loaded:
     import mlx.core as mx
 
     config, merges = validate_headers(path)
@@ -210,7 +217,7 @@ def load(path: validation.FilePath) -> tuple[model.Model, configs.Config]:
         m.optimizer.compiled = None
 
         m.optimizer.evaluate(m)
-        return m, config
+        return Loaded(m, config)
 
 # byte data handling
 
