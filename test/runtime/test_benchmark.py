@@ -174,8 +174,8 @@ def test_benchmark_real_model(tmp_path, model_init, monkeypatch):
     assert result['bpb']['full']['targets'] == 4
     assert [entry['epoch'] for entry in result['cola']] == [1, 2]
     assert [call[1] for call in calls] == [True, False, True, False]
-    assert [row[0] for row in calls[0][0]] == [b'alpha', b'beta']
-    assert [row[0] for row in calls[1][0]] == [b'gamma', b'delta']
+    assert [sentence for sentence, _ in calls[0][0]] == [b'alpha', b'beta']
+    assert [sentence for sentence, _ in calls[1][0]] == [b'gamma', b'delta']
     assert calls[0][2] != calls[0][3]
     assert all(call[2] == call[3] for call in calls if not call[1])
     for epoch in result['cola']:
@@ -207,13 +207,14 @@ def test_cola_preserves_sentence_bytes(tmp_path):
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t   \n', 'row 4 has empty sentence'),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t2\tx\tthree\n', "row 4 has invalid label '2'"),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\tno\tx\tthree\n', "row 4 has invalid label 'no'"),
-], ids=['empty', 'blank-lines', 'one-row', 'three-fields', 'embedded-tab', 'trailing-tab', 'leading-tab', 'empty-sentence', 'blank-sentence', 'label-2', 'label-text'])
+    ('src\t1\tx\tcafé\nsrc\t0\tx\ttwo\n'.encode('latin-1'), "cola\\.tsv' is not valid UTF-8"),
+], ids=['empty', 'blank-lines', 'one-row', 'three-fields', 'embedded-tab', 'trailing-tab', 'leading-tab', 'empty-sentence', 'blank-sentence', 'label-2', 'label-text', 'latin-1'])
 def test_cola_rejects_malformed_rows(tmp_path, text, message):
     from tmt.runtime.benchmark import cola_load
     from tmt.util.validation import ValidationError
 
     data = tmp_path / 'cola.tsv'
-    data.write_text(text)
+    data.write_bytes(text if isinstance(text, bytes) else text.encode('utf-8'))
     with pytest.raises(ValidationError, match=message):
         cola_load(data)
 

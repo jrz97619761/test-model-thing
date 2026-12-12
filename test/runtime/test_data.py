@@ -14,12 +14,21 @@ def test_byte_files_order_and_shared_budget(tmp_path):
     files = ByteFiles(pattern)
 
     assert [Path(path).name for path in files.paths] == ['a', 'b', 'c', 'd', 'directory']
-    assert files.filenames() == [str((tmp_path / name).resolve()) for name in ('a', 'b', 'c', 'd', 'directory')]
+    assert files.filenames() == [str((tmp_path / name).resolve()) for name in ('a', 'b', 'c', 'd')]
     assert list(files.get()) == [b'abcd', b'efgh']
     assert list(files.get(6)) == [b'abcd', b'ef']
     assert list(ByteFiles.load(pattern, 1)) == [b'a']
     assert list(files.get(0)) == []
-    assert files.validate(1) is files
+    assert files.validate(2) is files
+
+def test_byte_files_budget_needs_a_byte_pair(tmp_path):
+    (tmp_path / 'doc').write_bytes(b'abcd')
+    pattern = str(tmp_path / 'doc')
+    files = ByteFiles(pattern)
+    with pytest.raises(ValidationError, match = 'at least 1 byte pair$'):
+        files.validate(1)
+    with pytest.raises(ValidationError) as error: files.validate(1, 'eval')
+    assert str(error.value) == f'byte documents require at least 1 byte pair (eval glob {pattern!r}, byte budget 1)'
 
 def test_byte_files_empty_selection_and_unmatched(tmp_path):
     (tmp_path / 'empty').write_bytes(b'')
