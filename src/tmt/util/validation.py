@@ -69,6 +69,14 @@ def seed(value: Any, name: str = 'seed') -> None:
     instance(value, int, name)
     require(0 <= value < 2 ** 64, f'number \'{name}\' should be between 0 and {2 ** 64 - 1} (aka 2 ** 64 - 1)')
 
+# text
+
+def utf8(text: Any, name: str) -> bytes:
+    '''Encode text as UTF-8, rejecting strings that hold lone surrogates.'''
+
+    instance(text, str, name)
+    with trycatch(UnicodeEncodeError, f'\'{name}\' is not valid UTF-8'): return text.encode('utf-8')
+
 # lists and dicts
 
 def tuplify(obj: list[Any] | dict[str, Any] | Any) -> tuple[Any, ...] | dict[str, Any]:
@@ -104,20 +112,27 @@ def key_exists(key: Any, map: Any) -> None:
 
     require(key in map, f'unknown key \'{key}\', valid keys: {format_iterable(sorted(map))}')
 
-def key_difference(actual: Any, expected: Any, name: str, strict = True, banned: Any = []) -> None:
+def key_difference(actual: Any, expected: Any, name: str, missing = True, extra = True, banned: Any = []) -> None:
     mapping(actual)
     iterable(expected)
     iterable(banned)
 
-    missing = sorted(set(expected) - set(actual))
-    require(not missing, f'mapping \'{name}\' has missing keys: {format_iterable(missing)}')
+    if missing:
+        absent = sorted(set(expected) - set(actual))
+        require(not absent, f'mapping \'{name}\' has missing keys: {format_iterable(absent)}')
 
     allowed = sorted(set(actual) - set(banned))
     require(allowed == sorted(set(actual)), f'mapping \'{name}\' includes some of the following banned keys: {format_iterable(banned)}')
 
-    if strict:
-        extra = sorted(set(actual) - set(expected))
-        require(not extra, f'mapping \'{name}\' has extra keys: {format_iterable(extra)}')
+    if extra:
+        unknown = sorted(set(actual) - set(expected))
+        require(not unknown, f'mapping \'{name}\' has extra keys: {format_iterable(unknown)}')
+
+def keys(actual: Any, required: Any, optional: Any, name: str, banned: Any = []) -> None:
+    '''Require every required key, and allow only required and optional keys.'''
+
+    key_difference(actual, required, name, extra = False, banned = banned)
+    key_difference(actual, [*required, *optional], name, missing = False)
 
 # mlx arrays
 
@@ -162,3 +177,23 @@ def file_parent(path: Any) -> None:
 
     parent = Path(path).parent
     require(parent.is_dir(), f'parent folder \'{parent}\' of file does not exist')
+
+def file_output(output: Any, source: Any) -> None:
+    '''Require an output path whose folder exists and that isn't the source file, which writing would replace.'''
+
+    file_parent(output)
+
+    output = Path(output)
+    require(not (output.exists() and output.samefile(source)), f'output {str(output)!r} is the checkpoint')
+
+def globs(**patterns: str) -> None:
+    '''Require each data glob to match a non-empty file. A recursive glob also matches its folders, which hold no data.'''
+
+    import glob
+    import os.path
+
+    for role, pattern in patterns.items():
+        matched = [path for path in glob.iglob(pattern, recursive = True) if os.path.isfile(path)]
+
+        require(matched, f'no files matched {role} glob {pattern!r}')
+        require(any(os.path.getsize(path) for path in matched), f'{role} glob {pattern!r} matched only empty files')

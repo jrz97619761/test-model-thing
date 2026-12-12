@@ -1,6 +1,6 @@
 import pytest
 
-from tmt.util.files import read_json
+from tmt.util.files import read_json, read_text, write_text
 from tmt.util.validation import ValidationError
 
 def test_read_json_decodes_utf8(tmp_path):
@@ -30,3 +30,12 @@ def test_read_json_rejects_nested(tmp_path, monkeypatch):
     path.write_bytes(b'[[]]')
     with pytest.raises(ValidationError, match = 'RecursionError.*invalid json in path .*data\\.json'):
         read_json(path)
+
+def test_text_round_trip(tmp_path):
+    path = tmp_path / 'note.txt'
+    write_text(path, 'café\n')
+    assert read_text(path) == 'café\n'
+    with pytest.raises(FileExistsError): write_text(path, 'x', exclusive = True)
+
+    path.write_bytes('café'.encode('latin-1'))
+    with pytest.raises(ValidationError, match = 'UnicodeDecodeError.*not valid UTF-8 text'): read_text(path)

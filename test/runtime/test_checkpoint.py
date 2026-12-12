@@ -52,14 +52,14 @@ def test_config_save_load(tmp_path, custom):
 @pytest.mark.parametrize(('contents', 'message'), [
     ('{', 'invalid json in path'),
     ('[]', 'config json'),
-    ('{"core": {}}', 'grouped config.*has missing keys.*hparams'),
-    ({'core': {}}, 'grouped config -> core.*has missing keys'),
-    ({'hparams': {'opt': {}}}, 'grouped config -> hparams.*has missing keys.*temp'),
+    ('{"core": {}}', "'config' has missing keys.*hparams"),
+    ({'core': {}}, "'config\\.core' has missing keys"),
+    ({'hparams': {'opt': {}}}, "'config\\.hparams' has missing keys.*temp"),
     ({'core': []}, 'mapping should be of type'),
-    ({'custom': [1]}, 'grouped config -> custom should be of type dict'),
-    ({'custom': 'dim'}, 'grouped config -> custom should be of type dict'),
-    ({'custom': None}, 'grouped config -> custom should be of type dict'),
-    ({'custon': {'probe': 1}}, "mapping 'grouped config' has extra keys: 'custon'"),
+    ({'custom': [1]}, 'config\\.custom should be of type dict'),
+    ({'custom': 'dim'}, 'config\\.custom should be of type dict'),
+    ({'custom': None}, 'config\\.custom should be of type dict'),
+    ({'custon': {'probe': 1}}, "'config' has extra keys: 'custon'"),
 ], ids = [
     'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping',
     'custom-list', 'custom-string', 'custom-null', 'extra-top'

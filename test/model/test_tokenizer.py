@@ -3,7 +3,7 @@ import pytest
 
 import base64
 
-from tmt.model.tokenizers import BPE, BPEConverter
+from tmt.model.tokenizers import BPE, BPEConverter, validate_merges
 from tmt.util.validation import ValidationError
 
 @pytest.mark.parametrize(('merges', 'examples'), [
@@ -36,6 +36,9 @@ def test_token_merge(merges, examples):
 ])
 def test_token_invalid_merge(value):
     with pytest.raises(ValidationError, match = 'bpe'): BPE(BPEConverter.tmt(value))
+
+def test_validate_merges_rejects_empty():
+    with pytest.raises(ValidationError, match = 'gave no merges'): validate_merges([], 'tok.json')
 
 def test_token_hf_converter():
     source = {'model': {'type': 'BPE', 'merges': ['a b', ['Ġ', 'ab']]}}

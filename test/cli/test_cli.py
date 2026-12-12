@@ -61,7 +61,7 @@ def test_init_wipe_skips_symlinked_folder(tmp_path, run_cli):
 
     code, _, stderr = run_cli('init', 'ws', '--wipe', input = 'y\n' * 7)
     assert code == 0, stderr
-    assert f'Not wiping {(tmp_path / "ws").resolve() / "runs"}: it is a symlink.' in stderr
+    assert f'Symlink {(tmp_path / "ws").resolve() / "runs"} detected' in stderr
     assert 'Wipe directory' not in stderr
     assert link.is_symlink() and link.resolve() == outside.resolve()
     assert (outside / 'kept.bin').read_bytes() == b'kept'
@@ -107,7 +107,7 @@ def test_tokenizer_convert_and_overwrite_prompt(tmp_path, run_cli, format):
     ('huggingface', b'{"model": {"type": "WordPiece", "merges": ["a b"]}}', 'type BPE'),
     ('huggingface', b'{"model": {"type": "BPE", "merges": []}}', 'no merges'),
     ('tiktoken', b'not valid ranks', 'invalid tiktoken'),
-    ('tiktoken', b'\xff\xfe 0\n', "'bad' is not UTF-8"),
+    ('tiktoken', b'\xff\xfe 0\n', "'bad' is not valid UTF-8"),
 ], ids = ['wordpiece', 'empty', 'ranks', 'binary'])
 def test_tokenizer_convert_rejects_invalid_source(tmp_path, run_cli, format, contents, fragment):
     (tmp_path / 'bad').write_bytes(contents)

@@ -51,7 +51,7 @@ def test_generation_and_sample_limits(length, generate_tokens, sample_tokens, ex
 
 @pytest.mark.parametrize(('prompt', 'steps', 'seed', 'temp', 'message'), [
     ('', 1, 11, 0.75, 'prompt'),
-    ('\udcff', 1, 11, 0.75, 'prompt is not valid utf-8'),
+    ('\udcff', 1, 11, 0.75, "'prompt' is not valid UTF-8"),
     ('a', -1, 11, 0.75, 'length'),
     ('a', 1, -1, 0.75, 'seed'),
     ('a', 1, 2 ** 64, 0.75, 'seed'),

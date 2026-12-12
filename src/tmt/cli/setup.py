@@ -6,7 +6,11 @@ from typing import Generator
 
 import rich_click as click
 from rich.console import Console
+from rich.markup import escape
 from rich.status import Status
+
+import tmt.util.validation as validation
+import tmt.util.files as files
 
 CONSOLE = Console(stderr = True)
 
@@ -166,6 +170,39 @@ def opt_data(*roles: str):
 
     return decorate
 
+# option checks
+
+def check_training(seed: int, intervals: tuple[int, ...], sample: tuple[str, int, int], length: int, steps: int) -> None:
+    '''Check the training options under their CLI names, before any model or folder exists.'''
+
+    validation.seed(seed)
+    validation.positive(steps, '--steps')
+    validation.positive(length, '--length')
+
+    for part, value in zip(('LOG', 'SAVE', 'EVAL', 'SAMPLE'), intervals): validation.positive(value, f'--intervals {part}')
+
+    prompt, sample_seed, sample_length = sample
+    validation.require(prompt, '\'--sample PROMPT\' cannot be empty')
+    validation.utf8(prompt, '--sample PROMPT')
+    validation.seed(sample_seed, '--sample SEED')
+    validation.positive(sample_length, '--sample LENGTH')
+
+def check_eval(length: int, window: tuple[int, ...]) -> None:
+    validation.positive(length, '--length')
+    for value in window: validation.positive(value, '--window')
+
+def check_bench(seed: int, epochs: int, split: float) -> None:
+    validation.seed(seed)
+    validation.positive(epochs, '--epochs')
+    validation.require(0 <= split <= 1, '\'--split\' must be between 0 and 1')
+
+def check_generate(prompt: str, seed: int, length: int, temp: float) -> None:
+    validation.seed(seed)
+    validation.require(prompt, '\'PROMPT\' cannot be empty')
+    validation.utf8(prompt, 'PROMPT')
+    validation.require(length >= 0, '\'--length\' cannot be negative')
+    validation.finite(temp, '--temp')
+
 # cli handling
 
 @contextmanager
@@ -180,8 +217,17 @@ def can_write(path: Path, status: Status) -> bool:
 
     if not path.exists(): return True
 
-    from rich.markup import escape
     from rich.prompt import Confirm
 
     prompt = f'{'Wipe directory' if path.is_dir() else 'Overwrite file'} [bold]{escape(str(path))}[/bold]?'
     with pause_status(status): return Confirm.ask(prompt, console = CONSOLE, default = False)
+
+def wipe(folder: Path, status: Status) -> None:
+    '''Ask before deleting the files in a folder. A symlinked folder points outside the workspace, so it is left as is.'''
+
+    if folder.is_symlink(): CONSOLE.print(f'[yellow]Symlink {escape(str(folder))} detected, leaving as is.[/yellow]', soft_wrap = True)
+    elif can_write(folder, status): files.wipe(folder)
+
+def print_done(message: str, path: Path) -> None:
+    # a path can hold text that reads as markup, like "[draft]"; soft wrap keeps it on one line in logs
+    CONSOLE.print(f'[green]{message} Path: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)

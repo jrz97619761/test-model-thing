@@ -79,6 +79,10 @@ class BPE(Tokenizer):
 
         return [token for token, kept in zip(tokens, alive) if kept]
 
+def validate_merges(merges: Merges, source: validation.FilePath) -> None:
+    validation.require(merges, f'{str(source)!r} gave no merges, is the tokenizer file empty or invalid?')
+    BPE(merges)
+
 class BPEConverter:
     @staticmethod
     def tmt(config: Any) -> Merges:
@@ -91,7 +95,7 @@ class BPEConverter:
     @staticmethod
     def huggingface(config: Any) -> Merges:
         validation.instance(config, dict, 'hf tokenizer')
-        validation.key_difference(config, ['model'], 'hf tokenizer', strict = False, banned = ['normalizer', 'pre_tokenizer', 'added_tokens'])
+        validation.key_difference(config, ['model'], 'hf tokenizer', extra = False, banned = ['normalizer', 'pre_tokenizer', 'added_tokens'])
 
         validation.instance(config.get('model'), dict, 'hf tokenizer model')
         validation.instance(config['model'].get('merges'), list, 'hf tokenizer merges list')

@@ -70,20 +70,17 @@ def group_config(config: Config) -> GroupedConfig:
     }
 
 def ungroup_config(config: GroupedConfig) -> Config:
-    validation.key_difference(config, ['core', 'hparams'], 'grouped config', strict = False)
-
     # custom is the only optional section, so any other top-level key is a typo that would be ignored
-    extra = sorted(set(config) - {'core', 'hparams', 'custom'})
-    validation.require(not extra, f'mapping \'grouped config\' has extra keys: {validation.format_iterable(extra)}')
+    validation.keys(config, ['core', 'hparams'], ['custom'], 'config')
 
-    validation.key_difference(config['core'], ['modules', 'dimensions'], 'grouped config -> core')
-    validation.key_difference(config['core']['modules'], ['block', 'loss'], 'grouped config -> core -> modules')
-    validation.key_difference(config['core']['dimensions'], ['dim', 'layers', 'spread'], 'grouped config -> core -> dimensions')
+    validation.key_difference(config['core'], ['modules', 'dimensions'], 'config.core')
+    validation.key_difference(config['core']['modules'], ['block', 'loss'], 'config.core.modules')
+    validation.key_difference(config['core']['dimensions'], ['dim', 'layers', 'spread'], 'config.core.dimensions')
 
-    validation.key_difference(config['hparams'], ['opt', 'temp'], 'grouped config -> hparams')
-    validation.key_difference(config['hparams']['opt'], ['lower', 'upper', 'rate'], 'grouped config -> hparams -> opt')
+    validation.key_difference(config['hparams'], ['opt', 'temp'], 'config.hparams')
+    validation.key_difference(config['hparams']['opt'], ['lower', 'upper', 'rate'], 'config.hparams.opt')
 
-    validation.instance(config.get('custom', {}), dict, 'grouped config -> custom')
+    validation.instance(config.get('custom', {}), dict, 'config.custom')
 
     flattened = {}
 

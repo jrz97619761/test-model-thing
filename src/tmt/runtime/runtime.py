@@ -29,7 +29,7 @@ def sample(model: model.Model, prompt: str, steps: int, seed: int):
 
     try:
         model.reset()
-        for token in model.tokenizer.encode(prompt.encode('utf-8')):
+        for token in model.tokenizer.encode(validation.utf8(prompt, 'sample prompt')):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
         key = mx.random.key(seed)
@@ -56,7 +56,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     validation.finite(temp, 'temperature')
 
     validation.require(prompt, 'prompt cannot be empty')
-    with validation.trycatch(UnicodeEncodeError, 'prompt is not valid utf-8'): prompt.encode('utf-8')
+    data = validation.utf8(prompt, 'prompt')
     validation.require(steps >= 0, 'cannot have negative generation length')
 
     model.reset()
@@ -66,7 +66,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     with checkpoint.preserve_seed():
         mx.random.seed(seed)
 
-        for token in model.tokenizer.encode(prompt.encode('utf-8')):
+        for token in model.tokenizer.encode(data):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
         for _ in range(steps):
@@ -221,7 +221,7 @@ class TrainingRun:
         validation.seed(seed)
         validation.seed(sampling[1])
         validation.require(sampling[0], 'sample prompt is empty')
-        with validation.trycatch(UnicodeEncodeError, 'sample prompt is not valid utf-8'): sampling[0].encode('utf-8')
+        validation.utf8(sampling[0], 'sample prompt')
 
         for name, value in zip(
             ('updates', 'sample_length', 'log_interval', 'save_interval', 'eval_interval', 'sample_interval'),
@@ -448,8 +448,8 @@ def inspect(path: validation.FilePath) -> dict[str, Any]:
     manifest = Path(path).parent / 'manifest' / Path(path).name.removesuffix('.safetensors') / 'manifest.json'
     if manifest.is_file():
         data = files.read_json(manifest)
-        validation.instance(data, dict, 'run manifest')
-        for key in ('run', 'training', 'progress'): validation.instance(data.get(key), dict, f'run manifest -> {key}')
+        validation.instance(data, dict, 'manifest')
+        for key in ('run', 'training', 'progress'): validation.instance(data.get(key), dict, f'manifest.{key}')
 
         summary['run'] = {
             'status': data['run'].get('status'),

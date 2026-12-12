@@ -5,6 +5,7 @@ import mlx.nn as nn
 import mlx.optimizers as opt
 
 import tmt.util.validation as validation
+import tmt.util.files as files
 import tmt.util.configs as configs
 
 import tmt.runtime.checkpoint as checkpoint
@@ -35,19 +36,18 @@ class CoLAHead(nn.Module):
 def cola_load(path: validation.FilePath) -> CoLAData:
     data = []
 
-    with open(path, encoding = 'utf-8') as file:
-        with validation.trycatch(UnicodeDecodeError, f'CoLA file \'{path}\' is not valid utf-8', True):
-            for row, line in enumerate(file, start = 1):
-                if not line.strip(): continue
-                split = line.rstrip('\r\n').split('\t')
+    # reading in text mode turns \r\n and \r into \n, so splitting on \n keeps the file's own rows
+    for row, line in enumerate(files.read_text(path).split('\n'), start = 1):
+        if not line.strip(): continue
+        split = line.split('\t')
 
-                validation.require(len(split) == 4, f'CoLA row {row} has {len(split)} columns, expected 4')
-                with validation.trycatch(ValueError, f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1'):
-                    label = int(split[1])
-                validation.require(label in (0, 1), f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1')
-                validation.require(split[3].strip(), f'CoLA row {row} has empty sentence')
+        validation.require(len(split) == 4, f'CoLA row {row} has {len(split)} columns, expected 4')
+        with validation.trycatch(ValueError, f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1'):
+            label = int(split[1])
+        validation.require(label in (0, 1), f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1')
+        validation.require(split[3].strip(), f'CoLA row {row} has empty sentence')
 
-                data.append((split[3].encode('utf-8'), label))
+        data.append((validation.utf8(split[3], f'CoLA row {row} sentence'), label))
 
     validation.require(len(data) >= 2, 'CoLA data must contain at least two valid 4-column rows')
     return data

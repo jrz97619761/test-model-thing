@@ -207,7 +207,7 @@ def test_cola_preserves_sentence_bytes(tmp_path):
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t   \n', 'row 4 has empty sentence'),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t2\tx\tthree\n', "row 4 has invalid label '2'"),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\tno\tx\tthree\n', "row 4 has invalid label 'no'"),
-    ('src\t1\tx\tcafé\nsrc\t0\tx\ttwo\n'.encode('latin-1'), "cola\\.tsv' is not valid utf-8"),
+    ('src\t1\tx\tcafé\nsrc\t0\tx\ttwo\n'.encode('latin-1'), "cola\\.tsv' is not valid UTF-8"),
 ], ids=['empty', 'blank-lines', 'one-row', 'three-fields', 'embedded-tab', 'trailing-tab', 'leading-tab', 'empty-sentence', 'blank-sentence', 'label-2', 'label-text', 'latin-1'])
 def test_cola_rejects_malformed_rows(tmp_path, text, message):
     from tmt.runtime.benchmark import cola_load

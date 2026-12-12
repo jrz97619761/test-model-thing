@@ -10,56 +10,6 @@ import tmt.model.tokenizers as tokenizers
 from pathlib import Path
 from rich.status import Status
 
-# checks
-
-def check_training(seed: int, intervals: tuple[int, ...], sample: tuple[str, int, int], length: int, steps: int) -> None:
-    '''Check the training options under their CLI names, before any model or folder exists.'''
-
-    validation.seed(seed)
-    validation.positive(steps, '--steps')
-    validation.positive(length, '--length')
-
-    for part, value in zip(('LOG', 'SAVE', 'EVAL', 'SAMPLE'), intervals): validation.positive(value, f'--intervals {part}')
-
-    prompt, sample_seed, sample_length = sample
-    validation.require(prompt, '\'--sample PROMPT\' cannot be empty')
-    validation.seed(sample_seed, '--sample SEED')
-    validation.positive(sample_length, '--sample LENGTH')
-
-def check_globs(**globs: str) -> None:
-    '''Require each data glob to match a file. A recursive glob also matches its folders, which hold no data.'''
-
-    import glob
-    import os.path
-
-    for role, pattern in globs.items():
-        matched = [path for path in glob.iglob(pattern, recursive = True) if os.path.isfile(path)]
-
-        validation.require(matched, f'no files matched {role} glob {pattern!r}')
-        validation.require(
-            any(os.path.getsize(path) for path in matched),
-            f'{role} glob {pattern!r} matched only empty files'
-        )
-
-def check_output(output: Path, checkpoint: Path) -> None:
-    '''Require an output path whose folder exists and that isn't the checkpoint, which writing would replace.'''
-
-    validation.file_parent(output)
-    validation.require(
-        not (output.exists() and output.samefile(checkpoint)),
-        f'output {str(output)!r} is the checkpoint'
-    )
-
-def check_merges(merges: list, path: Path) -> None:
-    validation.require(merges, f'{str(path)!r} gave no merges, is the tokenizer file empty or invalid?')
-    tokenizers.BPE(merges)
-
-def print_done(message: str, path: Path) -> None:
-    from rich.markup import escape
-
-    # a path can hold text that reads as markup, like "[draft]"; soft wrap keeps it on one line in logs
-    setup.CONSOLE.print(f'[green]{message} Path: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)
-
 # commands
 
 @click.command()
@@ -74,18 +24,11 @@ def init(path: Path, wipe: bool):
     With --wipe, asks before deleting the files in each existing runs and data folder.
     '''
 
-    from rich.markup import escape
-
     workspace = path.resolve()
     workspace.mkdir(parents = True, exist_ok = True)
 
     def make_folder(folder: Path, status: Status) -> None:
-        # a symlinked folder points outside the workspace, so --wipe neither deletes through it nor removes the link
-        if wipe and folder.is_symlink():
-            setup.CONSOLE.print(f'[yellow]Not wiping {escape(str(folder))}: it is a symlink.[/yellow]', soft_wrap = True)
-
-        elif wipe and setup.can_write(folder, status): files.wipe(folder)
-
+        if wipe: setup.wipe(folder, status)
         folder.mkdir(parents = True, exist_ok = True)
 
     with setup.CONSOLE.status('Setting up workspace...') as status:
@@ -97,7 +40,7 @@ def init(path: Path, wipe: bool):
     with setup.CONSOLE.status('Fetching datasets...') as status:
         for folder in ('train', 'eval', 'dev', 'cola'): make_folder(workspace / 'data' / folder, status)
 
-    print_done('Workspace initialized.', path)
+    setup.print_done('Workspace initialized.', path)
 
 @click.group()
 def tokenizer():
@@ -118,18 +61,15 @@ def tokenizer_convert(format: str, input: Path, output: Path):
         match format:
             case 'huggingface': merges = tokenizers.BPEConverter.huggingface(files.read_json(input))
             case 'tiktoken':
-                with validation.trycatch(UnicodeDecodeError, f'tiktoken rank file {str(input)!r} is not UTF-8 text'):
-                    ranks = input.read_text(encoding = 'utf-8')
-
-                merges = tokenizers.BPEConverter.tiktoken(ranks)
+                merges = tokenizers.BPEConverter.tiktoken(files.read_text(input))
 
     with setup.CONSOLE.status('Writing converted JSON to file') as status:
-        check_merges(merges, input)
+        tokenizers.validate_merges(merges, input)
         if not setup.can_write(output, status): raise click.Abort()
 
         files.write_json(output, {'merges': merges})
 
-    print_done('Tokenizer converted.', output)
+    setup.print_done('Tokenizer converted.', output)
 
 @click.group()
 def train():
@@ -160,8 +100,8 @@ def train_start(
     if run is not None: validation.file_name(run)
     validation.file_name(name)
 
-    check_training(seed, intervals, sample, length, steps)
-    check_globs(train = data, eval = eval_data)
+    setup.check_training(seed, intervals, sample, length, steps)
+    validation.globs(train = data, eval = eval_data)
 
     with setup.CONSOLE.status('Loading model config'):
         loaded_config = checkpoint_tmt.load_config(config)
@@ -172,7 +112,7 @@ def train_start(
             validation.instance(loaded_bpe, dict, f'BPE tokenizer {str(bpe)!r}')
 
             merges = tokenizers.BPEConverter.tmt(loaded_bpe)
-            check_merges(merges, bpe)
+            tokenizers.validate_merges(merges, bpe)
 
     file = run or files.stamp('file')
     checkpoint_path = Path('runs') / file / (name + '.safetensors')
@@ -189,7 +129,7 @@ def train_start(
             resume = False, max_bytes = length
         ).run()
 
-    print_done(f'Training for {steps} steps complete.', checkpoint_path)
+    setup.print_done(f'Training for {steps} steps complete.', checkpoint_path)
 
 @train.command('resume')
 @setup.arg_path(folder = False, exists = True, writable = True)('checkpoint', help = 'Model checkpoint path')
@@ -207,8 +147,8 @@ def train_resume(
 
     import tmt.runtime.runtime as runtime
 
-    check_training(seed, intervals, sample, length, steps)
-    check_globs(train = data, eval = eval_data)
+    setup.check_training(seed, intervals, sample, length, steps)
+    validation.globs(train = data, eval = eval_data)
 
     with setup.CONSOLE.status('Training model'):
         runtime.TrainingRun(
@@ -217,7 +157,7 @@ def train_resume(
             resume = True, max_bytes = length
         ).run()
 
-    print_done(f'Training for {steps} steps complete.', checkpoint)
+    setup.print_done(f'Training for {steps} steps complete.', checkpoint)
 
 @train.command('inspect')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -268,11 +208,9 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
     import tmt.runtime.benchmark as benchmark
     import tmt.runtime.checkpoint as checkpoint_tmt
 
-    validation.positive(length, '--length')
-    for value in window: validation.positive(value, '--window')
-
-    check_output(output, checkpoint)
-    check_globs(eval = data)
+    setup.check_eval(length, window)
+    validation.file_output(output, checkpoint)
+    validation.globs(eval = data)
     checkpoint_tmt.ByteFiles(data).validate(length, 'eval')
 
     with setup.CONSOLE.status('Evaluating model'):
@@ -282,7 +220,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
             window
         ))
 
-    print_done('Evaluation complete.', output)
+    setup.print_done('Evaluation complete.', output)
 
 @bench.command('bench')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -297,11 +235,8 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
     import tmt.runtime.benchmark as benchmark
     import tmt.runtime.checkpoint as checkpoint_tmt
 
-    validation.seed(seed)
-    validation.positive(epochs, '--epochs')
-    validation.require(0 <= split <= 1, '\'--split\' must be between 0 and 1')
-
-    check_output(output, checkpoint)
+    setup.check_bench(seed, epochs, split)
+    validation.file_output(output, checkpoint)
     validation.require(Path(data).is_file(), f'CoLA file {data!r} does not exist')
 
     with setup.CONSOLE.status('Benchmarking model'):
@@ -311,7 +246,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
             epochs, split
         ))
 
-    print_done('Benchmarking complete.', output)
+    setup.print_done('Benchmarking complete.', output)
 
 @click.command()
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -329,13 +264,8 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
     import tmt.runtime.runtime as runtime
     import tmt.runtime.checkpoint as checkpoint_tmt
 
-    validation.seed(seed)
-    validation.require(prompt, '\'PROMPT\' cannot be empty')
-    with validation.trycatch(UnicodeEncodeError, '\'PROMPT\' is not valid UTF-8'): prompt.encode('utf-8')
-    validation.require(length >= 0, '\'--length\' cannot be negative')
-    validation.finite(temp, '--temp')
-
-    check_output(output, checkpoint)
+    setup.check_generate(prompt, seed, length, temp)
+    validation.file_output(output, checkpoint)
 
     with setup.CONSOLE.status('Generating output'):
         generated = runtime.generate(
@@ -345,7 +275,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 
         with open(output, 'wb') as file: file.write(generated)
 
-    print_done('Generation complete.', output)
+    setup.print_done('Generation complete.', output)
 
 @click.command()
 @setup.arg_path(folder = False, exists = True)('grid', help = 'Grid JSON path')
@@ -368,8 +298,8 @@ def sweep(
 
     import tmt.runtime.runtime as runtime
 
-    check_training(seed, intervals, sample, length, steps)
-    check_globs(train = data, eval = eval_data, dev = dev_data)
+    setup.check_training(seed, intervals, sample, length, steps)
+    validation.globs(train = data, eval = eval_data, dev = dev_data)
 
     with setup.CONSOLE.status('Sweeping through grid'):
         runtime.sweep(
@@ -379,7 +309,7 @@ def sweep(
             intervals, sample, length
         )
 
-    print_done('Sweep complete.', output)
+    setup.print_done('Sweep complete.', output)
 
 # registration
 
