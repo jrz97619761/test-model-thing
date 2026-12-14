@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import glob
 import json
 import os
@@ -295,9 +296,29 @@ def read_json(path: validation.FilePath) -> Any:
             return json.load(file)
 
 def write_json(path: validation.FilePath, obj: Any, exclusive: bool = False) -> Any:
-    with open(path, 'x' if exclusive else 'w') as file:
-        json.dump(obj, file, indent = 4)
-        file.write('\n')
+    path = Path(path)
+
+    if exclusive and path.exists():
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+
+    with tempfile.NamedTemporaryFile(
+        dir = path.parent, prefix = f'.{path.name}.', suffix = '.json', delete = False
+    ) as file: temp = Path(file.name)
+
+    try:
+        with temp.open('w') as file:
+            json.dump(obj, file, indent = 4)
+            file.write('\n')
+
+            try: mode = stat.S_IMODE(path.stat().st_mode)
+            except FileNotFoundError: pass
+            else: temp.chmod(mode)
+
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok = True)
 
     return obj
 
@@ -358,7 +379,7 @@ class ByteFiles:
 
 class DummyByteFiles:
     def __init__(self, pattern: validation.FilePath) -> None:
-        self.pattern = pattern
+        self.pattern = str(pattern)
         
     def filenames(self) -> list[str]: return []
 
