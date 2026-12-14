@@ -29,10 +29,16 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
-        run: |
-          python -m pip install -e '.[test,cpu]'
+        run: python -m pip install -e '.[test,cpu]'
       - name: Show MLX device
         run: python -c "import mlx.core as mx; print(mx.__version__, mx.default_device())"
+      - name: Check CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          tmt --version
+          tmt --help > /dev/null
+          python -m tmt --help > /dev/null
+          tmt init ws
       - name: Test
         run: python -m pytest -q
 
@@ -51,10 +57,15 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
-        run: |
-          python -m pip install mlx
-          python -m pip install -e '.[test]'
+        run: python -m pip install -e '.[test]'
       - name: Show MLX device
         run: python -c "import mlx.core as mx; print(mx.__version__, mx.default_device(), mx.metal.is_available())"
+      - name: Check CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          tmt --version
+          tmt --help > /dev/null
+          python -m tmt --help > /dev/null
+          tmt init ws
       - name: Test
         run: python -m pytest -q

@@ -52,12 +52,17 @@ def test_config_save_load(tmp_path, custom):
 @pytest.mark.parametrize(('contents', 'message'), [
     ('{', 'invalid json in path'),
     ('[]', 'config json'),
-    ('{"core": {}}', 'grouped config.*has missing keys.*hparams'),
-    ({'core': {}}, 'grouped config -> core.*has missing keys'),
-    ({'hparams': {'opt': {}}}, 'grouped config -> hparams.*has missing keys.*temp'),
+    ('{"core": {}}', "'config' has missing keys.*hparams"),
+    ({'core': {}}, "'config\\.core' has missing keys"),
+    ({'hparams': {'opt': {}}}, "'config\\.hparams' has missing keys.*temp"),
     ({'core': []}, 'mapping should be of type'),
+    ({'custom': [1]}, 'config\\.custom should be of type dict'),
+    ({'custom': 'dim'}, 'config\\.custom should be of type dict'),
+    ({'custom': None}, 'config\\.custom should be of type dict'),
+    ({'custon': {'probe': 1}}, "'config' has extra keys: 'custon'"),
 ], ids = [
-    'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping'
+    'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping',
+    'custom-list', 'custom-string', 'custom-null', 'extra-top'
 ])
 def test_config_reject_invalid(tmp_path, contents, message):
     path: Path = tmp_path / 'model.json'
@@ -78,7 +83,8 @@ def test_config_reject_invalid(tmp_path, contents, message):
     ('modules', 'block', 'missing-block', 'unknown key.*missing-block'),
     ('modules', 'loss', 'missing-loss', 'unknown key.*missing-loss'),
     ('modules', 'block', 1, 'type mismatch.*block'),
-    ('hparams', 'temp', 1, 'type mismatch.*temp'),
+    ('hparams', 'temp', True, 'type mismatch.*temp'),
+    ('hparams', 'temp', '1', 'type mismatch.*temp'),
     ('hparams', 'temp', -0.1, 'positive'),
     ('hparams', 'temp', float('nan'), 'positive'),
     ('hparams', 'temp', float('inf'), 'finite'),
@@ -99,7 +105,7 @@ def test_config_reject_invalid(tmp_path, contents, message):
     ('custom', 'lr', 'override', 'custom model config attempts to override'),
 ], ids = [
     'dim-bool', 'layers-float', 'spread-string', 'dim-zero', 'layers-negative', 'spread-zero',
-    'unknown-block', 'unknown-loss', 'block-type', 'temp-type', 'temp-negative', 'temp-nan',
+    'unknown-block', 'unknown-loss', 'block-type', 'temp-bool', 'temp-string', 'temp-negative', 'temp-nan',
     'temp-inf', 'temp-negative-inf', 'lower-negative', 'upper-negative', 'rate-negative',
     'rate-nan', 'rate-inf', 'rate-negative-inf', 'equal-bounds',
     'extra-modules', 'extra-dimensions', 'extra-opt',
@@ -117,6 +123,11 @@ def test_config_rejects_grouped_fields(tmp_path, group, key, value, message):
     with pytest.raises(ValidationError, match = message):
         load_config(path)
 
+@pytest.mark.parametrize('lr', [(1, 2), (1, 2, 0.001, 4)], ids = ['short', 'long'])
+def test_config_rejects_lr_length(lr):
+    with pytest.raises(ValidationError, match = 'should hold lower, upper and rate'):
+        validate_config({**DEFAULT_CONFIG, 'lr': lr})
+
 def test_config_accepts_zero_rate_and_temperature(tmp_path):
     data = group_config(DEFAULT_CONFIG)
     data['hparams']['temp'] = 0.0
@@ -127,7 +138,19 @@ def test_config_accepts_zero_rate_and_temperature(tmp_path):
     assert config['temp'] == 0.0
     assert config['lr'] == (0, 1, 0.0)
 
-@pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11'])
+@pytest.mark.parametrize('value', [0, 1], ids = ['zero', 'one'])
+def test_config_whole_number_temperature_loads_as_float(tmp_path, value):
+    data = group_config(DEFAULT_CONFIG)
+    data['hparams']['temp'] = value
+    data['custom'] = {'count': value}
+    path = tmp_path / 'model.json'
+    path.write_text(json.dumps(data))
+    config = load_config(path)
+    assert type(config['temp']) is float and config['temp'] == value
+    # a custom key has no float default, so its whole number stays an integer
+    assert type(config['count']) is int
+
+@pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11', True])
 def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call):
     import random
     import mlx.core as mx
@@ -219,8 +242,9 @@ def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch, 
 @pytest.mark.parametrize(('mutation', 'message'), [
     ('no-tensors', 'no tensors'), ('bad-json', 'invalid json'),
     ('version', 'version'), ('model', 'model config'), ('tokenizer', 'tokenizer metadata'),
+    ('merges', 'tokenizer merges'),
     ('block', "unknown key 'unknown'.*'tmt0'"), ('loss', "unknown key 'unknown'.*'ceonly'"),
-], ids = ['no-tensors', 'json', 'version', 'model', 'tokenizer', 'block', 'loss'])
+], ids = ['no-tensors', 'json', 'version', 'model', 'tokenizer', 'merges', 'block', 'loss'])
 def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monkeypatch, forbid_call, mutation, message):
     import mlx.core as mx
     from tmt.runtime import checkpoint
@@ -230,6 +254,7 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monke
     if mutation == 'version': config['version'] = 1
     if mutation == 'model': config['model'] = None
     if mutation == 'tokenizer': config['tokenizer'] = None
+    if mutation == 'merges': config['tokenizer']['merges'] = 5
     if mutation in ('block', 'loss'): config['model'][mutation] = 'unknown'
     meta = '{' if mutation == 'bad-json' else json.dumps(config)
     envelope = {'__metadata__': {'tmt': meta}}

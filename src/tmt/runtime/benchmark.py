@@ -5,13 +5,14 @@ import mlx.nn as nn
 import mlx.optimizers as opt
 
 import tmt.util.validation as validation
+import tmt.util.files as files
 import tmt.util.configs as configs
 
 import tmt.runtime.checkpoint as checkpoint
 import tmt.model.model as model
 
 import math
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, NamedTuple, Sequence
 
 # CoLA
 
@@ -35,18 +36,20 @@ class CoLAHead(nn.Module):
 def cola_load(path: validation.FilePath) -> CoLAData:
     data = []
 
-    with open(path, encoding = 'utf-8') as file:
-        for row, line in enumerate(file, start = 1):
-            if not line.strip(): continue
-            split = line.rstrip('\r\n').split('\t')
+    # reading in text mode turns \r\n and \r into \n, so splitting on \n keeps the file's own rows
+    for row, line in enumerate(files.read_text(path).split('\n'), start = 1):
+        if not line.strip(): continue
+        split = line.split('\t')
 
-            validation.require(len(split) == 4, f'CoLA row {row} has {len(split)} columns, expected 4')
-            with validation.trycatch(ValueError, f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1'):
-                label = int(split[1])
-            validation.require(label in (0, 1), f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1')
-            validation.require(split[3].strip(), f'CoLA row {row} has empty sentence')
+        validation.require(len(split) == 4, f'CoLA row {row} has {len(split)} columns, expected 4')
+        _, raw_label, _, sentence = split  # source, label, original label, sentence
 
-            data.append((split[3].encode('utf-8'), label))
+        with validation.trycatch(ValueError, f'CoLA row {row} has invalid label {raw_label!r}, expected 0 or 1'):
+            label = int(raw_label)
+        validation.require(label in (0, 1), f'CoLA row {row} has invalid label {raw_label!r}, expected 0 or 1')
+        validation.require(sentence.strip(), f'CoLA row {row} has empty sentence')
+
+        data.append((validation.utf8(sentence, f'CoLA row {row} sentence'), label))
 
     validation.require(len(data) >= 2, 'CoLA data must contain at least two valid 4-column rows')
     return data
@@ -113,7 +116,11 @@ BPB_SENTENCES: tuple[bytes, ...] = (
 
 BPB_WINDOWS: tuple[int, ...] = (1, 8, 32, 128)
 
-type BPBTarget = tuple[bytes, int, int, int]
+class BPBTarget(NamedTuple):
+    document: bytes
+    token: int  # the token to predict
+    start: int  # where the token's bytes start in the document
+    size: int   # how many bytes the token covers
 
 def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Sequence[int]]) -> list[BPBTarget]:
     targets = []
@@ -122,7 +129,7 @@ def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Se
         start = 0
         for index, token in enumerate(tokens):
             size = len(model.tokenizer.decode(token))
-            if index: targets.append((document, token, start, size))
+            if index: targets.append(BPBTarget(document, token, start, size))
 
             start += size
 
@@ -137,13 +144,13 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 
     common_start = max(windows, default = None)
     common = [
-        common_start is not None and target[2] >= common_start
+        common_start is not None and target.start >= common_start
         for target in targets
     ]
     common_targets = sum(common)
 
-    scored_bytes = sum(target[3] for target in targets)
-    common_bytes = sum(target[3] for target, chosen in zip(targets, common) if chosen)
+    scored_bytes = sum(target.size for target in targets)
+    common_bytes = sum(target.size for target, chosen in zip(targets, common) if chosen)
 
     snapshot = model.snapshot()
 
@@ -181,10 +188,10 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 
             for target in targets:
                 model.reset()
-                context = target[0][max(0, target[2] - window) : target[2]]
+                context = target.document[max(0, target.start - window) : target.start]
 
                 for current in model.tokenizer.encode(context): logits = eval(current)
-                losses.append(nll(logits, target[1]))
+                losses.append(nll(logits, target.token))
 
             by_window.append(losses)
         

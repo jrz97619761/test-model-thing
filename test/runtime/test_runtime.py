@@ -1,6 +1,9 @@
 from tmt.runtime.checkpoint import DummyByteFiles
-from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, group_config
+from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, Intervals, Sampling, group_config
 from tmt.runtime.runtime import run_manifest, sweep_manifest
+
+INTERVALS = Intervals(5, 10, 15, 20)
+SAMPLING = Sampling('The ', 11, 8)
 
 def test_run_manifest():
     train_files = DummyByteFiles('data/train/**')
@@ -8,7 +11,7 @@ def test_run_manifest():
 
     record = run_manifest(
         DEFAULT_CONFIG, train_files, eval_files,
-        11, 0, False, (5, 10, 15, 20), ('The ', 11, 8), 1024,
+        11, 0, False, INTERVALS, SAMPLING, 1024,
         0, 0, 0, 'Start Time', 'runs/run/model.safetensors', 'running', '', ''
     )
 
@@ -37,7 +40,7 @@ def test_sweep_manifest():
 
     record = sweep_manifest(
         DEFAULT_CONFIG, DEFAULT_GRID, train_files, eval_files, dev_files,
-        11, 0, (5, 10, 15, 20), ('The ', 11, 8), 1024,
+        11, 0, INTERVALS, SAMPLING, 1024,
         0, 0, 'Start Time', 'running', '', ''
     )
 

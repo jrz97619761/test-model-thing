@@ -13,7 +13,7 @@ import tmt.util.configs as configs
 import mlx.core as mx
 
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import itertools
 import math
@@ -23,13 +23,18 @@ import signal
 
 # util
 
+
+class Stamp(NamedTuple):
+    iso: str
+    file: str
+
 def sample(model: model.Model, prompt: str, steps: int, seed: int):
     validation.seed(seed, 'sampling seed')
     snapshot = model.snapshot()
 
     try:
         model.reset()
-        for token in model.tokenizer.encode(prompt.encode('utf-8')):
+        for token in model.tokenizer.encode(validation.utf8(prompt, 'sample prompt')):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
         key = mx.random.key(seed)
@@ -56,6 +61,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     validation.finite(temp, 'temperature')
 
     validation.require(prompt, 'prompt cannot be empty')
+    data = validation.utf8(prompt, 'prompt')
     validation.require(steps >= 0, 'cannot have negative generation length')
 
     model.reset()
@@ -65,7 +71,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     with checkpoint.preserve_seed():
         mx.random.seed(seed)
 
-        for token in model.tokenizer.encode(prompt.encode('utf-8')):
+        for token in model.tokenizer.encode(data):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
         for _ in range(steps):
@@ -84,14 +90,11 @@ def run_manifest(
     train_files: checkpoint.ByteFiles, eval_files: checkpoint.ByteFiles,
 
     seed: int, updates: int, resume: bool,
-    intervals: tuple[int, int, int, int], sampling: tuple[str, int, int], max_bytes: int,
+    intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
     
     completed: int, initial_opt_step: int, opt_step: int,
     start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str
 ) -> dict[str, Any]:
-    log_interval, save_interval, eval_interval, sample_interval = intervals
-    sample_prompt, sample_seed, sample_length = sampling
-    
     return {
         'model': configs.group_config(checkpoint.validate_config(config)),
         'data': {
@@ -110,17 +113,8 @@ def run_manifest(
             'updates': updates,
             'resume': resume,
         },
-        'intervals': {
-            'log': log_interval,
-            'save': save_interval,
-            'eval': eval_interval,
-            'sample': sample_interval
-        },
-        'sampling': {
-            'prompt': sample_prompt,
-            'seed': sample_seed,
-            'length': sample_length
-        },
+        'intervals': intervals._asdict(),
+        'sampling': sampling._asdict(),
         'progress': {
             'completed': completed,
             'opt': {
@@ -144,8 +138,8 @@ class TrainingRun:
             self,
             path: validation.FilePath, data: validation.FilePath, eval_data: validation.FilePath,
             config: configs.Config | None, merges: tokenizers.Merges | None, seed: int, updates: int,
-            intervals: tuple[int, int, int, int], sampling: tuple[str, int, int],
-            resume: bool = False, max_bytes: int = -1, new: bool = False
+            intervals: configs.Intervals, sampling: configs.Sampling,
+            resume: bool = False, max_bytes: int = -1
         ):
         TrainingRun.validate(seed, updates, intervals, sampling)
 
@@ -155,8 +149,8 @@ class TrainingRun:
         self.seed = seed
         self.updates = updates
 
-        self.log_interval, self.save_interval, self.eval_interval, self.sample_interval = intervals
-        self.sample_prompt, self.sample_seed, self.sample_length = sampling
+        self.intervals = intervals
+        self.sampling = sampling
 
         self.resume = resume
         self.max_bytes = max_bytes
@@ -164,7 +158,7 @@ class TrainingRun:
         # file handling
 
         self.files = checkpoint.ByteFiles(data).shuffle(self.seed)
-        self.eval_files = checkpoint.ByteFiles(eval_data).validate(self.max_bytes)
+        self.eval_files = checkpoint.ByteFiles(eval_data).validate(self.max_bytes, 'eval')
 
         if resume: self.model, self.config = checkpoint.load(self.path)
         else:
@@ -175,6 +169,14 @@ class TrainingRun:
                 checkpoint.seed(self.seed)
                 self.model = model.Model(config, merges)
                 self.config = config
+
+        # BPE can merge a short eval budget into single tokens, which leaves eval nothing to score;
+        # check before training so the first eval cannot fail after steps that were never saved
+        documents = list(self.eval_files.get(self.max_bytes))
+        validation.require(
+            benchmark.bpb_targets(self.model, documents, [self.model.tokenizer.encode(document) for document in documents]),
+            f'eval glob {self.eval_files.pattern!r} has no next-token target within the byte budget {self.max_bytes} after tokenization'
+        )
 
         # directories
 
@@ -196,7 +198,7 @@ class TrainingRun:
         self.nll_bytes = 0
         self.loss_components = {}
 
-        self.stamp = (files.stamp('iso'), files.stamp('file'))
+        self.stamp = Stamp(files.stamp('iso'), files.stamp('file'))
         self.start = self.last_report = time.perf_counter()
 
         self.status = 'running'
@@ -208,14 +210,15 @@ class TrainingRun:
     def opt_step(self) -> int: return int(self.model.optimizer.opt.state['step'].item())
 
     @staticmethod
-    def validate(seed: int, updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int]):
+    def validate(seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling):
         validation.seed(seed)
-        validation.seed(sampling[1])
-        validation.require(sampling[0], 'sample prompt is empty')
+        validation.seed(sampling.seed)
+        validation.require(sampling.prompt, 'sample prompt is empty')
+        validation.utf8(sampling.prompt, 'sample prompt')
 
         for name, value in zip(
             ('updates', 'sample_length', 'log_interval', 'save_interval', 'eval_interval', 'sample_interval'),
-            (updates, sampling[2], *intervals)
+            (updates, sampling.length, *intervals)
         ): validation.positive(value, name)
 
     # logging and saving
@@ -258,7 +261,7 @@ class TrainingRun:
         self.nll_bytes = 0
 
     def report_sample(self) -> None:
-        sampled = sample(self.model, self.sample_prompt, self.sample_length, self.sample_seed)
+        sampled = sample(self.model, self.sampling.prompt, self.sampling.length, self.sampling.seed)
         step = self.opt_step
 
         self.sample_dir.mkdir(parents = True, exist_ok = True)
@@ -267,8 +270,8 @@ class TrainingRun:
         destination.write_bytes(sampled)
 
         self.report('samples.jsonl', {
-            'prompt': self.sample_prompt,
-            'seed': self.sample_seed,
+            'prompt': self.sampling.prompt,
+            'seed': self.sampling.seed,
             'length': len(sampled),
 
             'path': str(destination.resolve())
@@ -287,11 +290,10 @@ class TrainingRun:
             self.config, self.files, self.eval_files,
             self.seed, self.updates, self.resume,
 
-            (self.log_interval, self.save_interval, self.eval_interval, self.sample_interval),
-            (self.sample_prompt, self.sample_seed, self.sample_length),
+            self.intervals, self.sampling,
 
             self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-            self.stamp[0], str(self.checkpoint.resolve()),
+            self.stamp.iso, str(self.checkpoint.resolve()),
             self.status, self.error_type, self.error_msg
         ))
 
@@ -303,10 +305,10 @@ class TrainingRun:
             raise KeyboardInterrupt
 
     def check_intervals(self) -> None:
-        if self.completed % self.log_interval == 0: self.report_loss()
-        if self.completed % self.eval_interval == 0: self.report_eval()
-        if self.completed % self.sample_interval == 0: self.report_sample()
-        if self.completed % self.save_interval == 0: self.save()
+        if self.completed % self.intervals.log == 0: self.report_loss()
+        if self.completed % self.intervals.eval == 0: self.report_eval()
+        if self.completed % self.intervals.sample == 0: self.report_sample()
+        if self.completed % self.intervals.save == 0: self.save()
 
     def single_pass(self) -> None:
         start = self.completed
@@ -324,7 +326,7 @@ class TrainingRun:
                 components: dict[str, float] = {}
 
                 target = 256 if end else data[index + 1]
-                loss, (_, _) = self.model.train_step((data[index], target, end), components)
+                loss, (_, _) = self.model.train_step(model.ModelInputs(data[index], target, end), components)
 
                 self.completed += 1
 
@@ -366,7 +368,7 @@ class TrainingRun:
 
         try:
             if self.resume and (self.manifest_dir / 'manifest.json').exists():
-                (self.manifest_dir / 'manifest.json').rename(self.manifest_dir / f'manifest_old_{self.stamp[1]}.json')
+                (self.manifest_dir / 'manifest.json').rename(self.manifest_dir / f'manifest_old_{self.stamp.file}.json')
 
             for name in ('loss.jsonl', 'samples.jsonl', 'eval.jsonl'):
                 with open(self.manifest_dir / name, 'a' if self.resume else 'w'): pass
@@ -375,11 +377,10 @@ class TrainingRun:
                 self.config, self.files, self.eval_files,
                 self.seed, self.updates, self.resume,
 
-                (self.log_interval, self.save_interval, self.eval_interval, self.sample_interval),
-                (self.sample_prompt, self.sample_seed, self.sample_length),
+                self.intervals, self.sampling,
 
                 self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                self.stamp[0], str(self.checkpoint.resolve()) if self.resume else None,
+                self.stamp.iso, str(self.checkpoint.resolve()) if self.resume else None,
                 self.status, self.error_type, self.error_msg
             ))
 
@@ -410,11 +411,10 @@ class TrainingRun:
                     self.config, self.files, self.eval_files,
                     self.seed, self.updates, self.resume,
 
-                    (self.log_interval, self.save_interval, self.eval_interval, self.sample_interval),
-                    (self.sample_prompt, self.sample_seed, self.sample_length),
+                    self.intervals, self.sampling,
 
                     self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                    self.stamp[0], str(self.checkpoint.resolve()),
+                    self.stamp.iso, str(self.checkpoint.resolve()),
                     self.status, self.error_type, self.error_msg
                 ))
 
@@ -438,8 +438,8 @@ def inspect(path: validation.FilePath) -> dict[str, Any]:
     manifest = Path(path).parent / 'manifest' / Path(path).name.removesuffix('.safetensors') / 'manifest.json'
     if manifest.is_file():
         data = files.read_json(manifest)
-        validation.instance(data, dict, 'run manifest')
-        for key in ('run', 'training', 'progress'): validation.instance(data.get(key), dict, f'run manifest -> {key}')
+        validation.instance(data, dict, 'manifest')
+        for key in ('run', 'training', 'progress'): validation.instance(data.get(key), dict, f'manifest.{key}')
 
         summary['run'] = {
             'status': data['run'].get('status'),
@@ -455,7 +455,13 @@ def validate_grid(grid: Any, config: configs.Config) -> None:
     validation.instance(grid, dict, 'sweep grid')
     for key, axis in grid.items():
         validation.instance(key, str, 'sweep grid key')
-        validation.require(key != 'tokenizer', 'sweep grid cannot set tokenizer, use train --bpe')
+        validation.require(key != 'tokenizer', 'sweep grid cannot set tokenizer, use train start --bpe')
+
+        # a misspelled key would otherwise become a new custom setting, and every candidate would match
+        validation.require(
+            key == 'seed' or key in config,
+            f'sweep grid key {key!r} is not a model setting; add custom settings to the base config\'s custom section first'
+        )
 
         validation.instance(axis, list, f'sweep grid axis {key!r}')
         validation.require(axis, f'sweep grid axis {key!r} must be nonempty')
@@ -464,19 +470,16 @@ def validate_grid(grid: Any, config: configs.Config) -> None:
             if key == 'seed': validation.seed(value, 'sweep grid seed')
             else:
                 candidate = dict(config)
-                candidate[key] = value
+                candidate[key] = configs.normalize(key, value)  # as a loaded config would hold it
                 checkpoint.validate_config(candidate)
 
 def sweep_manifest(
     config: configs.Config, grid: configs.Grid,
     train_files: checkpoint.ByteFiles, eval_files: checkpoint.ByteFiles, dev_files: checkpoint.ByteFiles,
 
-    seed: int, updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int], max_bytes: int,
+    seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
     completed: int, current: int, start: str, status: str, error_type: str, error_msg: str
 ) -> dict[str, Any]:
-    log_interval, save_interval, eval_interval, sample_interval = intervals
-    sample_prompt, sample_seed, sample_length = sampling
-    
     return {
         'model': configs.group_config(checkpoint.validate_config(config)),
         'grid': grid,
@@ -500,17 +503,8 @@ def sweep_manifest(
             'seed': seed,
             'updates': updates
         },
-        'intervals': {
-            'log': log_interval,
-            'save': save_interval,
-            'eval': eval_interval,
-            'sample': sample_interval
-        },
-        'sampling': {
-            'prompt': sample_prompt,
-            'seed': sample_seed,
-            'length': sample_length
-        },
+        'intervals': intervals._asdict(),
+        'sampling': sampling._asdict(),
         'progress': {
             'completed': completed,
             'current': current
@@ -525,68 +519,72 @@ def sweep_manifest(
         }
     }
 
-type SweepCandidate = tuple[int, int, configs.Config]
-type SweepExecution = tuple[model.Model, Path, dict[str, Any]]
+class SweepCandidate(NamedTuple):
+    index: int
+    seed: int
+    config: configs.Config
+
+class SweepRun(NamedTuple):
+    model: model.Model
+    checkpoint: Path
+    score: dict[str, Any]
 
 def sweep_candidate(index: int, seed: int, keys: list[str], values: tuple[Any, ...], config: configs.Config) -> SweepCandidate:
-    overrides = dict(zip(keys, values))
+    overrides = {key: configs.normalize(key, value) for key, value in zip(keys, values)}
     run_seed = overrides.pop('seed', seed)
 
     run_config = dict(config)
     run_config.update(overrides)
 
-    return (index, run_seed, run_config)
+    return SweepCandidate(index, run_seed, run_config)
 
 def sweep_run(
     candidate: SweepCandidate, output: Path, name: str,
     data: checkpoint.ByteFiles, eval_data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
 
-    updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int], max_bytes: int
-) -> SweepExecution:
-    run_path = output / f'{name}_{candidate[0]:04d}'
+    updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int
+) -> SweepRun:
+    run_path = output / f'{name}_{candidate.index:04d}'
     run_path.mkdir(parents = True, exist_ok = True)
 
-    manifest_dir = run_path / 'manifest' / f'{name}_{candidate[0]:04d}'
+    manifest_dir = run_path / 'manifest' / f'{name}_{candidate.index:04d}'
     manifest_dir.mkdir(parents = True, exist_ok = True)
     files.write_json(
         manifest_dir / 'model.json',
-        configs.group_config(checkpoint.validate_config(candidate[2]))
+        configs.group_config(checkpoint.validate_config(candidate.config))
     )
 
-    checkpoint_dir = run_path / f'{name}_{candidate[0]:04d}.safetensors'
+    checkpoint_dir = run_path / f'{name}_{candidate.index:04d}.safetensors'
 
     model = TrainingRun(
         checkpoint_dir, data.pattern, eval_data.pattern,
-        candidate[2], None, candidate[1],
+        candidate.config, None, candidate.seed,
         updates, intervals, sampling, False, max_bytes
     ).run()
 
     score = benchmark.bpb_score(model, list(dev_data.get(max_bytes)))
-    return (model, checkpoint_dir, score)
+    return SweepRun(model, checkpoint_dir, score)
 
 def sweep_result(
-    candidate: SweepCandidate, execution: SweepExecution,
+    candidate: SweepCandidate, run: SweepRun,
     data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
     updates: int, max_bytes: int
 ) -> dict[str, Any]:
-    index, seed, config = candidate
-    model, checkpoint_dir, score = execution
-
     return {
-        'model': configs.group_config(checkpoint.validate_config(config)),
-        'param_count': model.count(),
+        'model': configs.group_config(checkpoint.validate_config(candidate.config)),
+        'param_count': run.model.count(),
         'data': {
             'train': {'glob': data.pattern},
             'dev': {'glob': dev_data.pattern, 'max_bytes': max_bytes}
         },
         'training': {
-            'seed': seed,
+            'seed': candidate.seed,
             'updates': updates
         },
-        'eval': score,
+        'eval': run.score,
         'run': {
-            'index': index,
-            'checkpoint': str(checkpoint_dir.resolve())
+            'index': candidate.index,
+            'checkpoint': str(run.checkpoint.resolve())
         }
     }
 
@@ -594,9 +592,10 @@ def sweep(
     data: validation.FilePath, eval_data: validation.FilePath, dev_data: validation.FilePath,
     grid_path: validation.FilePath, config_path: validation.FilePath, output_path: validation.FilePath,
 
-    name: str, seed: int, updates: int, intervals: tuple[int, int, int, int], sampling: tuple[str, int, int],
+    name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1
 ) -> dict[str, Any]:    
+    validation.file_name(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
     config = checkpoint.load_config(config_path)
 
@@ -605,8 +604,8 @@ def sweep(
     keys = list(grid)
 
     train_files = checkpoint.ByteFiles(data)
-    eval_files = checkpoint.ByteFiles(eval_data).validate(max_bytes)
-    dev_files = checkpoint.ByteFiles(dev_data).validate(max_bytes)
+    eval_files = checkpoint.ByteFiles(eval_data).validate(max_bytes, 'eval')
+    dev_files = checkpoint.ByteFiles(dev_data).validate(max_bytes, 'dev')
 
     output = Path(output_path)
     validation.require(

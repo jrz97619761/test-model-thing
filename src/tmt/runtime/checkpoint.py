@@ -7,7 +7,7 @@ import random
 import stat
 import tempfile
 
-from typing import Any, Generator, Iterator, Literal
+from typing import Any, Generator, Iterator, Literal, NamedTuple
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -55,10 +55,13 @@ def validate_config(config: configs.Config) -> configs.Config:
     for key in ('dim', 'layers', 'spread'): validation.positive(config[key], f'config key \'{key}\'')
     validation.positive(config['temp'], 'config key \'temp\'', strict = False)
 
+    validation.require(len(config['lr']) == 3, 'config key \'lr\' should hold lower, upper and rate')
     for value in config['lr']: validation.positive(value, 'config learning rate key', strict = False)
-    validation.require(config['lr'][1] > config['lr'][0], 'invalid learning rate bounds')
 
-    for value, name in zip((config['temp'], config['lr'][2]), ('temp', 'lr rate')): validation.finite(value, name)
+    lower, upper, rate = config['lr']
+    validation.require(upper > lower, 'invalid learning rate bounds')
+
+    for value, name in zip((config['temp'], rate), ('temp', 'lr rate')): validation.finite(value, name)
 
     return config
 
@@ -103,6 +106,7 @@ def validate_headers(path: validation.FilePath) -> tuple[configs.Config, tokeniz
     validation.require(raw_config.get('version') == configs.VERSION, 'checkpoint version is not 2')
 
     validation.instance(raw_config.get('tokenizer'), dict, 'tokenizer metadata')
+    validation.instance(raw_config['tokenizer'].get('merges'), list | None, 'tokenizer merges')
 
     return {
         key: validation.tuplify(value)
@@ -168,7 +172,11 @@ def save(path: validation.FilePath, m: model.Model, config: configs.Config, merg
     finally:
         temp.unlink(missing_ok = True)
 
-def load(path: validation.FilePath) -> tuple[model.Model, configs.Config]:
+class Loaded(NamedTuple):
+    model: model.Model
+    config: configs.Config
+
+def load(path: validation.FilePath) -> Loaded:
     import mlx.core as mx
 
     config, merges = validate_headers(path)
@@ -209,7 +217,7 @@ def load(path: validation.FilePath) -> tuple[model.Model, configs.Config]:
         m.optimizer.compiled = None
 
         m.optimizer.evaluate(m)
-        return m, config
+        return Loaded(m, config)
 
 # byte data handling
 
@@ -241,9 +249,11 @@ class ByteFiles:
 
             yield data
 
-    def validate(self, size: int = -1) -> ByteFiles:
-        targets = sum(max(len(document), 0) for document in self.get(size))
-        validation.require(targets, 'byte documents require at least 1 byte pair')
+    def validate(self, size: int = -1, role: str | None = None) -> ByteFiles:
+        # a document of n bytes holds n - 1 byte pairs, so a 1-byte budget has none
+        targets = sum(max(len(document) - 1, 0) for document in self.get(size))
+        where = '' if role is None else f' ({role} glob {self.pattern!r}, byte budget {size})'
+        validation.require(targets, f'byte documents require at least 1 byte pair{where}')
 
         return self
 
@@ -254,7 +264,7 @@ class ByteFiles:
         return self
 
     def filenames(self) -> list[str]:
-        return [str(Path(path).resolve()) for path in self.paths]
+        return [str(Path(path).resolve()) for path in self.paths if not Path(path).is_dir()]
 
     @staticmethod
     def load(pattern: validation.FilePath, size: int = -1) -> Iterator[bytes]:

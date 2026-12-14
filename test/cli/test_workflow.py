@@ -5,14 +5,22 @@ import sys
 
 import pytest
 
-from tmt.runtime import benchmark, checkpoint
+def run_script(script, *args, cwd):
+    return subprocess.run([sys.executable, '-c', script, *args], cwd = cwd, capture_output = True, text = True, timeout = 20)
+
+def assert_interrupted(result):
+    assert result.returncode == -signal.SIGINT, result.stderr
+    assert result.stderr.splitlines().count('tmt: interrupted') == 1
+    assert 'Traceback' not in result.stderr
 
 @pytest.mark.parametrize('use_bpe', [False, True], ids = ['byte', 'bpe'])
 def test_train_resume_workflow(workspace, run_cli, use_bpe):
+    from tmt.runtime import checkpoint
+
     document = b'ABABC'
     (workspace / 'train.bin').write_bytes(document)
     (workspace / 'eval.bin').write_bytes(document)
-    options = ('--steps', '2', '--data', 'train.bin', 'eval.bin')
+    options = ('--steps', '2', '--data', 'train.bin', '--eval-data', 'eval.bin')
     merges = [(65, 66)] if use_bpe else None
     tokenizer = workspace / 'tokenizer.json'
     bpe = ()
@@ -49,6 +57,8 @@ def test_train_resume_workflow(workspace, run_cli, use_bpe):
 
 @pytest.fixture
 def benchmark_args(saved_model, monkeypatch):
+    from tmt.runtime import benchmark
+
     monkeypatch.setattr(benchmark, 'BPB_SENTENCES', (b'ABC', ))
     monkeypatch.setattr(benchmark, 'BPB_WINDOWS', (1, ))
     return ('bench', 'bench', str(saved_model), 'benchmark.json', '11')
@@ -65,10 +75,7 @@ def test_benchmark_workflow(workspace, run_cli, benchmark_args):
         assert sum(epoch[part][name] for name in ('tp', 'tn', 'fp', 'fn')) == 1
 
 def test_module_help(tmp_path):
-    result = subprocess.run(
-        [sys.executable, '-m', 'tmt', 'train', '--help'], cwd = tmp_path,
-        capture_output = True, text = True, timeout = 20
-    )
+    result = subprocess.run([sys.executable, '-m', 'tmt', 'train', '--help'], cwd = tmp_path, capture_output = True, text = True, timeout = 20)
     assert result.returncode == 0, result.stderr
     assert all(name in result.stdout for name in ('Usage', 'start', 'resume', 'inspect'))
     assert list(tmp_path.iterdir()) == []
@@ -76,6 +83,8 @@ def test_module_help(tmp_path):
 @pytest.mark.parametrize('name', ['SIGINT', 'SIGTERM'])
 @pytest.mark.parametrize('entry', ['module', 'main'])
 def test_train_signal_saves_checkpoint(workspace, name, entry, model_init, model_snapshot):
+    from tmt.runtime import checkpoint
+
     (workspace / 'train.bin').write_bytes(b'ABC')
     script = '''
 import runpy
@@ -101,14 +110,10 @@ else:
     from tmt.cli.cli import main
     main()
 '''
-    result = subprocess.run(
-        [sys.executable, '-c', script, name, entry, 'train', 'start', 'model.json', '11',
-         '--data', 'train.bin', 'eval.bin', '--run', 'interrupted', '--steps', '3'],
-        cwd = workspace, capture_output = True, text = True, timeout = 20
-    )
-    assert result.returncode == -signal.SIGINT, result.stderr
-    assert result.stderr.splitlines().count('tmt: interrupted') == 1
-    assert 'Traceback' not in result.stderr
+    assert_interrupted(run_script(
+        script, name, entry, 'train', 'start', 'model.json', '11',
+        '--data', 'train.bin', '--eval-data', 'eval.bin', '--run', 'interrupted', '--steps', '3', cwd = workspace
+    ))
 
     run = workspace / 'runs/interrupted'
     record = json.loads((run / 'manifest/model/manifest.json').read_text())
@@ -126,3 +131,22 @@ def test_benchmark_rejects_bad_cola_without_output(workspace, run_cli, benchmark
     assert 'CoLA row 1 has invalid label' in stderr
     assert 'Traceback' not in stderr
     assert not (workspace / 'benchmark.json').exists()
+
+def test_module_benchmark_interrupt(tmp_path):
+    (tmp_path / 'model.safetensors').write_bytes(b'')
+    (tmp_path / 'data/cola').mkdir(parents = True)
+    (tmp_path / 'data/cola/dev.tsv').write_text('toy\t1\t\tWe run.\n')
+    script = '''
+import runpy
+import sys
+
+from tmt.runtime import checkpoint
+
+def interrupt(*args, **kwargs): raise KeyboardInterrupt
+
+checkpoint.load = interrupt
+sys.argv = ['tmt', 'bench', 'bench', 'model.safetensors', 'score.json', '11']
+runpy.run_module('tmt', run_name = '__main__')
+'''
+    assert_interrupted(run_script(script, cwd = tmp_path))
+    assert not (tmp_path / 'score.json').exists()
