@@ -4,87 +4,57 @@ from pathlib import Path
 import json
 
 from tmt.runtime.checkpoint import load_config, validate_config
-from tmt.util.configs import DEFAULT_CONFIG, group_config, ungroup_config
-from tmt.util.validation import ValidationError, tuplify
+from tmt.util.configs import DEFAULT_CONFIG, Opt, TMT0Config
+from tmt.util.validation import ValidationError
 
-def test_config_grouping():
-    assert group_config(DEFAULT_CONFIG) == {
-        'core': {
-            'modules': {'block': DEFAULT_CONFIG['block'], 'loss': DEFAULT_CONFIG['loss']},
-            'dimensions': {
-                'dim': DEFAULT_CONFIG['dim'],
-                'layers': DEFAULT_CONFIG['layers'],
-                'spread': DEFAULT_CONFIG['spread']
-            }
-        },
-        'hparams': {
-            'opt': {
-                'lower': DEFAULT_CONFIG['lr'][0],
-                'upper': DEFAULT_CONFIG['lr'][1],
-                'rate': DEFAULT_CONFIG['lr'][2]
-            },
-            'temp': DEFAULT_CONFIG['temp']
-        },
-        'custom': {}
-    }
+def write_config(path: Path, data) -> Path:
+    path.write_text(data if isinstance(data, str) else json.dumps(data))
+    return path
 
-@pytest.mark.parametrize(('custom'), [
-    {'opensource': 1},
-    {'opensource': (1, 'tmt is open source!')},
-    {'opensource': {'why': 'because open source is better', 'open source forever?': True, 'old': (1, 'tmt is open source!')}}
-], ids = [
-    'scalar', 'tuple', 'dict'
-])
-def test_config_save_load(tmp_path, custom):
-    config = {**DEFAULT_CONFIG, **custom}
-    path: Path = tmp_path / 'model.json'
-
-    path.write_text(json.dumps(group_config(validate_config(config))))
-    assert load_config(path) == config
-
-    loaded: dict = tuplify(json.loads(path.read_text()))
-
-    assert loaded['custom'] == custom
-    loaded['custom'] = {}
-
-    assert ungroup_config(loaded) == DEFAULT_CONFIG
+def test_config_save_load(tmp_path):
+    path = write_config(tmp_path / 'model.json', validate_config(DEFAULT_CONFIG).dump())
+    assert load_config(path) == DEFAULT_CONFIG
 
 @pytest.mark.parametrize(('contents', 'message'), [
     ('{', 'invalid json in path'),
-    ('[]', 'config json'),
+    ('[]', 'config should be of type dict'),
     ('{"core": {}}', "'config' has missing keys.*hparams"),
     ({'core': {}}, "'config\\.core' has missing keys"),
     ({'hparams': {'opt': {}}}, "'config\\.hparams' has missing keys.*temp"),
-    ({'core': []}, 'mapping should be of type'),
-    ({'custom': [1]}, 'config\\.custom should be of type dict'),
-    ({'custom': 'dim'}, 'config\\.custom should be of type dict'),
-    ({'custom': None}, 'config\\.custom should be of type dict'),
+    ({'core': []}, 'config\\.core should be of type dict'),
+    ({'custom': [1]}, 'config\\.custom\\[0\\] should be of type dict'),
+    ({'custom': 'tmt0'}, 'config\\.custom should be of type list'),
+    ({'custom': None}, 'config\\.custom should be of type list'),
+    ({'custom': [{'type': 'tmt0'}]}, "'config\\.custom\\[0\\]' has missing keys: 'data'"),
+    ({'custom': [{'type': 'other', 'data': {}}]}, "'other' is not a known custom format"),
+    ({'custom': [{'type': 'tmt0', 'data': {'spread': 4}}] * 2}, 'should hold each type at most once'),
+    ({'custom': []}, "block 'tmt0' needs a config\\.custom entry of type 'tmt0'"),
     ({'custon': {'probe': 1}}, "'config' has extra keys: 'custon'"),
 ], ids = [
     'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping',
-    'custom-list', 'custom-string', 'custom-null', 'extra-top'
+    'custom-entry', 'custom-string', 'custom-null', 'custom-no-data', 'custom-unknown', 'custom-duplicate',
+    'custom-missing-tmt0', 'extra-top'
 ])
 def test_config_reject_invalid(tmp_path, contents, message):
-    path: Path = tmp_path / 'model.json'
-    if isinstance(contents, dict):
-        contents = json.dumps({**group_config(DEFAULT_CONFIG), **contents})
-    path.write_text(contents)
+    if isinstance(contents, dict): contents = {**DEFAULT_CONFIG.dump(), **contents}
+    path = write_config(tmp_path / 'model.json', contents)
 
     with pytest.raises(ValidationError, match = message):
         load_config(path)
 
-@pytest.mark.parametrize(('group', 'key', 'value', 'message'), [
-    ('dimensions', 'dim', True, 'type mismatch.*dim'),
-    ('dimensions', 'layers', 1.5, 'type mismatch.*layers'),
-    ('dimensions', 'spread', '4', 'type mismatch.*spread'),
-    ('dimensions', 'dim', 0, 'positive'),
-    ('dimensions', 'layers', -1, 'positive'),
-    ('dimensions', 'spread', 0, 'positive'),
+@pytest.mark.parametrize(('section', 'key', 'value', 'message'), [
+    ('core', 'dim', True, 'config\\.core\\.dim should be a number, not a boolean'),
+    ('core', 'layers', 1.5, 'config\\.core\\.layers should be of type int'),
+    ('tmt0', 'spread', '4', 'config\\.custom\\.tmt0\\.spread should be of type int'),
+    ('core', 'dim', 0, "'config\\.core\\.dim' should be positive"),
+    ('core', 'layers', -1, "'config\\.core\\.layers' should be positive"),
+    ('core', 'vocab', 0, "'config\\.core\\.vocab' should be positive"),
+    ('tmt0', 'spread', 0, "'config\\.custom\\.tmt0\\.spread' should be positive"),
     ('modules', 'block', 'missing-block', 'unknown key.*missing-block'),
     ('modules', 'loss', 'missing-loss', 'unknown key.*missing-loss'),
-    ('modules', 'block', 1, 'type mismatch.*block'),
-    ('hparams', 'temp', True, 'type mismatch.*temp'),
-    ('hparams', 'temp', '1', 'type mismatch.*temp'),
+    ('modules', 'block', 1, 'config\\.modules\\.block should be of type str'),
+    ('hparams', 'temp', True, 'config\\.hparams\\.temp should be a number, not a boolean'),
+    ('hparams', 'temp', '1', 'config\\.hparams\\.temp should be of type float'),
     ('hparams', 'temp', -0.1, 'positive'),
     ('hparams', 'temp', float('nan'), 'positive'),
     ('hparams', 'temp', float('inf'), 'finite'),
@@ -95,60 +65,51 @@ def test_config_reject_invalid(tmp_path, contents, message):
     ('opt', 'rate', float('nan'), 'positive'),
     ('opt', 'rate', float('inf'), 'finite'),
     ('opt', 'rate', float('-inf'), 'positive'),
-    ('opt', 'lower', 120000, 'invalid learning rate bounds'),
-    ('modules', 'extra', 1, 'extra keys.*extra'),
-    ('dimensions', 'extra', 1, 'extra keys.*extra'),
-    ('opt', 'extra', 1, 'extra keys.*extra'),
-    ('custom', 'dim', 'override', 'custom model config attempts to override'),
-    ('custom', 'block', 'override', 'custom model config attempts to override'),
-    ('custom', 'temp', 'override', 'custom model config attempts to override'),
-    ('custom', 'lr', 'override', 'custom model config attempts to override'),
+    ('opt', 'lower', 120000, 'config\\.hparams\\.opt\\.upper should be above config\\.hparams\\.opt\\.lower'),
+    ('modules', 'extra', 1, "'config\\.modules' has extra keys: 'extra'"),
+    ('core', 'extra', 1, "'config\\.core' has extra keys: 'extra'"),
+    ('opt', 'extra', 1, "'config\\.hparams\\.opt' has extra keys: 'extra'"),
+    ('tmt0', 'dim', 4, "'config\\.custom\\.tmt0' has extra keys: 'dim'"),
 ], ids = [
-    'dim-bool', 'layers-float', 'spread-string', 'dim-zero', 'layers-negative', 'spread-zero',
+    'dim-bool', 'layers-float', 'spread-string', 'dim-zero', 'layers-negative', 'vocab-zero', 'spread-zero',
     'unknown-block', 'unknown-loss', 'block-type', 'temp-bool', 'temp-string', 'temp-negative', 'temp-nan',
     'temp-inf', 'temp-negative-inf', 'lower-negative', 'upper-negative', 'rate-negative',
     'rate-nan', 'rate-inf', 'rate-negative-inf', 'equal-bounds',
-    'extra-modules', 'extra-dimensions', 'extra-opt',
-    'custom-dim', 'custom-block', 'custom-temp', 'custom-lr'
+    'extra-modules', 'extra-core', 'extra-opt', 'custom-dim'
 ])
-def test_config_rejects_grouped_fields(tmp_path, group, key, value, message):
-    data = group_config(DEFAULT_CONFIG)
-    groups = {
-        **data['core'], 'hparams': data['hparams'],
-        'opt': data['hparams']['opt'], 'custom': data['custom']
+def test_config_rejects_grouped_fields(tmp_path, section, key, value, message):
+    data = DEFAULT_CONFIG.dump()
+    sections = {
+        'core': data['core'], 'modules': data['modules'], 'hparams': data['hparams'],
+        'opt': data['hparams']['opt'], 'tmt0': data['custom'][0]['data']
     }
-    groups[group][key] = value
-    path = tmp_path / 'model.json'
-    path.write_text(json.dumps(data))
+    sections[section][key] = value
+    path = write_config(tmp_path / 'model.json', data)
+
     with pytest.raises(ValidationError, match = message):
         load_config(path)
 
-@pytest.mark.parametrize('lr', [(1, 2), (1, 2, 0.001, 4)], ids = ['short', 'long'])
-def test_config_rejects_lr_length(lr):
-    with pytest.raises(ValidationError, match = 'should hold lower, upper and rate'):
-        validate_config({**DEFAULT_CONFIG, 'lr': lr})
-
 def test_config_accepts_zero_rate_and_temperature(tmp_path):
-    data = group_config(DEFAULT_CONFIG)
+    data = DEFAULT_CONFIG.dump()
     data['hparams']['temp'] = 0.0
     data['hparams']['opt'] = {'lower': 0, 'upper': 1, 'rate': 0.0}
-    path = tmp_path / 'model.json'
-    path.write_text(json.dumps(data))
-    config = load_config(path)
-    assert config['temp'] == 0.0
-    assert config['lr'] == (0, 1, 0.0)
+
+    config = load_config(write_config(tmp_path / 'model.json', data))
+    assert config.hparams.temp == 0.0
+    assert config.hparams.opt == Opt(rate = 0.0, upper = 1, lower = 0)
 
 @pytest.mark.parametrize('value', [0, 1], ids = ['zero', 'one'])
-def test_config_whole_number_temperature_loads_as_float(tmp_path, value):
-    data = group_config(DEFAULT_CONFIG)
+def test_config_whole_number_float_settings_load_as_float(tmp_path, value):
+    data = DEFAULT_CONFIG.dump()
     data['hparams']['temp'] = value
-    data['custom'] = {'count': value}
-    path = tmp_path / 'model.json'
-    path.write_text(json.dumps(data))
-    config = load_config(path)
-    assert type(config['temp']) is float and config['temp'] == value
-    # a custom key has no float default, so its whole number stays an integer
-    assert type(config['count']) is int
+    data['hparams']['opt']['rate'] = value
+
+    config = load_config(write_config(tmp_path / 'model.json', data))
+    assert type(config.hparams.temp) is float and config.hparams.temp == value
+    assert type(config.hparams.opt.rate) is float and config.hparams.opt.rate == value
+    # integer settings stay integers
+    assert type(config.hparams.opt.upper) is int
+    assert type(config.find(TMT0Config).spread) is int
 
 @pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11', True])
 def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call):
@@ -241,21 +202,27 @@ def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize(('mutation', 'message'), [
     ('no-tensors', 'no tensors'), ('bad-json', 'invalid json'),
-    ('version', 'version'), ('model', 'model config'), ('tokenizer', 'tokenizer metadata'),
+    ('version', 'checkpoint version is not 2\\.0'), ('version-int', 'checkpoint version should be of type str'),
+    ('model', 'checkpoint model config should be of type dict'), ('tokenizer', 'tokenizer metadata'),
     ('merges', 'tokenizer merges'),
+    ('dim', 'checkpoint model config\\.core\\.dim should be a number, not a boolean'),
+    ('vocab', 'checkpoint model config is missing core\\.vocab'),
     ('block', "unknown key 'unknown'.*'tmt0'"), ('loss', "unknown key 'unknown'.*'ceonly'"),
-], ids = ['no-tensors', 'json', 'version', 'model', 'tokenizer', 'merges', 'block', 'loss'])
+], ids = ['no-tensors', 'json', 'version', 'version-int', 'model', 'tokenizer', 'merges', 'dim', 'vocab', 'block', 'loss'])
 def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monkeypatch, forbid_call, mutation, message):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
     path, _, _, metadata = saved_checkpoint
     config = json.loads(metadata['tmt'])
-    if mutation == 'version': config['version'] = 1
+    if mutation == 'version': config['version'] = '1.0'
+    if mutation == 'version-int': config['version'] = 2
     if mutation == 'model': config['model'] = None
     if mutation == 'tokenizer': config['tokenizer'] = None
     if mutation == 'merges': config['tokenizer']['merges'] = 5
-    if mutation in ('block', 'loss'): config['model'][mutation] = 'unknown'
+    if mutation == 'dim': config['model']['core']['dim'] = True
+    if mutation == 'vocab': del config['model']['core']['vocab']
+    if mutation in ('block', 'loss'): config['model']['modules'][mutation] = 'unknown'
     meta = '{' if mutation == 'bad-json' else json.dumps(config)
     envelope = {'__metadata__': {'tmt': meta}}
     if mutation != 'no-tensors': envelope['dummy'] = {}
@@ -264,6 +231,30 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monke
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     monkeypatch.setattr(mx, 'load', forbid_call)
     with pytest.raises(ValidationError, match = message): checkpoint.load(path)
+
+def test_checkpoint_vocab_mismatch_precedes_read(saved_checkpoint, monkeypatch, forbid_call):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    path, _, tensors, metadata = saved_checkpoint
+    config = json.loads(metadata['tmt'])
+    config['model']['core']['vocab'] = 258  # one merge's worth, but the checkpoint holds none
+    mx.save_safetensors(path, tensors, metadata = {'tmt': json.dumps(config)})
+
+    monkeypatch.setattr(mx, 'load', forbid_call)
+    with pytest.raises(ValidationError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
+        checkpoint.load(path)
+
+def test_checkpoint_save_rejects_other_config(tmp_path, model_init, model_settings):
+    from tmt.runtime import checkpoint
+
+    model = model_init()
+    assert model.config == model_settings.replace('core', vocab = 257)
+
+    path = tmp_path / 'model.safetensors'
+    with pytest.raises(ValidationError, match = "saved config does not match the model's config"):
+        checkpoint.save(path, model, model_settings, None)
+    assert not path.exists()
 
 @pytest.mark.parametrize(('fault', 'message'), [
     ('missing', 'missing keys.*decoder.decode.weight'),

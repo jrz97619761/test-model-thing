@@ -1,5 +1,5 @@
 from tmt.runtime.checkpoint import DummyByteFiles
-from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, Intervals, Sampling, group_config
+from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, Intervals, Sampling
 from tmt.runtime.runtime import run_manifest, sweep_manifest
 
 INTERVALS = Intervals(5, 10, 15, 20)
@@ -16,7 +16,7 @@ def test_run_manifest():
     )
 
     assert record == {
-        'model': group_config(DEFAULT_CONFIG),
+        'model': DEFAULT_CONFIG.dump(),
         'data': {
             'train': {'glob': 'data/train/**', 'files': []},
             'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024}
@@ -45,7 +45,7 @@ def test_sweep_manifest():
     )
 
     assert record == {
-        'model': group_config(DEFAULT_CONFIG),
+        'model': DEFAULT_CONFIG.dump(),
         'grid': DEFAULT_GRID,
         'data': {
             'train': {'glob': 'data/train/**', 'files': []},

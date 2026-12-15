@@ -19,16 +19,16 @@ class ModelInputs(NamedTuple):
     end: bool  # current is the document's last token, so the target is the stop token
 
 class Encoder(nn.Module):
-    def __init__(self, config: configs.Config, vocab: int) -> None:
+    def __init__(self, config: configs.Config) -> None:
         super().__init__()
-        self.embed = nn.Embedding(vocab, config['dim'])
+        self.embed = nn.Embedding(config.core.vocab, config.core.dim)
 
     def __call__(self, x: mx.array) -> mx.array: return self.embed(x)
 
 class Decoder(nn.Module):
-    def __init__(self, config: configs.Config, vocab: int) -> None:
+    def __init__(self, config: configs.Config) -> None:
         super().__init__()
-        self.decode = nn.Linear(config['dim'], vocab)
+        self.decode = nn.Linear(config.core.dim, config.core.vocab)
 
     def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
         logits = self.decode(x)
@@ -42,7 +42,7 @@ class Optimizer:
         self.compiled = None
 
     def lr(self, step: mx.array) -> mx.array:
-        lower, upper, rate = self.config['lr']
+        lower, upper, rate = self.config.hparams.opt.lower, self.config.hparams.opt.upper, self.config.hparams.opt.rate
 
         progress = mx.clip(
             (step.astype(mx.float32) + 1.0 - float(lower)) / float(upper - lower),
@@ -71,20 +71,25 @@ class Model(nn.Module):
         super().__init__()
 
         self.tokenizer = tokenizers.Tokenizer() if merges is None else tokenizers.BPE(merges)
+        # the tokenizer decides the vocabulary; a config that names one has to agree with it
+        if config.core.vocab is None: config = config.replace('core', vocab = self.tokenizer.size)
+        validation.require(
+            config.core.vocab == self.tokenizer.size,
+            f'config.core.vocab is {config.core.vocab}, but the tokenizer has {self.tokenizer.size} tokens'
+        )
+
         self.config = config
 
-        vocab = self.tokenizer.size
+        validation.key_exists(config.modules.block, blocks.BLOCKS)
+        validation.key_exists(config.modules.loss, blocks.LOSSES)
 
-        validation.key_exists(config['block'], blocks.BLOCKS)
-        validation.key_exists(config['loss'], blocks.LOSSES)
-
-        self.encoder = Encoder(config, vocab)
-        self.decoder = Decoder(config, vocab)
+        self.encoder = Encoder(config)
+        self.decoder = Decoder(config)
 
         self.optimizer = Optimizer(config)
 
-        self.blocks: list[blocks.Block] = [blocks.BLOCKS[config['block']].cls(config, vocab) for _ in range(config['layers'])]
-        self.loss: blocks.Loss = blocks.LOSSES[config['loss']].cls(config)
+        self.blocks: list[blocks.Block] = [blocks.BLOCKS[config.modules.block].cls(config) for _ in range(config.core.layers)]
+        self.loss: blocks.Loss = blocks.LOSSES[config.modules.loss].cls(config)
 
         for block in self.blocks:
             validation.instance(block, blocks.Block, 'block')
@@ -121,9 +126,10 @@ class Model(nn.Module):
 
     def sample(self, output: mx.array, key: mx.array | None = None) -> mx.array:
         probs = mx.softmax(output)
-        entropy = -mx.sum(probs * mx.log(probs + 1e-8)) / mx.log(mx.array(float(self.tokenizer.size)))
+        entropy = -mx.sum(probs * mx.log(probs + 1e-8)) / mx.log(mx.array(float(self.config.core.vocab)))
 
-        temp = mx.maximum(0.1, self.config['temp'] * (1.0 - self.config['temp'] * entropy)).item()
+        temp = self.config.hparams.temp
+        temp = mx.maximum(0.1, temp * (1.0 - temp * entropy)).item()
         return mx.random.categorical(output / temp, key = key)
 
     def step(self, byte: mx.array, probes: list[mx.array] = [], frozen: bool = False) -> tuple[blocks.FwdOutput, tuple[mx.array, mx.array]]:

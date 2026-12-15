@@ -13,7 +13,7 @@ import tmt.util.configs as configs
 
 def setup_sweep(tmp_path, model_settings, grid):
     config = tmp_path / 'model.json'
-    config.write_text(json.dumps(configs.group_config(checkpoint.validate_config(model_settings))))
+    config.write_text(json.dumps(checkpoint.validate_config(model_settings).dump()))
     grid_path = tmp_path / 'grid.json'
     grid_path.write_text(json.dumps(grid))
     paths = [tmp_path / f'{name}.bin' for name in ('train', 'eval', 'dev')]
@@ -31,12 +31,19 @@ def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
     ({'seed': [-1]}, 'sweep grid seed'),
     ({'seed': [2 ** 64]}, 'sweep grid seed'),
     ({'seed': [True]}, "'sweep grid seed' should be an integer, not a boolean"),
-    ({'tokenizer': [None]}, 'cannot set tokenizer, use train start --bpe'),
-    ({'dim': [0]}, "config key 'dim'.*positive"),
-    ({'block': ['missing']}, "unknown key 'missing'"),
-    ({'dim': 4}, "axis 'dim' should be of type list"),
-    ({'layer': [1]}, "sweep grid key 'layer' is not a model setting"),
-], ids = ['list', 'empty-axis', 'seed-low', 'seed-high', 'seed-bool', 'tokenizer', 'dim-zero', 'unknown-block', 'axis-scalar', 'misspelled'])
+    ({'tokenizer': [None]}, "sweep grid key 'tokenizer' is not a model setting"),
+    ({'core': {'dim': [0]}}, "'config\\.core\\.dim' should be positive"),
+    ({'modules': {'block': ['missing']}}, "unknown key 'missing'"),
+    ({'core': {'dim': 4}}, "axis 'core\\.dim' should be of type list"),
+    ({'core': [4]}, "section 'core' should be of type dict"),
+    ({'core': {'layer': [1]}}, "sweep grid key 'core\\.layer' is not a model setting"),
+    ({'dim': [4]}, "sweep grid key 'dim' is not a model setting"),
+    ({'custom': [{'type': 'tmt0', 'data': {'spred': [1]}}]}, "sweep grid key 'custom\\.tmt0\\.spred' is not a model setting"),
+    ({'custom': [{'type': 'other', 'data': {}}]}, "type 'other' is not in the base config"),
+], ids = [
+    'list', 'empty-axis', 'seed-low', 'seed-high', 'seed-bool', 'tokenizer', 'dim-zero', 'unknown-block',
+    'axis-scalar', 'section-list', 'misspelled', 'flat-key', 'custom-misspelled', 'custom-type'
+])
 def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid, message):
     paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
@@ -76,7 +83,7 @@ def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
     assert best == min(rows, key = lambda row: row['eval']['full']['bpb'])
     record = json.loads((output / 'sweep.json').read_text())
     assert record['grid'] == {'seed': [11, 22]}
-    assert record['model'] == configs.group_config(checkpoint.validate_config(model_settings))
+    assert record['model'] == model_settings.dump()
     assert record['training'] == {'seed': 11, 'updates': 1}
     assert record['progress'] == {'completed': 2, 'current': 2}
     assert record['run']['status'] == 'complete'
@@ -97,30 +104,44 @@ def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
         assert manifest['run']['status'] == 'complete'
         assert manifest['training']['seed'] == row['training']['seed']
 
-def test_sweep_varies_list_settings(tmp_path, model_settings):
-    settings = {**model_settings, 'probe': (1, 2)}
-    paths, grid, config = setup_sweep(tmp_path, settings, {'lr': [[1, 2, 0.001], [1, 3, 0.002]], 'probe': [[3, 4]]})
+def test_sweep_varies_nested_settings(tmp_path, model_settings):
+    grid = {
+        'core': {'dim': [4, 8]}, 'hparams': {'temp': [1]},
+        'custom': [{'type': 'tmt0', 'data': {'spread': [2]}}]
+    }
+    paths, grid, config = setup_sweep(tmp_path, model_settings, grid)
     output = tmp_path / 'out'
     run_sweep(paths, grid, config, output)
     rows = [json.loads(line) for line in (output / 'results.jsonl').read_text().splitlines()]
-    assert [row['model']['hparams']['opt'] for row in rows] == [
-        {'lower': 1, 'upper': 2, 'rate': 0.001}, {'lower': 1, 'upper': 3, 'rate': 0.002},
-    ]
-    assert [row['model']['custom'] for row in rows] == [{'probe': [3, 4]}] * 2
+    assert [row['model']['core']['dim'] for row in rows] == [4, 8]
+    assert [row['model']['hparams']['temp'] for row in rows] == [1.0, 1.0]
+    assert [row['model']['custom'] for row in rows] == [[{'type': 'tmt0', 'data': {'spread': 2}}]] * 2
+    assert [row['model']['hparams']['opt'] for row in rows] == [model_settings.dump()['hparams']['opt']] * 2
 
-def test_sweep_candidate_tuplifies_list_values(model_settings):
-    config = {**checkpoint.validate_config(model_settings), 'probe': (1, 2)}
-    runtime.validate_grid({'lr': [[1, 2, 0.001]], 'probe': [[3, 4]]}, config)
-    index, seed, candidate = runtime.sweep_candidate(1, 11, ['lr', 'probe', 'seed'], ([1, 2, 0.001], [3, 4], 22), config)
+def test_sweep_candidate_overrides_paths(model_settings):
+    axes = runtime.validate_grid({'core': {'dim': [8]}, 'custom': [{'type': 'tmt0', 'data': {'spread': [2]}}], 'seed': [22]}, model_settings)
+    assert list(axes) == [('core', 'dim'), ('custom', 'tmt0', 'spread'), ('seed', )]
+
+    index, seed, candidate = runtime.sweep_candidate(1, 11, list(axes), (8, 2, 22), model_settings)
     assert (index, seed) == (1, 22)
-    # a tuple never equals a list, so this also checks that JSON lists became tuples
-    assert candidate == {**config, 'lr': (1, 2, 0.001), 'probe': (3, 4)}
+    assert candidate.core == configs.Core(dim = 8, layers = 1)
+    assert candidate.custom == (configs.TMT0Config(spread = 2), )
+    assert (candidate.hparams, candidate.modules) == (model_settings.hparams, model_settings.modules)
 
 def test_sweep_candidate_whole_number_temperature_is_float(model_settings):
-    config = checkpoint.validate_config(model_settings)
-    runtime.validate_grid({'temp': [1]}, config)
-    candidate = runtime.sweep_candidate(1, 11, ['temp'], (1, ), config).config
-    assert type(candidate['temp']) is float and candidate['temp'] == 1.0
+    axes = runtime.validate_grid({'hparams': {'temp': [1]}}, model_settings)
+    candidate = runtime.sweep_candidate(1, 11, list(axes), (1, ), model_settings).config
+    assert type(candidate.hparams.temp) is float and candidate.hparams.temp == 1.0
+
+@pytest.mark.parametrize(('opt', 'valid'), [
+    ({'lower': [1], 'upper': [2]}, True),
+    ({'lower': [50000], 'upper': [45000]}, False),
+], ids = ['valid-pair', 'invalid-pair'])
+def test_validate_grid_checks_bound_pairs(model_settings, opt, valid):
+    grid = {'hparams': {'opt': opt}}
+    if valid: runtime.validate_grid(grid, model_settings)
+    else:
+        with pytest.raises(ValidationError, match = 'upper should be above'): runtime.validate_grid(grid, model_settings)
 
 @pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
 def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch, error, status):

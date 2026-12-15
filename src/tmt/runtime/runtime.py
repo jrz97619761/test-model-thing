@@ -65,7 +65,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     validation.require(steps >= 0, 'cannot have negative generation length')
 
     model.reset()
-    if temp >= 0.0: model.config['temp'] = temp
+    if temp >= 0.0: model.config = model.config.replace('hparams', temp = temp)
 
     generated = bytearray()
     with checkpoint.preserve_seed():
@@ -96,7 +96,7 @@ def run_manifest(
     start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str
 ) -> dict[str, Any]:
     return {
-        'model': configs.group_config(checkpoint.validate_config(config)),
+        'model': checkpoint.validate_config(config).dump(),
         'data': {
             'train': {
                 'glob': train_files.pattern,
@@ -168,7 +168,7 @@ class TrainingRun:
             with checkpoint.preserve_seed():
                 checkpoint.seed(self.seed)
                 self.model = model.Model(config, merges)
-                self.config = config
+                self.config = self.model.config  # with core.vocab filled in from the tokenizer
 
         # BPE can merge a short eval budget into single tokens, which leaves eval nothing to score;
         # check before training so the first eval cannot fail after steps that were never saved
@@ -431,7 +431,7 @@ def inspect(path: validation.FilePath) -> dict[str, Any]:
     summary = {
         'opt_step': int(model.optimizer.opt.state['step'].item()),
         'param_count': model.count(),
-        'config': configs.group_config(checkpoint.validate_config(config)),
+        'config': checkpoint.validate_config(config).dump(),
         'run': None
     }
 
@@ -451,27 +451,16 @@ def inspect(path: validation.FilePath) -> dict[str, Any]:
 
 # sweep run
 
-def validate_grid(grid: Any, config: configs.Config) -> None:
-    validation.instance(grid, dict, 'sweep grid')
-    for key, axis in grid.items():
-        validation.instance(key, str, 'sweep grid key')
-        validation.require(key != 'tokenizer', 'sweep grid cannot set tokenizer, use train start --bpe')
+def validate_grid(grid: Any, config: configs.Config) -> dict[configs.SettingPath, list[Any]]:
+    axes = configs.grid_axes(grid, config)
+    for value in axes.get(('seed', ), []): validation.seed(value, 'sweep grid seed')
 
-        # a misspelled key would otherwise become a new custom setting, and every candidate would match
-        validation.require(
-            key == 'seed' or key in config,
-            f'sweep grid key {key!r} is not a model setting; add custom settings to the base config\'s custom section first'
-        )
+    # settings can depend on each other (opt.lower < opt.upper), so check every candidate before the first run
+    paths = [path for path in axes if path != ('seed', )]
+    for values in itertools.product(*(axes[path] for path in paths)):
+        checkpoint.validate_config(configs.override(config, dict(zip(paths, values))))
 
-        validation.instance(axis, list, f'sweep grid axis {key!r}')
-        validation.require(axis, f'sweep grid axis {key!r} must be nonempty')
-
-        for value in axis:
-            if key == 'seed': validation.seed(value, 'sweep grid seed')
-            else:
-                candidate = dict(config)
-                candidate[key] = configs.normalize(key, value)  # as a loaded config would hold it
-                checkpoint.validate_config(candidate)
+    return axes
 
 def sweep_manifest(
     config: configs.Config, grid: configs.Grid,
@@ -481,7 +470,7 @@ def sweep_manifest(
     completed: int, current: int, start: str, status: str, error_type: str, error_msg: str
 ) -> dict[str, Any]:
     return {
-        'model': configs.group_config(checkpoint.validate_config(config)),
+        'model': checkpoint.validate_config(config).dump(),
         'grid': grid,
         'data': {
             'train': {
@@ -529,14 +518,13 @@ class SweepRun(NamedTuple):
     checkpoint: Path
     score: dict[str, Any]
 
-def sweep_candidate(index: int, seed: int, keys: list[str], values: tuple[Any, ...], config: configs.Config) -> SweepCandidate:
-    overrides = {key: configs.normalize(key, value) for key, value in zip(keys, values)}
-    run_seed = overrides.pop('seed', seed)
+def sweep_candidate(
+    index: int, seed: int, paths: list[configs.SettingPath], values: tuple[Any, ...], config: configs.Config
+) -> SweepCandidate:
+    overrides = dict(zip(paths, values))
+    run_seed = overrides.pop(('seed', ), seed)
 
-    run_config = dict(config)
-    run_config.update(overrides)
-
-    return SweepCandidate(index, run_seed, run_config)
+    return SweepCandidate(index, run_seed, configs.override(config, overrides))
 
 def sweep_run(
     candidate: SweepCandidate, output: Path, name: str,
@@ -551,7 +539,7 @@ def sweep_run(
     manifest_dir.mkdir(parents = True, exist_ok = True)
     files.write_json(
         manifest_dir / 'model.json',
-        configs.group_config(checkpoint.validate_config(candidate.config))
+        checkpoint.validate_config(candidate.config).dump()
     )
 
     checkpoint_dir = run_path / f'{name}_{candidate.index:04d}.safetensors'
@@ -571,7 +559,7 @@ def sweep_result(
     updates: int, max_bytes: int
 ) -> dict[str, Any]:
     return {
-        'model': configs.group_config(checkpoint.validate_config(candidate.config)),
+        'model': checkpoint.validate_config(candidate.config).dump(),
         'param_count': run.model.count(),
         'data': {
             'train': {'glob': data.pattern},
@@ -600,8 +588,8 @@ def sweep(
     config = checkpoint.load_config(config_path)
 
     grid = files.read_json(grid_path)
-    validate_grid(grid, config)
-    keys = list(grid)
+    axes = validate_grid(grid, config)
+    paths = list(axes)
 
     train_files = checkpoint.ByteFiles(data)
     eval_files = checkpoint.ByteFiles(eval_data).validate(max_bytes, 'eval')
@@ -631,10 +619,10 @@ def sweep(
 
     try:
         for index, values in enumerate(
-            itertools.product(*(grid[key] for key in keys)), 1
+            itertools.product(*(axes[path] for path in paths)), 1
         ):
             current = index
-            candidate = sweep_candidate(index, seed, keys, values, config)
+            candidate = sweep_candidate(index, seed, paths, values, config)
 
             run = sweep_run(
                 candidate, output, name,

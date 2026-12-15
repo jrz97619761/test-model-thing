@@ -5,12 +5,13 @@ import pytest
 
 from tmt.model.tokenizers import BPE
 from tmt.runtime import runtime
+from tmt.util.configs import DEFAULT_CONFIG
 from tmt.util.validation import ValidationError
 
 class ScriptedModel:
     def __init__(self, tokens):
         self.tokenizer = BPE([[97, 98]])
-        self.config = {'temp': 0.75}
+        self.config = DEFAULT_CONFIG
         self.state = [42]
         self.tokens = iter(tokens)
         self.calls = 0
@@ -100,7 +101,7 @@ def test_effective_temperature_floor(model_init, monkeypatch):
     monkeypatch.setattr(mx.random, 'categorical', categorical)
     logits = mx.arange(257).astype(mx.float32) / 256
     for temp in (0.0, 0.05, 0.1):
-        model.config['temp'] = temp
+        model.config = model.config.replace('hparams', temp = temp)
         assert model.sample(logits).item() == 65
     expected = (logits / 0.1).tolist()
     for actual in seen:
@@ -109,4 +110,4 @@ def test_effective_temperature_floor(model_init, monkeypatch):
     model = model_init()
     monkeypatch.setattr(model, 'sample', lambda logits: mx.array(256))
     assert runtime.generate(model, 'a', 1, 11, temp = 0.0) == b''
-    assert model.config['temp'] == 0.0
+    assert model.config.hparams.temp == 0.0

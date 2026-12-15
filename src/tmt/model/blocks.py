@@ -5,7 +5,7 @@ import mlx.nn as nn
 import mlx.utils as util
 
 import math
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import tmt.util.validation as validation
 import tmt.util.configs as configs
@@ -52,11 +52,16 @@ class Entry(NamedTuple):
 # base classes
 
 class Block(nn.Module):
-    def __init__(self, config: configs.Config, vocab: int) -> None:
+    customtype: ClassVar[type[configs.CustomConfig] | None] = None  # the config.custom format this block reads, if any
+
+    def __init__(self, config: configs.Config) -> None:
         super().__init__()
 
         self.config = config
-        self.vocab = vocab
+        self.custom = None if self.customtype is None else config.find(self.customtype)
+
+        if self.customtype is not None:
+            validation.require(self.custom is not None, f'block needs a config.custom entry of type {self.customtype.type!r}')
 
         self.schema = None
 
@@ -175,19 +180,22 @@ class Loss:
 # implementations
 
 class TMT0Block(Block):
-    def __init__(self, config: configs.Config, vocab: int) -> None:
-        super().__init__(config, vocab)
+    customtype = configs.TMT0Config
+
+    def __init__(self, config: configs.Config) -> None:
+        super().__init__(config)
+        dim = config.core.dim
 
         # decay
-        halflives = mx.exp(mx.linspace(0.0, math.log(float(config['spread'])), config['dim']))
+        halflives = mx.exp(mx.linspace(0.0, math.log(float(self.custom.spread)), dim))
         retention = mx.exp(-math.log(2.0) / halflives)
         self.decay = mx.log(retention) - mx.log1p(-retention)
 
         # states and traces
-        self.states = mx.zeros((config['dim'],))
-        self.decaytrace = mx.zeros((config['dim'],))
+        self.states = mx.zeros((dim,))
+        self.decaytrace = mx.zeros((dim,))
         self.embedids = mx.zeros((0,), dtype = mx.int32)
-        self.embedrows = mx.zeros((0, config['dim']))
+        self.embedrows = mx.zeros((0, dim))
 
         self._slots: dict[int, int] = {}
         self._pending: int | None = None
@@ -195,8 +203,8 @@ class TMT0Block(Block):
         self.freezeall()
 
         # modules
-        self.norm = nn.LayerNorm(config['dim'])
-        self.weights = nn.Linear(config['dim'], config['dim'], bias = False)
+        self.norm = nn.LayerNorm(dim)
+        self.weights = nn.Linear(dim, dim, bias = False)
         self.silu = nn.SiLU()
     
     @property
@@ -267,7 +275,7 @@ class TMT0Block(Block):
 
         values = ids.tolist()
         validation.require(len(set(values)) == len(values), 'tmt0 embedding trace ids are not unique')
-        validation.require(all(0 <= value < self.vocab for value in values), 'tmt0 embedding trace id outside vocabulary')
+        validation.require(all(0 <= value < self.config.core.vocab for value in values), 'tmt0 embedding trace id outside vocabulary')
 
     def restore(self, fields: Fields) -> None:
         self.validate(self.fields(), fields)
@@ -279,7 +287,7 @@ class TMT0Block(Block):
         self._pending = None
 
     def dense_embedtrace(self) -> mx.array:
-        return mx.zeros((self.vocab, self.embedrows.shape[1])).at[self.embedids].add(self.embedrows)
+        return mx.zeros((self.config.core.vocab, self.embedrows.shape[1])).at[self.embedids].add(self.embedrows)
 
 class CEOnlyLoss(Loss):
     nll = 'ce'

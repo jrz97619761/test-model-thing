@@ -83,7 +83,8 @@ def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settin
         ('running', 0, 0), ('running', 2, 2), ('running', 4, 4), ('running', 5, 5), ('complete', 5, 5)]
     final = manifest(run)
     assert final == records[-1]
-    assert final['model'] == configs.group_config(checkpoint.validate_config(model_settings))
+    # the run records the config its model holds, with core.vocab filled in from the tokenizer
+    assert final['model'] == model_settings.replace('core', vocab = 257).dump()
     assert final['intervals'] == {'log': 3, 'save': 2, 'eval': 100, 'sample': 100}
     assert final['sampling'] == {'prompt': 'A', 'seed': 7, 'length': 2}
     assert final['training'] == {'seed': 11, 'updates': 5, 'resume': False}

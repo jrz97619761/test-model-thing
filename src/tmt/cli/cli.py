@@ -32,7 +32,7 @@ def init(path: Path, wipe: bool):
         folder.mkdir(parents = True, exist_ok = True)
 
     with setup.CONSOLE.status('Setting up workspace...') as status:
-        for file, value in (('model.json', configs.group_config(configs.DEFAULT_CONFIG)), ('grid.json', configs.DEFAULT_GRID)):
+        for file, value in (('model.json', configs.DEFAULT_CONFIG.dump()), ('grid.json', configs.DEFAULT_GRID)):
             if setup.can_write(workspace / file, status): files.write_json(workspace / file, value)
 
         make_folder(workspace / 'runs', status)

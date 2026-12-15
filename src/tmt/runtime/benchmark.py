@@ -21,7 +21,7 @@ type CoLAData = list[tuple[bytes, int]]
 class CoLAHead(nn.Module):
     def __init__(self, config: configs.Config) -> None:
         super().__init__()
-        self.head = nn.Linear(config['dim'], 2)
+        self.head = nn.Linear(config.core.dim, 2)
         self.opt = opt.AdamW(learning_rate = 1e-3)
 
     def __call__(self, x: mx.array) -> mx.array: return self.head(x)
@@ -68,8 +68,8 @@ def cola_rollout(model: model.Model, sentence: bytes) -> mx.array:
     validation.instance(features, mx.array, 'CoLA features')
 
     validation.require(
-        tuple(features.shape) == (model.config['dim'], ),
-        f'CoLA features should have shape {(model.config['dim'], )}, got {tuple(features.shape)}'
+        tuple(features.shape) == (model.config.core.dim, ),
+        f'CoLA features should have shape {(model.config.core.dim, )}, got {tuple(features.shape)}'
     )
 
     model.evaluate()
