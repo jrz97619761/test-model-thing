@@ -39,8 +39,9 @@ class BPE(Tokenizer):
                 validation.require(0 <= token < self.size, f'bpe merge must be pair of two existing non-stop tokens, not {token}')
                 validation.require(tuple(pair) not in self.ranks, f'bpe pair {tuple(pair)} is duplicated')
 
+            first, second = pair
             self.ranks[tuple(pair)] = self.size
-            self.vocab.append(self.vocab[pair[0]] + self.vocab[pair[1]])
+            self.vocab.append(self.vocab[first] + self.vocab[second])
 
     def encode(self, data: bytes) -> list[int]: return BPE.merge(data, self.ranks)
 
@@ -79,6 +80,10 @@ class BPE(Tokenizer):
 
         return [token for token, kept in zip(tokens, alive) if kept]
 
+def validate_merges(merges: Merges, source: validation.FilePath) -> None:
+    validation.require(merges, f'{str(source)!r} gave no merges, is the tokenizer file empty or invalid?')
+    BPE(merges)
+
 class BPEConverter:
     @staticmethod
     def tmt(config: Any) -> Merges:
@@ -91,7 +96,7 @@ class BPEConverter:
     @staticmethod
     def huggingface(config: Any) -> Merges:
         validation.instance(config, dict, 'hf tokenizer')
-        validation.key_difference(config, ['model'], 'hf tokenizer', strict = False, banned = ['normalizer', 'pre_tokenizer', 'added_tokens'])
+        validation.key_difference(config, ['model'], 'hf tokenizer', extra = False, banned = ['normalizer', 'pre_tokenizer', 'added_tokens'])
 
         validation.instance(config.get('model'), dict, 'hf tokenizer model')
         validation.instance(config['model'].get('merges'), list, 'hf tokenizer merges list')
@@ -119,8 +124,9 @@ class BPEConverter:
 
             validation.require(''.join(pair) not in ids, f'byte pair {tuple(pair)} is duplicated')
 
-            ids[''.join(pair)] = 257 + len(merges)
-            merges.append((ids[pair[0]], ids[pair[1]]))
+            first, second = pair
+            ids[first + second] = 257 + len(merges)
+            merges.append((ids[first], ids[second]))
 
         return merges
 

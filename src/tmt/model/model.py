@@ -7,21 +7,26 @@ import mlx.utils as util
 
 import tmt.model.blocks as blocks
 import tmt.model.tokenizers as tokenizers
+
 import tmt.util.validation as validation
+import tmt.util.configs as configs
 
-from typing import Any
+from typing import Any, NamedTuple
 
-type ModelInputs = tuple[int, int, bool]
+class ModelInputs(NamedTuple):
+    current: int
+    target: int
+    end: bool  # current is the document's last token, so the target is the stop token
 
 class Encoder(nn.Module):
-    def __init__(self, config: blocks.Config, aux: blocks.Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         super().__init__()
         self.embed = nn.Embedding(aux['vocab'], config['dim'])
 
     def __call__(self, x: mx.array) -> mx.array: return self.embed(x)
 
 class Decoder(nn.Module):
-    def __init__(self, config: blocks.Config, aux: blocks.Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         super().__init__()
         self.decode = nn.Linear(config['dim'], aux['vocab'])
 
@@ -30,7 +35,7 @@ class Decoder(nn.Module):
         return logits, mx.softmax(logits)[256:257]
 
 class Optimizer:
-    def __init__(self, config: blocks.Config, aux: blocks.Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         self.config = config
         self.aux = aux
 
@@ -38,12 +43,13 @@ class Optimizer:
         self.compiled = None
 
     def lr(self, step: mx.array) -> mx.array:
+        lower, upper, rate = self.config['lr']
+
         progress = mx.clip(
-            (step.astype(mx.float32) + 1.0 - float(self.config['lr'][0]))
-            / float(self.config['lr'][1] - self.config['lr'][0]),
+            (step.astype(mx.float32) + 1.0 - float(lower)) / float(upper - lower),
             0.0, 1.0
         )
-        return self.config['lr'][2] * (1.0 - 0.9 * progress)
+        return rate * (1.0 - 0.9 * progress)
 
     def apply(self, model: Model, grads: blocks.GradTree) -> None:
         if self.compiled is None:
@@ -62,13 +68,13 @@ class Optimizer:
     def evaluate(self, model: Model) -> None: mx.eval(model.parameters(), self.opt.state)
 
 class Model(nn.Module):
-    def __init__(self, config: blocks.Config, merges: tokenizers.Merges | None = None) -> None:
+    def __init__(self, config: configs.Config, merges: tokenizers.Merges | None = None) -> None:
         super().__init__()
 
         self.tokenizer = tokenizers.Tokenizer() if merges is None else tokenizers.BPE(merges)
         self.config = config
 
-        self.aux: blocks.Config = {'vocab': self.tokenizer.size}
+        self.aux: configs.Config = {'vocab': self.tokenizer.size}
 
         validation.key_exists(config['block'], blocks.BLOCKS)
         validation.key_exists(config['loss'], blocks.LOSSES)
@@ -78,8 +84,8 @@ class Model(nn.Module):
 
         self.optimizer = Optimizer(config, self.aux)
 
-        self.blocks: list[blocks.Block] = [blocks.BLOCKS[config['block']](config, self.aux) for _ in range(config['layers'])]
-        self.loss: blocks.Loss = blocks.LOSSES[config['loss']](config, self.aux)
+        self.blocks: list[blocks.Block] = [blocks.BLOCKS[config['block']].cls(config, self.aux) for _ in range(config['layers'])]
+        self.loss: blocks.Loss = blocks.LOSSES[config['loss']].cls(config, self.aux)
 
         for block in self.blocks:
             validation.instance(block, blocks.Block, 'block')
@@ -135,7 +141,7 @@ class Model(nn.Module):
             states.append(state)
             auxiliary.append(aux)
 
-        return (x, states, auxiliary), self.decoder(x)
+        return blocks.FwdOutput(x, states, auxiliary), self.decoder(x)
 
     def train_step(self, inputs: ModelInputs, metrics: dict[str, float] | None = None) -> tuple[mx.array, ...]:
         current, target, _ = inputs
@@ -169,7 +175,7 @@ class Model(nn.Module):
             grad = grads['blocks'][i]
             templates = dict(util.tree_flatten(grad))
 
-            adjusted, traces, aux = block.grads((byte, states[i], auxiliary[i]), grad, probegrads[i])
+            adjusted, traces, aux = block.grads(blocks.BwdInput(byte, states[i], auxiliary[i]), grad, probegrads[i])
             validation.arrays_match(dict(util.tree_flatten(adjusted)), templates, 'adjusted gradient')
 
             grads['blocks'][i] = adjusted
@@ -201,7 +207,8 @@ class Model(nn.Module):
 
     def __call__(self, inputs: ModelInputs, frozen: bool) -> tuple[mx.array, ...]:
         if frozen:
-            _, (output, stop) = self.step(mx.array(inputs[0]), frozen = True)
+            current, _, _ = inputs
+            _, (output, stop) = self.step(mx.array(current), frozen = True)
             self.evaluate()
         else: _, (output, stop) = self.train_step(inputs)
 

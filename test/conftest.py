@@ -12,14 +12,14 @@ def forbid_call():
 
 @pytest.fixture
 def model_settings():
-    from tmt.runtime.checkpoint import DEFAULT_CONFIG
+    from tmt.util.configs import DEFAULT_CONFIG
     return {**DEFAULT_CONFIG, 'dim': 4, 'layers': 1, 'spread': 4}
 
 @pytest.fixture
 def model_init(model_settings):
     from tmt.runtime.checkpoint import preserve_seed, seed
     from tmt.model.model import Model
-    from tmt.model.blocks import Config
+    from tmt.util.configs import Config
 
     def create(overrides: Config = {}, model_seed = 11):
         with preserve_seed():
