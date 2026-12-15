@@ -1,8 +1,49 @@
 import tmt.util.validation as validation
 
 import json
-from typing import Any, Literal
+import os
+import stat
+import tempfile
+from contextlib import contextmanager
+from typing import Any, Iterator, Literal
 from pathlib import Path
+
+# complete file writes
+
+@contextmanager
+def atomic_output(
+    path: validation.FilePath, *, exclusive: bool = False, mode: int = 0o666, suffix: str = ''
+) -> Iterator[Path]:
+    """Write a complete file, then publish it after the caller closes its writer."""
+
+    path = Path(path)
+    if not exclusive and path.is_symlink():
+        path = path.resolve()
+
+    # A private directory lets the staging file use normal umask-filtered permissions.
+    with tempfile.TemporaryDirectory(dir = path.parent, prefix = '.tmt-') as directory:
+        temp = Path(directory) / f'output{suffix}'
+        temp.touch(mode = mode, exist_ok = False)
+        yield temp
+
+        with temp.open('r+b') as file:
+            if not exclusive:
+                try: existing_mode = stat.S_IMODE(path.stat().st_mode)
+                except FileNotFoundError: pass
+                else: temp.chmod(existing_mode)
+
+            os.fsync(file.fileno())
+
+        if exclusive:
+            # Creating the destination link fails atomically if any entry already exists.
+            os.link(temp, path)
+        else:
+            temp.replace(path)
+
+def write_bytes(path: validation.FilePath, data: bytes) -> int:
+    with atomic_output(path) as temp:
+        size = temp.write_bytes(data)
+    return size
 
 # text
 
@@ -12,7 +53,8 @@ def read_text(path: validation.FilePath) -> str:
             return file.read()
 
 def write_text(path: validation.FilePath, text: str, exclusive: bool = False) -> str:
-    with open(path, 'x' if exclusive else 'w', encoding = 'utf-8') as file: file.write(text)
+    with atomic_output(path, exclusive = exclusive) as temp:
+        temp.write_text(text, encoding = 'utf-8')
     return text
 
 # jsons

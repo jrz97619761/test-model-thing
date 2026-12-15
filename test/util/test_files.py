@@ -1,4 +1,11 @@
+import json
+import os
+import stat
+from pathlib import Path
+
 import pytest
+
+import tmt.util.files as files
 
 from tmt.util.files import read_json, read_text, write_text
 from tmt.util.validation import ValidationError
@@ -39,3 +46,82 @@ def test_text_round_trip(tmp_path):
 
     path.write_bytes('café'.encode('latin-1'))
     with pytest.raises(ValidationError, match = 'UnicodeDecodeError.*not valid UTF-8 text'): read_text(path)
+
+def test_write_json_round_trip_and_keeps_mode(tmp_path):
+    path = tmp_path / 'data.json'
+    data = {'prompt': 'café', 'values': [1, 2]}
+    reference = tmp_path / 'reference.json'
+    reference.write_text('', encoding = 'utf-8')
+
+    assert files.write_json(path, data, exclusive = True) is data
+    assert path.read_text(encoding = 'utf-8') == json.dumps(data, indent = 4) + '\n'
+    assert read_json(path) == data
+
+    if os.name == 'posix':
+        assert stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(reference.stat().st_mode)
+        path.chmod(0o640)
+
+    assert files.write_json(path, {'values': []}) == {'values': []}
+    assert read_json(path) == {'values': []}
+    if os.name == 'posix':
+        assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert set(tmp_path.iterdir()) == {path, reference}
+
+@pytest.mark.parametrize('dangling', [False, True], ids = ['existing-target', 'missing-target'])
+def test_write_through_symlink(tmp_path, dangling):
+    target = tmp_path / 'target.txt'
+    if not dangling: target.write_text('old', encoding = 'utf-8')
+    link = tmp_path / 'link.txt'
+    try: link.symlink_to(target.name)
+    except (NotImplementedError, OSError): pytest.skip('symlinks unavailable')
+
+    with pytest.raises(FileExistsError): write_text(link, 'exclusive', exclusive = True)
+    assert link.is_symlink()
+    assert target.exists() == (not dangling)
+
+    assert write_text(link, 'new') == 'new'
+    assert link.is_symlink()
+    assert target.read_text(encoding = 'utf-8') == 'new'
+    assert set(tmp_path.iterdir()) == {target, link}
+
+def test_exclusive_write_does_not_overwrite_a_concurrent_creator(tmp_path, monkeypatch):
+    path = tmp_path / 'data.json'
+    link = os.link
+
+    def competing_create(source, destination):
+        Path(destination).write_text('winner', encoding = 'utf-8')
+        link(source, destination)
+
+    monkeypatch.setattr(os, 'link', competing_create)
+    with pytest.raises(FileExistsError): files.write_json(path, {'value': 1}, exclusive = True)
+    assert path.read_text(encoding = 'utf-8') == 'winner'
+    assert list(tmp_path.iterdir()) == [path]
+
+@pytest.mark.parametrize('exists', [False, True], ids = ['new', 'existing'])
+@pytest.mark.parametrize('failure', ['interrupt', 'fsync', 'replace'])
+def test_atomic_output_cleans_up_after_failure(tmp_path, monkeypatch, exists, failure):
+    path = tmp_path / 'sample.bin'
+    if exists: path.write_bytes(b'original')
+    error = KeyboardInterrupt if failure == 'interrupt' else OSError
+
+    def fail(*args, **kwargs): raise error('injected failure')
+
+    if failure != 'interrupt': monkeypatch.setattr(os, failure, fail)
+
+    with pytest.raises(error, match = 'injected failure'):
+        with files.atomic_output(path) as temp:
+            temp.write_bytes(b'partial')
+            if failure == 'interrupt': fail()
+
+    if exists:
+        assert path.read_bytes() == b'original'
+        assert list(tmp_path.iterdir()) == [path]
+    else:
+        assert list(tmp_path.iterdir()) == []
+
+def test_write_bytes_replaces_the_whole_file(tmp_path):
+    path = tmp_path / 'sample.bin'
+    path.write_bytes(b'old output')
+    assert files.write_bytes(path, b'\0\xff') == 2
+    assert path.read_bytes() == b'\0\xff'
+    assert list(tmp_path.iterdir()) == [path]

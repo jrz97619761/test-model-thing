@@ -4,8 +4,6 @@ import glob
 import json
 import os
 import random
-import stat
-import tempfile
 
 from typing import Any, Generator, Iterator, Literal, NamedTuple
 from pathlib import Path
@@ -156,21 +154,8 @@ def save(path: validation.FilePath, m: model.Model, config: configs.Config, merg
     path = Path(path)
     validation.file_parent(path)
 
-    with tempfile.NamedTemporaryFile(
-        dir = path.parent, prefix = f'.{path.name}.', suffix = '.safetensors', delete = False
-    ) as file: temp = Path(file.name)
-
-    try:
+    with files.atomic_output(path, mode = 0o600, suffix = '.safetensors') as temp:
         mx.save_safetensors(temp, parameters, metadata = {'tmt': meta})
-        with temp.open('rb') as file:
-            try: mode = stat.S_IMODE(path.stat().st_mode)
-            except FileNotFoundError: pass
-            else: temp.chmod(mode)
-
-            os.fsync(file.fileno())
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok = True)
 
 class Loaded(NamedTuple):
     model: model.Model

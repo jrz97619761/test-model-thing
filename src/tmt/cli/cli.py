@@ -273,7 +273,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
             prompt, length, seed, temp
         )
 
-        with open(output, 'wb') as file: file.write(generated)
+        files.write_bytes(output, generated)
 
     setup.print_done('Generation complete.', output)
 

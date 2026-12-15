@@ -267,7 +267,7 @@ class TrainingRun:
         self.sample_dir.mkdir(parents = True, exist_ok = True)
 
         destination = self.sample_dir / f'step_{step:012d}.bin'
-        destination.write_bytes(sampled)
+        files.write_bytes(destination, sampled)
 
         self.report('samples.jsonl', {
             'prompt': self.sampling.prompt,
@@ -371,7 +371,11 @@ class TrainingRun:
                 (self.manifest_dir / 'manifest.json').rename(self.manifest_dir / f'manifest_old_{self.stamp.file}.json')
 
             for name in ('loss.jsonl', 'samples.jsonl', 'eval.jsonl'):
-                with open(self.manifest_dir / name, 'a' if self.resume else 'w'): pass
+                log = self.manifest_dir / name
+                if self.resume:
+                    with log.open('a'): pass
+                else:
+                    files.write_text(log, '')
 
             files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
                 self.config, self.files, self.eval_files,
