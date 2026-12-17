@@ -1,0 +1,97 @@
+import tmt.util.validation as validation
+
+import json
+import os
+import stat
+import tempfile
+from contextlib import contextmanager
+from typing import Any, Iterator, Literal
+from pathlib import Path
+
+# complete file writes
+
+@contextmanager
+def atomic_output(
+    path: validation.FilePath, *, exclusive: bool = False, mode: int = 0o666, suffix: str = ''
+) -> Iterator[Path]:
+    """Write a complete file, then publish it after the caller closes its writer."""
+
+    path = Path(path)
+    if not exclusive and path.is_symlink():
+        path = path.resolve()
+
+    # A private directory lets the staging file use normal umask-filtered permissions.
+    with tempfile.TemporaryDirectory(dir = path.parent, prefix = '.tmt-') as directory:
+        temp = Path(directory) / f'output{suffix}'
+        temp.touch(mode = mode, exist_ok = False)
+        yield temp
+
+        with temp.open('r+b') as file:
+            if not exclusive:
+                try: existing_mode = stat.S_IMODE(path.stat().st_mode)
+                except FileNotFoundError: pass
+                else: temp.chmod(existing_mode)
+
+            os.fsync(file.fileno())
+
+        if exclusive:
+            # Creating the destination link fails atomically if any entry already exists.
+            os.link(temp, path)
+        else:
+            temp.replace(path)
+
+def write_bytes(path: validation.FilePath, data: bytes) -> int:
+    with atomic_output(path) as temp:
+        size = temp.write_bytes(data)
+    return size
+
+# text
+
+def read_text(path: validation.FilePath) -> str:
+    with open(path, encoding = 'utf-8') as file:
+        with validation.trycatch(UnicodeDecodeError, f'\'{path}\' is not valid UTF-8 text', True):
+            return file.read()
+
+def write_text(path: validation.FilePath, text: str, exclusive: bool = False) -> str:
+    with atomic_output(path, exclusive = exclusive) as temp:
+        temp.write_text(text, encoding = 'utf-8')
+    return text
+
+# jsons
+
+def read_json(path: validation.FilePath) -> Any:
+    with open(path, encoding = 'utf-8') as file:
+        with validation.trycatch((ValueError, RecursionError), f'invalid json in path \'{path}\'', True):
+            return json.load(file)
+
+def write_json(path: validation.FilePath, obj: Any, exclusive: bool = False) -> Any:
+    write_text(path, json.dumps(obj, indent = 4) + '\n', exclusive)
+    return obj
+
+def append_jsonl(path: validation.FilePath, row: Any) -> Any:
+    with open(path, 'a') as file:
+        file.write(json.dumps(row) + '\n')
+
+    return row
+
+# folders
+
+def wipe(path: validation.FilePath, keep_dirs: bool = True) -> None:
+    path = Path(path)
+    if not path.exists(): return
+
+    if path.is_dir() and not path.is_symlink():
+        for item in path.iterdir(): wipe(item, keep_dirs = keep_dirs)
+        if not keep_dirs: path.rmdir()
+
+    else: path.unlink()
+
+# timestamp
+
+def stamp(mode: Literal['iso', 'file']):
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+
+    match mode:
+        case 'iso': return now.isoformat()
+        case 'file': return now.strftime('%Y%m%dT%H%M%S.%fZ')
