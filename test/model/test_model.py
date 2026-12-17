@@ -8,9 +8,39 @@ import random
 
 from tmt.model.model import Model
 from tmt.model.blocks import LOSSES, Loss
+from tmt.util.validation import ValidationError
+
+@pytest.mark.parametrize(('merges', 'vocab'), [(None, 257), ([[97, 98]], 258)], ids = ['bytes', 'bpe'])
+def test_model_fills_vocab_from_tokenizer(model_settings, merges, vocab):
+    assert model_settings.core.vocab is None
+
+    model = Model(model_settings, merges)
+    assert model.config == model_settings.replace('core', vocab = vocab)
+    assert model.tokenizer.size == vocab
+    assert model.encoder.embed.weight.shape == (vocab, 4)
+
+def test_model_rejects_mismatched_vocab(model_init, monkeypatch, forbid_call):
+    import tmt.model.model as module
+
+    monkeypatch.setattr(module, 'Encoder', forbid_call)
+    with pytest.raises(ValidationError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
+        model_init({'core.vocab': 258})
+
+def test_model_rejects_unknown_block_in_pattern(model_init):
+    with pytest.raises(ValidationError, match = "unknown key 'missing'"):
+        model_init({'modules.block': ['tmt0', 'missing'], 'core.layers': 2})
+
+@pytest.mark.parametrize(('layers', 'block', 'message'), [
+    (3, ('tmt0', 'tmt0'), 'config\\.core\\.layers \\(3\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
+    (1, (), 'config\\.modules\\.block should name at least one block'),
+], ids = ['remainder', 'empty'])
+def test_model_rejects_code_built_pattern(model_settings, layers, block, message):
+    # replace skips parse, so Model must check the pattern rather than drop layers or divide by zero
+    config = model_settings.replace('core', layers = layers).replace('modules', block = block)
+    with pytest.raises(ValidationError, match = message): Model(config)
 
 def test_model_recurrence(model_init):
-    model: Model = model_init({'block': 'tmt0'})
+    model: Model = model_init({'modules.block': ['tmt0']})
     model.reset()
 
     layer = model.blocks[0]
@@ -29,7 +59,7 @@ def test_model_recurrence(model_init):
 
 def test_model_loss(model_init):
     model: Model = model_init()
-    lossfn: Loss = LOSSES[model.config['loss']].cls(model.config, model.aux)
+    lossfn: Loss = LOSSES[model.config.modules.loss].cls(model.config)
 
     x = mx.array([0.0, 0.5, 1.0, 1.5])
     output = mx.arange(257) * 0.001
@@ -54,8 +84,8 @@ def test_model_loss(model_init):
         assert float(model_components[name].item()) == pytest.approx(float(value.item()), rel = 0, abs = 1e-5), name
 
 def test_model_stop_token(model_init):
-    model: Model = model_init({'loss': 'ceonly'})
-    logits, stop = model.decoder(mx.zeros((model.config['dim'], )))
+    model: Model = model_init({'modules.loss': 'ceonly'})
+    logits, stop = model.decoder(mx.zeros((model.config.core.dim, )))
 
     assert logits.shape == (257, )
     assert float(stop.item()) == pytest.approx(float(mx.softmax(logits)[256].item()))
@@ -65,7 +95,7 @@ def test_model_stop_token(model_init):
     forced[256] = 100.0
     assert int(model.sample(forced).item()) == 256
 
-    x = mx.zeros((model.config['dim'], ))
+    x = mx.zeros((model.config.core.dim, ))
     expected = float((-forced[256] + mx.logsumexp(forced)).item())
 
     loss = model.loss.loss({

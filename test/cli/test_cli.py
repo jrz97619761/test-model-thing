@@ -15,12 +15,17 @@ TRAIN_START = ('train', 'start', 'model.json', '11', '--data', 'train.bin', '--e
 @pytest.mark.parametrize('args', [(), ('nested/ws', )], ids = ['cwd', 'path'])
 def test_init_workspace(tmp_path, run_cli, args):
     import tmt.util.configs as configs
+    from tmt.runtime import checkpoint, runtime
 
     code, _, stderr = run_cli('init', *args)
     assert code == 0, stderr
     root = tmp_path.joinpath(*args)
-    assert json.loads((root / 'model.json').read_text()) == configs.group_config(configs.DEFAULT_CONFIG)
+    assert json.loads((root / 'model.json').read_text()) == configs.DEFAULT_CONFIG.dump()
     assert json.loads((root / 'grid.json').read_text()) == configs.DEFAULT_GRID
+    # the written files load back as the sweep reads them
+    config = checkpoint.load_config(root / 'model.json')
+    assert config == configs.DEFAULT_CONFIG
+    runtime.validate_grid(json.loads((root / 'grid.json').read_text()), config)
     assert {path.name for path in root.iterdir()} == {'model.json', 'grid.json', 'data', 'runs'}
     assert {path.name for path in (root / 'data').iterdir()} == {'train', 'eval', 'dev', 'cola'}
 
@@ -298,14 +303,14 @@ def test_train_list(run_cli, monkeypatch, module, listed, other):
 # inspect
 
 def test_inspect_checkpoint_and_manifest(workspace, saved_model, run_cli):
-    from tmt.runtime.checkpoint import validate_config, load
-    from tmt.util.configs import group_config
+    from tmt.runtime.checkpoint import load
 
     code, stdout, stderr = run_cli('train', 'inspect', str(saved_model))
     assert code == 0, stderr
     summary = json.loads(stdout)
     assert summary['opt_step'] == 0 and summary['param_count'] > 0
-    assert summary['config'] == group_config(validate_config(load(saved_model).config))
+    assert summary['config'] == load(saved_model).config.dump()
+    assert summary['config']['core']['vocab'] == 257
     assert summary['run'] is None
     manifest = workspace / 'manifest/model/manifest.json'
     manifest.parent.mkdir(parents = True)

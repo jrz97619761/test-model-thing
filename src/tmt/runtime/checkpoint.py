@@ -43,25 +43,10 @@ def seed(s: int) -> None:
 # config handling
 
 def validate_config(config: configs.Config) -> configs.Config:
+    '''The config, once blocks.validate has checked what parsing cannot.'''
+
     validation.instance(config, configs.Config, 'model config')
-
-    for key, value in config.items():
-        validation.require(
-            (configs.DEFAULT_CONFIG.get(key) is None) or type(value) == type(configs.DEFAULT_CONFIG[key]),
-            f'model config has type mismatch at key \'{key}\''
-        ) # custom blocks and losses can have custom config params
-
-    for key, registry in zip(('block', 'loss'), (blocks.BLOCKS, blocks.LOSSES)): validation.key_exists(config[key], registry)
-    for key in ('dim', 'layers', 'spread'): validation.positive(config[key], f'config key \'{key}\'')
-    validation.positive(config['temp'], 'config key \'temp\'', strict = False)
-
-    validation.require(len(config['lr']) == 3, 'config key \'lr\' should hold lower, upper and rate')
-    for value in config['lr']: validation.positive(value, 'config learning rate key', strict = False)
-
-    lower, upper, rate = config['lr']
-    validation.require(upper > lower, 'invalid learning rate bounds')
-
-    for value, name in zip((config['temp'], rate), ('temp', 'lr rate')): validation.finite(value, name)
+    blocks.validate(config)
 
     return config
 
@@ -102,28 +87,22 @@ def validate_headers(path: validation.FilePath) -> tuple[configs.Config, tokeniz
     validation.instance(raw_config, dict, 'checkpoint config')
     validation.instance(raw_config.get('model'), dict, 'checkpoint model config')
 
-    validation.instance(raw_config.get('version'), int, 'checkpoint version')
-    validation.require(raw_config.get('version') == configs.VERSION, 'checkpoint version is not 2')
+    validation.instance(raw_config.get('version'), str, 'checkpoint version')
+    validation.require(raw_config.get('version') == configs.VERSION, f'checkpoint version is not {configs.VERSION}')
 
     validation.instance(raw_config.get('tokenizer'), dict, 'tokenizer metadata')
     validation.instance(raw_config['tokenizer'].get('merges'), list | None, 'tokenizer merges')
 
-    return {
-        key: validation.tuplify(value)
-        for key, value in raw_config['model'].items()
-    }, raw_config['tokenizer'].get('merges')
+    config = configs.Config.parse(raw_config['model'], 'checkpoint model config')
+    validation.require(config.core.vocab is not None, 'checkpoint model config is missing core.vocab')
+
+    return config, raw_config['tokenizer'].get('merges')
 
 def dump_headers(config: configs.Config, merges: tokenizers.Merges | None):
-    return json.dumps({'version': configs.VERSION, 'model': config, 'tokenizer': {'merges': merges}})
+    return json.dumps({'version': configs.VERSION, 'model': config.dump(), 'tokenizer': {'merges': merges}})
 
 def load_config(path: validation.FilePath) -> configs.Config:
-    data = files.read_json(path)
-    validation.instance(data, dict, 'config json')
-
-    config = {**configs.DEFAULT_CONFIG, **configs.ungroup_config(data)}
-    validate_config(config)
-
-    return config
+    return validate_config(configs.Config.parse(files.read_json(path)))
 
 # tree handling
 
@@ -146,6 +125,7 @@ def save(path: validation.FilePath, m: model.Model, config: configs.Config, merg
     import mlx.core as mx
 
     validate_config(config)
+    validation.require(config == m.config, 'saved config does not match the model\'s config')
     meta = dump_headers(config, merges)
 
     m.optimizer.opt.init(m.trainable_parameters())
@@ -217,7 +197,7 @@ def load(path: validation.FilePath) -> Loaded:
         m.optimizer.compiled = None
 
         m.optimizer.evaluate(m)
-        return Loaded(m, config)
+        return Loaded(m, m.config)
 
 # byte data handling
 

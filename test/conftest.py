@@ -11,20 +11,29 @@ def forbid_call():
 # model
 
 @pytest.fixture
-def model_settings():
-    from tmt.util.configs import DEFAULT_CONFIG
-    return {**DEFAULT_CONFIG, 'dim': 4, 'layers': 1, 'spread': 4}
+def config_override():
+    from tmt.util.configs import override
+
+    # settings are named by dotted path, as in error messages: 'core.dim', 'custom.tmt0.spread'
+    def apply(config, settings):
+        return override(config, {tuple(name.split('.')): value for name, value in settings.items()})
+
+    return apply
 
 @pytest.fixture
-def model_init(model_settings):
+def model_settings(config_override):
+    from tmt.util.configs import DEFAULT_CONFIG
+    return config_override(DEFAULT_CONFIG, {'core.dim': 4, 'core.layers': 1, 'custom.tmt0.spread': 4})
+
+@pytest.fixture
+def model_init(model_settings, config_override):
     from tmt.runtime.checkpoint import preserve_seed, seed
     from tmt.model.model import Model
-    from tmt.util.configs import Config
 
-    def create(overrides: Config = {}, model_seed = 11):
+    def create(overrides = {}, model_seed = 11):
         with preserve_seed():
             seed(model_seed)
-            return Model({**model_settings, **overrides})
+            return Model(config_override(model_settings, overrides))
 
     return create
 

@@ -1,16 +1,16 @@
 from __future__ import annotations
 
+import dataclasses
+import math
+import typing
+
 import tmt.util.validation as validation
 
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple, Self
 
-type ConfigValue = int | float | bool | str | tuple[ConfigValue, ...]
-type Config = dict[str, ConfigValue]
+type Grid = dict[str, Any]
 
-type GroupedConfig = dict[str, ConfigValue | dict[str, ConfigValue]]
-type Grid = dict[str, list[ConfigValue]]
-
-VERSION = 2
+VERSION = '2.0'
 
 class Intervals(NamedTuple):
     '''Training steps between each log, save, eval and sample.'''
@@ -27,92 +27,284 @@ class Sampling(NamedTuple):
     seed: int
     length: int
 
-DEFAULT_CONFIG: Config = {
-    'dim': 512,
-    'layers': 16,
-    'spread': 32,
+# sections
 
-    'block': 'tmt0',
-    'loss': 'tmt0',
+@dataclasses.dataclass(frozen = True)
+class Section:
+    '''A config section: a frozen dataclass of numbers, strings and nested sections, read from and written to JSON.'''
 
-    'temp': 0.75,
-    'lr': (40000, 120000, 0.0005)
-}
+    optional: ClassVar[tuple[str, ...]] = ()
 
-DEFAULT_GRID: Grid = {
-    'dim': [512, 1024],
-    'layers': [16],
-    'spread': [32],
+    def check(self) -> None: return None
 
-    'block': ['tmt0'],
-    'loss': ['tmt0'],
+    @classmethod
+    def parse(cls, data: Any, name: str) -> Self:
+        hints = typing.get_type_hints(cls)
+        names = [field.name for field in dataclasses.fields(cls)]
 
-    'seed': [11, 22]
-}
+        validation.instance(data, dict, name)
+        validation.keys(data, [key for key in names if key not in cls.optional], cls.optional, name)
 
-def normalize(key: str, value: Any) -> ConfigValue:
-    '''JSON lists become tuples, and a whole number where the default is a float becomes a float, so "temp": 1 works.'''
+        values = {key: parse_value(hints[key], data[key], f'{name}.{key}') for key in names if key in data}
+        section = cls(**values)
+        section.check()
 
-    value = validation.tuplify(value)
+        return section
 
-    default = DEFAULT_CONFIG.get(key)
-    if isinstance(default, float) and isinstance(value, int) and not isinstance(value, bool): return float(value)
+    def dump(self) -> dict[str, Any]:
+        return {
+            field.name: dump_value(getattr(self, field.name))
+            for field in dataclasses.fields(self)
+            if not (field.name in self.optional and getattr(self, field.name) is None)
+        }
+
+def parse_value(hint: Any, value: Any, name: str) -> Any:
+    if isinstance(hint, type) and issubclass(hint, Section): return hint.parse(value, name)
+
+    # a tuple[item, ...] setting is a JSON list
+    if typing.get_origin(hint) is tuple:
+        validation.instance(value, list, name)
+        item, _ = typing.get_args(hint)
+        return tuple(parse_value(item, entry, f'{name}[{index}]') for index, entry in enumerate(value))
+
+    if hint is float and isinstance(value, int) and not isinstance(value, bool): value = float(value)  # so "temp": 1 works
+
+    if isinstance(value, bool) and hint is not bool: validation.require(False, f'{name} should be a number, not a boolean')
+    validation.instance(value, hint, name)
 
     return value
 
-def group_config(config: Config) -> GroupedConfig:
-    lower, upper, rate = config['lr']
+def dump_value(value: Any) -> Any:
+    if isinstance(value, Section): return value.dump()
+    if isinstance(value, tuple): return [dump_value(item) for item in value]
+    return value
 
-    return {
-        'core': {
-            'modules': {
-                'block': config['block'],
-                'loss': config['loss']
-            },
-            'dimensions': {
-                'dim': config['dim'],
-                'layers': config['layers'],
-                'spread': config['spread']
-            }
-        },
-        'hparams': {
-            'opt': {
-                'lower': lower,
-                'upper': upper,
-                'rate': rate
-            },
-            'temp': config['temp']
-        },
-        'custom': {name: value for name, value in config.items() if name not in DEFAULT_CONFIG}
-    }
+@dataclasses.dataclass(frozen = True)
+class Core(Section):
+    dim: int = 512
+    layers: int = 16
+    vocab: int | None = None  # the model fills it in from its tokenizer
 
-def ungroup_config(config: GroupedConfig) -> Config:
-    # custom is the only optional section, so any other top-level key is a typo that would be ignored
-    validation.keys(config, ['core', 'hparams'], ['custom'], 'config')
+    optional: ClassVar[tuple[str, ...]] = ('vocab', )
 
-    validation.key_difference(config['core'], ['modules', 'dimensions'], 'config.core')
-    validation.key_difference(config['core']['modules'], ['block', 'loss'], 'config.core.modules')
-    validation.key_difference(config['core']['dimensions'], ['dim', 'layers', 'spread'], 'config.core.dimensions')
+    def check(self) -> None:
+        for key in ('dim', 'layers'): validation.positive(getattr(self, key), f'config.core.{key}')
+        if self.vocab is not None: validation.positive(self.vocab, 'config.core.vocab')
 
-    validation.key_difference(config['hparams'], ['opt', 'temp'], 'config.hparams')
-    validation.key_difference(config['hparams']['opt'], ['lower', 'upper', 'rate'], 'config.hparams.opt')
+@dataclasses.dataclass(frozen = True)
+class Opt(Section):
+    rate: float = 0.0005
+    upper: int = 120000
+    lower: int = 40000
 
-    validation.instance(config.get('custom', {}), dict, 'config.custom')
+    def check(self) -> None:
+        for key in ('rate', 'upper', 'lower'): validation.positive(getattr(self, key), f'config.hparams.opt.{key}', strict = False)
 
-    flattened = {}
+        validation.finite(self.rate, 'config.hparams.opt.rate')
+        validation.require(self.upper > self.lower, 'config.hparams.opt.upper should be above config.hparams.opt.lower')
 
-    flattened.update(config['core']['modules'])
-    flattened.update(config['core']['dimensions'])
+@dataclasses.dataclass(frozen = True)
+class Hparams(Section):
+    opt: Opt = Opt()
+    temp: float = 0.75
 
-    flattened['temp'] = config['hparams']['temp']
-    flattened['lr'] = (
-        config['hparams']['opt']['lower'], config['hparams']['opt']['upper'], config['hparams']['opt']['rate']
-    )
+    def check(self) -> None:
+        validation.positive(self.temp, 'config.hparams.temp', strict = False)
+        validation.finite(self.temp, 'config.hparams.temp')
 
-    for key in config.get('custom', {}):
-        validation.require(key not in flattened, 'custom model config attempts to override base config option')
+@dataclasses.dataclass(frozen = True)
+class Modules(Section):
+    block: tuple[str, ...] = ('tmt0', )  # a pattern of blocks, repeated to fill core.layers
+    loss: str = 'tmt0'
 
-        value = config['custom'][key]
-        flattened[key] = value
+    def check(self) -> None: validation.require(self.block, 'config.modules.block should name at least one block')
 
-    return {key: normalize(key, value) for key, value in flattened.items()}
+# custom
+
+@dataclasses.dataclass(frozen = True)
+class CustomConfig(Section):
+    '''Base for a custom config format. `type` names the format, not a block: blocks that read the same settings share one.'''
+
+    type: ClassVar[str]
+
+@dataclasses.dataclass(frozen = True)
+class TMT0Config(CustomConfig):
+    type: ClassVar[str] = 'tmt0'
+
+    spread: int = 32
+
+    def check(self) -> None: validation.positive(self.spread, 'config.custom.tmt0.spread')
+
+CUSTOM: dict[str, type[CustomConfig]] = {cls.type: cls for cls in (TMT0Config, )}
+
+def parse_custom(data: Any) -> tuple[CustomConfig, ...]:
+    validation.instance(data, list, 'config.custom')
+
+    entries = []
+    for index, entry in enumerate(data):
+        name = f'config.custom[{index}]'
+
+        validation.instance(entry, dict, name)
+        validation.key_difference(entry, ['type', 'data'], name)
+        validation.instance(entry['type'], str, f'{name}.type')
+        validation.require(entry['type'] in CUSTOM, f'{name}.type {entry['type']!r} is not a known custom format, known: {', '.join(sorted(CUSTOM))}')
+
+        entries.append(CUSTOM[entry['type']].parse(entry['data'], f'config.custom.{entry['type']}'))
+
+    types = [entry.type for entry in entries]
+    validation.require(len(set(types)) == len(types), 'config.custom should hold each type at most once')
+
+    return tuple(entries)
+
+# config
+
+@dataclasses.dataclass(frozen = True)
+class Config(Section):
+    core: Core
+    hparams: Hparams
+    modules: Modules
+    custom: tuple[CustomConfig, ...] = ()
+
+    optional: ClassVar[tuple[str, ...]] = ('custom', )
+
+    @classmethod
+    def parse(cls, data: Any, name: str = 'config') -> Config:
+        validation.instance(data, dict, name)
+        validation.keys(data, ['core', 'hparams', 'modules'], ['custom'], name)
+
+        config = cls(
+            Core.parse(data['core'], f'{name}.core'),
+            Hparams.parse(data['hparams'], f'{name}.hparams'),
+            Modules.parse(data['modules'], f'{name}.modules'),
+            parse_custom(data.get('custom', []))
+        )
+        config.check()
+
+        return config
+
+    def check(self) -> None:
+        '''Checks every section, and how they fit together. parse checks the sections already, but a config built in code skips parse.'''
+
+        validation.instance(self.modules.block, tuple, 'config.modules.block')
+        for section in (self.core, self.hparams.opt, self.hparams, self.modules, *self.custom): section.check()
+
+        layers, pattern = self.core.layers, len(self.modules.block)
+        validation.require(
+            layers % pattern == 0,
+            f'config.core.layers ({layers}) should be a multiple of the length of config.modules.block ({pattern})'
+        )
+
+    @property
+    def stack(self) -> tuple[str, ...]:
+        '''The block for each layer: config.modules.block repeated to fill config.core.layers.'''
+
+        return self.modules.block * (self.core.layers // len(self.modules.block))
+
+    def dump(self) -> dict[str, Any]:
+        return {**super().dump(), 'custom': [{'type': entry.type, 'data': entry.dump()} for entry in self.custom]}
+
+    def find(self, cls: type[CustomConfig]) -> CustomConfig | None:
+        return next((entry for entry in self.custom if entry.type == cls.type), None)
+
+    def replace(self, section: str, **changes: Any) -> Config:
+        return dataclasses.replace(self, **{section: dataclasses.replace(getattr(self, section), **changes)})
+
+DEFAULT_CONFIG = Config(Core(), Hparams(), Modules(), (TMT0Config(), ))
+
+DEFAULT_GRID: Grid = {
+    'core': {
+        'dim': [512, 1024],
+        'layers': [16]
+    },
+    'modules': {
+        'block': [['tmt0']],
+        'loss': ['tmt0']
+    },
+    'custom': [
+        {'type': 'tmt0', 'data': {'spread': [32]}}
+    ],
+    'seed': [11, 22]
+}
+
+# grid
+
+type SettingPath = tuple[str, ...]
+
+def grid_axes(grid: Any, config: Config) -> dict[SettingPath, list[Any]]:
+    '''The grid's axes by path. A grid has model.json's shape with a list of values at each swept setting, and a top-level seed list.'''
+
+    validation.instance(grid, dict, 'sweep grid')
+
+    base = config.dump()
+    axes: dict[SettingPath, list[Any]] = {}
+
+    def axis(path: SettingPath, values: Any) -> None:
+        name = '.'.join(path)
+
+        validation.instance(values, list, f'sweep grid axis {name!r}')
+        validation.require(values, f'sweep grid axis {name!r} must be nonempty')
+
+        axes[path] = values
+
+    def walk(node: Any, settings: Any, path: SettingPath) -> None:
+        validation.instance(node, dict, f'sweep grid section {'.'.join(path)!r}')
+
+        for key, value in node.items():
+            validation.instance(key, str, 'sweep grid key')
+            name = '.'.join((*path, key))
+
+            # a misspelled key would otherwise sweep nothing, and every candidate would match
+            validation.require(key in settings, f'sweep grid key {name!r} is not a model setting')
+
+            if isinstance(settings[key], dict): walk(value, settings[key], (*path, key))
+            else:
+                axis((*path, key), value)
+
+                # a list setting such as modules.block sweeps whole lists: [['tmt0'], ['tmt0', 'swa']]
+                if isinstance(settings[key], list):
+                    validation.require(
+                        all(isinstance(item, list) for item in value),
+                        f'sweep grid axis {name!r} should hold lists, one per candidate, such as [{settings[key]!r}]'
+                    )
+
+    for key, value in grid.items():
+        validation.instance(key, str, 'sweep grid key')
+
+        if key == 'seed': axis(('seed', ), value)
+        elif key == 'custom':
+            validation.instance(value, list, 'sweep grid custom')
+            types = {entry['type']: entry['data'] for entry in base['custom']}
+
+            for index, entry in enumerate(value):
+                name = f'sweep grid custom[{index}]'
+
+                validation.instance(entry, dict, name)
+                validation.key_difference(entry, ['type', 'data'], name)
+                validation.instance(entry['type'], str, f'{name}.type')
+                validation.require(
+                    entry['type'] in types,
+                    f'{name} type {entry['type']!r} is not in the base config; add it to the base config\'s custom list first'
+                )
+
+                walk(entry['data'], types[entry['type']], ('custom', entry['type']))
+        else:
+            validation.require(key in ('core', 'hparams', 'modules'), f'sweep grid key {key!r} is not a model setting')
+            walk(value, base[key], (key, ))
+
+    return axes
+
+def override(config: Config, changes: dict[SettingPath, Any]) -> Config:
+    '''The config with each path set to its value, parsed and checked as model.json would be.'''
+
+    data = config.dump()
+
+    for path, value in changes.items():
+        if path[0] == 'custom':
+            node = next(entry['data'] for entry in data['custom'] if entry['type'] == path[1])
+            path = path[2:]
+        else: node = data
+
+        for key in path[:-1]: node = node[key]
+        node[path[-1]] = value
+
+    return Config.parse(data)
