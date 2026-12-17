@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import os
@@ -77,12 +78,15 @@ def validate_config(config: blocks.Config) -> None:
 
     for key, registry in zip(('block', 'loss'), (blocks.BLOCKS, blocks.LOSSES)): validation.key_exists(config[key], registry)
     for key in ('dim', 'layers', 'spread'): validation.positive(config[key], f'config key \'{key}\'')
+    if 'tie' in config: validation.instance(config['tie'], bool, 'config key \'tie\'')
     validation.positive(config['temp'], 'config key \'temp\'', strict = False)
 
+    validation.require(len(config['lr']) == 3, 'config learning rate must have 3 entries (lower, upper, rate)')
     for value in config['lr']: validation.positive(value, 'config learning rate key', strict = False)
     validation.require(config['lr'][1] > config['lr'][0], 'invalid learning rate bounds')
 
-    for value, name in zip((config['temp'], config['lr'][2]), ('temp', 'lr rate')): validation.finite(value, name)
+    validation.finite(config['temp'], 'temp')
+    for value, name in zip(config['lr'], ('lr lower', 'lr upper', 'lr rate')): validation.finite(value, name)
 
 def validate_headers(path: validation.FilePath) -> tuple[blocks.Config, tokenizers.Merges | None]:
     with validation.trycatch((UnicodeDecodeError, json.JSONDecodeError), 'failed to decode checkpoint header', True):
@@ -161,7 +165,7 @@ def group_config(config: blocks.Config) -> dict[str, Any]:
     }
 
 def ungroup_config(config: dict[str, Any]) -> blocks.Config:
-    validation.key_difference(config, ['core', 'hparams'], 'grouped config', strict = False)
+    validation.key_difference({key: value for key, value in config.items() if key != 'custom'}, ['core', 'hparams'], 'grouped config')
 
     validation.key_difference(config['core'], ['modules', 'dimensions'], 'grouped config -> core')
     validation.key_difference(config['core']['modules'], ['block', 'loss'], 'grouped config -> core -> modules')
@@ -180,10 +184,12 @@ def ungroup_config(config: dict[str, Any]) -> blocks.Config:
         config['hparams']['opt']['lower'], config['hparams']['opt']['upper'], config['hparams']['opt']['rate']
     )
 
-    for key in config.get('custom', {}):
+    custom = config.get('custom', {})
+    validation.instance(custom, dict, 'grouped config -> custom')
+
+    for key, value in custom.items():
         validation.require(key not in flattened, 'custom model config attempts to override base config option')
 
-        value = config['custom'][key]
         flattened[key] = validation.tuplify(value)
 
     return flattened
@@ -314,9 +320,13 @@ class ByteFiles:
         self.paths = sorted(glob.glob(pattern, recursive = True))
         validation.require(self.paths, f'no files matched glob \'{pattern!r}\'')
 
+        # every file must be readable now rather than partway through training. Opening a directory raises, which
+        # finds the directories without a separate stat per file
+        self.directories: set[str] = set()
         for path in self.paths:
-            if Path(path).is_dir(): continue
-            with open(path, 'rb') as file: file.read(1)
+            try:
+                with open(path, 'rb') as file: file.read(1)
+            except IsADirectoryError: self.directories.add(path)
 
         self.pattern = str(pattern)
 
@@ -324,22 +334,24 @@ class ByteFiles:
         remaining = size
 
         for path in self.paths:
-            if Path(path).is_dir(): continue
+            if path in self.directories: continue
 
             if remaining == 0: break
 
-            data = Path(path).read_bytes()
+            with open(path, 'rb') as file: data = file.read(remaining if remaining > 0 else -1)
             if not data: continue
 
-            if remaining > 0:
-                data = data[:remaining]
-                remaining -= len(data)
+            if remaining > 0: remaining -= len(data)
 
             yield data
 
-    def validate(self, size: int = -1) -> ByteFiles:
-        targets = sum(max(len(document), 0) for document in self.get(size))
-        validation.require(targets, 'byte documents require at least 1 byte pair')
+    def validate(self, size: int = -1, tokenizer: tokenizers.Tokenizer | None = None) -> ByteFiles:
+        # a scoreable target needs a document with at least two tokens within the budget
+        scoreable = any(
+            len(document if tokenizer is None else tokenizer.encode(document)) >= 2
+            for document in self.get(size)
+        )
+        validation.require(scoreable, 'byte documents require at least 1 byte pair')
 
         return self
 
@@ -350,7 +362,24 @@ class ByteFiles:
         return self
 
     def filenames(self) -> list[str]:
-        return [str(Path(path).resolve()) for path in self.paths]
+        # resolve each directory once: only a file that is itself a link needs resolving on its own
+        parents: dict[str, Path] = {}
+        names = []
+
+        for path in self.paths:
+            head, name = os.path.split(path)
+            if name in ('', '.', '..') or os.path.islink(path): names.append(str(Path(path).resolve()))
+            else:
+                if head not in parents: parents[head] = Path(head or '.').resolve()
+                names.append(str(parents[head] / name))
+
+        return names
+
+    def copy(self) -> ByteFiles:
+        # same selection without expanding the glob again; only paths changes afterwards, through shuffle
+        files = copy.copy(self)
+        files.paths = list(self.paths)
+        return files
 
     @staticmethod
     def load(pattern: validation.FilePath, size: int = -1) -> Iterator[bytes]:

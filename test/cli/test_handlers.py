@@ -85,9 +85,10 @@ def test_train_argument_conflicts(workspace, run_cli, args):
     assert code == 2
     assert {p: p.read_bytes() for p in workspace.rglob('*') if p.is_file()} == before
 
-@pytest.mark.parametrize('name', ['', '.', '..', '/absolute', 'nested/name', 'nested\\name'])
-def test_train_rejects_invalid_run_name(workspace, run_cli, name):
-    code, _, stderr = run_cli('train', '--seed', '11', '--data', 'train.bin', '--run', name)
+@pytest.mark.parametrize('name', ['', '.', '..', 'nested/name', 'nested\\name'])
+@pytest.mark.parametrize('option', ['--run', '--name'])
+def test_train_rejects_invalid_name(workspace, run_cli, option, name):
+    code, _, stderr = run_cli('train', '--seed', '11', '--data', 'train.bin', '--eval-data', 'eval.bin', option, name)
     assert code == 1 and 'valid file or folder name' in stderr
     assert not (workspace / 'runs').exists()
 
@@ -98,6 +99,7 @@ def test_train_rejects_invalid_run_name(workspace, run_cli, name):
     ('--log-interval', '0', 'log_interval'), ('--save-interval', '-1', 'save_interval'),
     ('--eval-interval', '0', 'eval_interval'), ('--sample-interval', '0', 'sample_interval'),
     ('--sample-length', '0', 'sample_length'), ('--sample-prompt', '', 'sample prompt'),
+    ('--batch', '0', 'batch'),
 ])
 def test_train_invalid_values_before_model(workspace, run_cli, monkeypatch, forbid_call, option, value, fragment):
     from tmt.runtime import runtime
@@ -153,7 +155,7 @@ def test_train_dispatch_paths(workspace, run_cli, monkeypatch, extra, expected, 
     assert args[1:3] == ('train.bin', 'eval.bin')
     assert args[3] is not None and args[4] is None
     assert args[5:7] == (13, 2)
-    assert args[-3:] == (False, 8192, new)
+    assert args[-4:] == (False, 8192, new, 1)
 
 def test_inspect_checkpoint_and_manifest(workspace, saved_model, run_cli):
     from tmt.runtime.checkpoint import group_config, load
@@ -259,10 +261,17 @@ def test_sweep_argument_dispatch(workspace, run_cli, monkeypatch):
         '--dev-data', 'dev.bin', '--config', 'model.json', '--name', 'candidate',
         '--seed', '7', '--updates', '3', '--max-bytes', '9', '--log-interval', '2',
         '--save-interval', '3', '--eval-interval', '4', '--sample-interval', '5',
-        '--sample-prompt', 'abc', '--sample-seed', '8', '--sample-length', '6',
+        '--sample-prompt', 'abc', '--sample-seed', '8', '--sample-length', '6', '--batch', '2',
     )
     assert code == 0, stderr
     assert calls == [(
         'train.bin', 'eval.bin', 'dev.bin', 'grid.json', 'model.json', 'results',
-        'candidate', 7, 3, (2, 3, 4, 5), ('abc', 8, 6), 9,
+        'candidate', 7, 3, (2, 3, 4, 5), ('abc', 8, 6), 9, 2,
     )]
+
+@pytest.mark.parametrize('contents', ['[]', '{}', '{"merges": 1}', '{"merges": [], "x": 1}'], ids = ['list', 'missing', 'type', 'extra'])
+def test_train_rejects_bad_bpe_json(workspace, run_cli, contents):
+    (workspace / 'bad.json').write_text(contents)
+    code, _, stderr = run_cli('train', '--seed', '11', '--data', 'train.bin', '--eval-data', 'eval.bin', '--bpe', 'bad.json')
+    assert code != 0 and 'error' in stderr and 'Traceback' not in stderr
+    assert not (workspace / 'runs').exists()

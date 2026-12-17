@@ -19,7 +19,20 @@ def test_byte_files_order_and_shared_budget(tmp_path):
     assert list(files.get(6)) == [b'abcd', b'ef']
     assert list(ByteFiles.load(pattern, 1)) == [b'a']
     assert list(files.get(0)) == []
-    assert files.validate(1) is files
+    assert files.validate(2) is files
+
+def test_byte_files_filenames_follow_links(tmp_path, monkeypatch):
+    real = tmp_path / 'real'; real.mkdir()
+    (real / 'a').write_bytes(b'a')
+    (real / 'target').write_bytes(b't')
+    (tmp_path / 'linked').symlink_to(real, target_is_directory = True)
+    (real / 'b').symlink_to(real / 'target')
+    monkeypatch.chdir(tmp_path)
+
+    # a linked directory, a linked file, and a relative pattern all resolve as Path.resolve would
+    files = ByteFiles('linked/*')
+    assert files.filenames() == [str(Path(path).resolve()) for path in files.paths]
+    assert files.filenames() == [str(real.resolve() / name) for name in ('a', 'target', 'target')]
 
 def test_byte_files_empty_selection_and_unmatched(tmp_path):
     (tmp_path / 'empty').write_bytes(b'')
@@ -59,3 +72,31 @@ def test_byte_files_shuffle_uses_local_seed(tmp_path):
     assert files.paths == expected
     assert random.getstate() == state
     assert ByteFiles(pattern).shuffle(11).paths == expected
+
+def test_byte_files_copy_is_independent(tmp_path):
+    for name in 'abc': (tmp_path / name).write_bytes(name.encode())
+    files = ByteFiles(str(tmp_path / '*'))
+    original = list(files.paths)
+    (tmp_path / 'd').write_bytes(b'd')
+    copy = files.copy()
+    copy.shuffle(11)
+    assert files.paths == original
+    assert sorted(copy.paths) == original and copy.pattern == files.pattern
+
+@pytest.mark.parametrize(('content', 'size', 'merges', 'ok'), [
+    (b'x', -1, None, False),
+    (b'abcd', 1, None, False),
+    (b'abcd', 2, None, True),
+    (b'ab', -1, [(97, 98)], False),
+    (b'abc', -1, [(97, 98)], True),
+], ids = ['one-byte', 'budget-cut', 'budget-pair', 'bpe-single-token', 'bpe-two-tokens'])
+def test_byte_files_validate_needs_scoreable_pair(tmp_path, content, size, merges, ok):
+    from tmt.model.tokenizers import BPE, Tokenizer
+
+    (tmp_path / 'data').write_bytes(content)
+    files = ByteFiles(str(tmp_path / 'data'))
+    tokenizer = Tokenizer() if merges is None else BPE(merges)
+    if ok: assert files.validate(size, tokenizer) is files
+    else:
+        with pytest.raises(ValidationError, match = 'at least 1 byte pair'):
+            files.validate(size, tokenizer)
