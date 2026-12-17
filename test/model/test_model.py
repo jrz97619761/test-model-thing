@@ -26,8 +26,21 @@ def test_model_rejects_mismatched_vocab(model_init, monkeypatch, forbid_call):
     with pytest.raises(ValidationError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
         model_init({'core.vocab': 258})
 
+def test_model_rejects_unknown_block_in_pattern(model_init):
+    with pytest.raises(ValidationError, match = "unknown key 'missing'"):
+        model_init({'modules.block': ['tmt0', 'missing'], 'core.layers': 2})
+
+@pytest.mark.parametrize(('layers', 'block', 'message'), [
+    (3, ('tmt0', 'tmt0'), 'config\\.core\\.layers \\(3\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
+    (1, (), 'config\\.modules\\.block should name at least one block'),
+], ids = ['remainder', 'empty'])
+def test_model_rejects_code_built_pattern(model_settings, layers, block, message):
+    # replace skips parse, so Model must check the pattern rather than drop layers or divide by zero
+    config = model_settings.replace('core', layers = layers).replace('modules', block = block)
+    with pytest.raises(ValidationError, match = message): Model(config)
+
 def test_model_recurrence(model_init):
-    model: Model = model_init({'modules.block': 'tmt0'})
+    model: Model = model_init({'modules.block': ['tmt0']})
     model.reset()
 
     layer = model.blocks[0]

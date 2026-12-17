@@ -43,19 +43,10 @@ def seed(s: int) -> None:
 # config handling
 
 def validate_config(config: configs.Config) -> configs.Config:
-    '''Checks what parsing cannot: that the modules exist, and that the block's custom format is in config.custom.'''
+    '''The config, once blocks.validate has checked what parsing cannot.'''
 
     validation.instance(config, configs.Config, 'model config')
-
-    validation.key_exists(config.modules.block, blocks.BLOCKS)
-    validation.key_exists(config.modules.loss, blocks.LOSSES)
-
-    customtype = blocks.BLOCKS[config.modules.block].cls.customtype
-    if customtype is not None:
-        validation.require(
-            config.find(customtype) is not None,
-            f'block {config.modules.block!r} needs a config.custom entry of type {customtype.type!r}'
-        )
+    blocks.validate(config)
 
     return config
 

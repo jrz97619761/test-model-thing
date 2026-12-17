@@ -12,7 +12,8 @@ from tmt.util.validation import ValidationError
     DEFAULT_CONFIG,
     DEFAULT_CONFIG.replace('core', vocab = 257),
     Config(DEFAULT_CONFIG.core, DEFAULT_CONFIG.hparams, DEFAULT_CONFIG.modules),
-], ids = ['default', 'vocab', 'no-custom'])
+    DEFAULT_CONFIG.replace('modules', block = ('tmt0', 'tmt0', 'tmt0', 'swa')),
+], ids = ['default', 'vocab', 'no-custom', 'pattern'])
 def test_config_round_trip(config):
     data = json.loads(json.dumps(config.dump()))
     assert Config.parse(data) == config
@@ -22,7 +23,7 @@ def test_config_dump_shape():
     assert DEFAULT_CONFIG.dump() == {
         'core': {'dim': 512, 'layers': 16},
         'hparams': {'opt': {'rate': 0.0005, 'upper': 120000, 'lower': 40000}, 'temp': 0.75},
-        'modules': {'block': 'tmt0', 'loss': 'tmt0'},
+        'modules': {'block': ['tmt0'], 'loss': 'tmt0'},
         'custom': [{'type': 'tmt0', 'data': {'spread': 32}}]
     }
 
@@ -38,11 +39,26 @@ def test_config_custom_is_optional():
     (lambda data: data['custom'].append({'type': 'other', 'data': {}}), "'other' is not a known custom format"),
     (lambda data: data['custom'].append({'type': 'tmt0', 'data': {'spread': 8}}), 'config\\.custom should hold each type at most once'),
     (lambda data: data['hparams']['opt'].update(upper = 40000), 'config\\.hparams\\.opt\\.upper should be above config\\.hparams\\.opt\\.lower'),
-], ids = ['missing', 'extra', 'bool', 'custom-unknown', 'custom-duplicate', 'bounds'])
+    (lambda data: data['modules'].update(block = 'tmt0'), 'config\\.modules\\.block should be of type list'),
+    (lambda data: data['modules'].update(block = ['tmt0', 1]), 'config\\.modules\\.block\\[1\\] should be of type str'),
+    (lambda data: data['modules'].update(block = []), 'config\\.modules\\.block should name at least one block'),
+    (
+        lambda data: data['modules'].update(block = ['tmt0'] * 3),
+        'config\\.core\\.layers \\(16\\) should be a multiple of the length of config\\.modules\\.block \\(3\\)'
+    ),
+], ids = ['missing', 'extra', 'bool', 'custom-unknown', 'custom-duplicate', 'bounds', 'block-string', 'block-item', 'block-empty', 'block-layers'])
 def test_config_parse_rejects(change, message):
     data = DEFAULT_CONFIG.dump()
     change(data)
     with pytest.raises(ValidationError, match = message): Config.parse(data)
+
+@pytest.mark.parametrize(('block', 'layers', 'stack'), [
+    (('tmt0', ), 3, ('tmt0', 'tmt0', 'tmt0')),
+    (('tmt0', 'swa'), 4, ('tmt0', 'swa', 'tmt0', 'swa')),
+    (('tmt0', 'tmt0', 'swa'), 3, ('tmt0', 'tmt0', 'swa')),
+], ids = ['single', 'repeat', 'once'])
+def test_config_stack(block, layers, stack):
+    assert DEFAULT_CONFIG.replace('core', layers = layers).replace('modules', block = block).stack == stack
 
 def test_config_find_and_replace():
     assert DEFAULT_CONFIG.find(TMT0Config) == TMT0Config(spread = 32)
@@ -59,7 +75,7 @@ def test_grid_axes_default():
     assert configs.grid_axes(DEFAULT_GRID, DEFAULT_CONFIG) == {
         ('core', 'dim'): [512, 1024],
         ('core', 'layers'): [16],
-        ('modules', 'block'): ['tmt0'],
+        ('modules', 'block'): [['tmt0']],
         ('modules', 'loss'): ['tmt0'],
         ('custom', 'tmt0', 'spread'): [32],
         ('seed', ): [11, 22]

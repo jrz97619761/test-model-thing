@@ -33,7 +33,9 @@ def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
     ({'seed': [True]}, "'sweep grid seed' should be an integer, not a boolean"),
     ({'tokenizer': [None]}, "sweep grid key 'tokenizer' is not a model setting"),
     ({'core': {'dim': [0]}}, "'config\\.core\\.dim' should be positive"),
-    ({'modules': {'block': ['missing']}}, "unknown key 'missing'"),
+    ({'modules': {'block': [['missing']]}}, "unknown key 'missing'"),
+    ({'modules': {'block': ['tmt0']}}, "axis 'modules\\.block' should hold lists, one per candidate"),
+    ({'modules': {'block': [['tmt0', 'tmt0']]}}, 'config\\.core\\.layers \\(1\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
     ({'core': {'dim': 4}}, "axis 'core\\.dim' should be of type list"),
     ({'core': [4]}, "section 'core' should be of type dict"),
     ({'core': {'layer': [1]}}, "sweep grid key 'core\\.layer' is not a model setting"),
@@ -42,6 +44,7 @@ def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
     ({'custom': [{'type': 'other', 'data': {}}]}, "type 'other' is not in the base config"),
 ], ids = [
     'list', 'empty-axis', 'seed-low', 'seed-high', 'seed-bool', 'tokenizer', 'dim-zero', 'unknown-block',
+    'block-string', 'block-layers',
     'axis-scalar', 'section-list', 'misspelled', 'flat-key', 'custom-misspelled', 'custom-type'
 ])
 def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid, message):
@@ -127,6 +130,15 @@ def test_sweep_candidate_overrides_paths(model_settings):
     assert candidate.core == configs.Core(dim = 8, layers = 1)
     assert candidate.custom == (configs.TMT0Config(spread = 2), )
     assert (candidate.hparams, candidate.modules) == (model_settings.hparams, model_settings.modules)
+
+def test_sweep_candidate_block_patterns(model_settings):
+    grid = {'core': {'layers': [2]}, 'modules': {'block': [['tmt0'], ['tmt0', 'tmt0']]}}
+    axes = runtime.validate_grid(grid, model_settings)
+    assert axes[('modules', 'block')] == [['tmt0'], ['tmt0', 'tmt0']]
+
+    candidates = [runtime.sweep_candidate(1, 11, list(axes), (2, block), model_settings).config for block in axes[('modules', 'block')]]
+    assert [candidate.modules.block for candidate in candidates] == [('tmt0', ), ('tmt0', 'tmt0')]
+    assert [candidate.stack for candidate in candidates] == [('tmt0', 'tmt0')] * 2
 
 def test_sweep_candidate_whole_number_temperature_is_float(model_settings):
     axes = runtime.validate_grid({'hparams': {'temp': [1]}}, model_settings)

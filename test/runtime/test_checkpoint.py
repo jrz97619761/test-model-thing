@@ -42,6 +42,17 @@ def test_config_reject_invalid(tmp_path, contents, message):
     with pytest.raises(ValidationError, match = message):
         load_config(path)
 
+@pytest.mark.parametrize(('layers', 'block', 'message'), [
+    (3, ('tmt0', 'tmt0'), 'config\\.core\\.layers \\(3\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
+    (16, (), 'config\\.modules\\.block should name at least one block'),
+    (16, ['tmt0'], 'config\\.modules\\.block should be of type tuple'),
+    (0, ('tmt0', ), "'config\\.core\\.layers' should be positive"),
+], ids = ['remainder', 'empty', 'list', 'layers-zero'])
+def test_validate_config_rejects_code_built(layers, block, message):
+    # replace skips parse, so validate_config must check the sections itself
+    config = DEFAULT_CONFIG.replace('core', layers = layers).replace('modules', block = block)
+    with pytest.raises(ValidationError, match = message): validate_config(config)
+
 @pytest.mark.parametrize(('section', 'key', 'value', 'message'), [
     ('core', 'dim', True, 'config\\.core\\.dim should be a number, not a boolean'),
     ('core', 'layers', 1.5, 'config\\.core\\.layers should be of type int'),
@@ -50,9 +61,9 @@ def test_config_reject_invalid(tmp_path, contents, message):
     ('core', 'layers', -1, "'config\\.core\\.layers' should be positive"),
     ('core', 'vocab', 0, "'config\\.core\\.vocab' should be positive"),
     ('tmt0', 'spread', 0, "'config\\.custom\\.tmt0\\.spread' should be positive"),
-    ('modules', 'block', 'missing-block', 'unknown key.*missing-block'),
+    ('modules', 'block', ['tmt0', 'missing-block'], 'unknown key.*missing-block'),
     ('modules', 'loss', 'missing-loss', 'unknown key.*missing-loss'),
-    ('modules', 'block', 1, 'config\\.modules\\.block should be of type str'),
+    ('modules', 'block', 'tmt0', 'config\\.modules\\.block should be of type list'),
     ('hparams', 'temp', True, 'config\\.hparams\\.temp should be a number, not a boolean'),
     ('hparams', 'temp', '1', 'config\\.hparams\\.temp should be of type float'),
     ('hparams', 'temp', -0.1, 'positive'),
@@ -222,7 +233,8 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monke
     if mutation == 'merges': config['tokenizer']['merges'] = 5
     if mutation == 'dim': config['model']['core']['dim'] = True
     if mutation == 'vocab': del config['model']['core']['vocab']
-    if mutation in ('block', 'loss'): config['model']['modules'][mutation] = 'unknown'
+    if mutation == 'block': config['model']['modules']['block'] = ['unknown']
+    if mutation == 'loss': config['model']['modules']['loss'] = 'unknown'
     meta = '{' if mutation == 'bad-json' else json.dumps(config)
     envelope = {'__metadata__': {'tmt': meta}}
     if mutation != 'no-tensors': envelope['dummy'] = {}

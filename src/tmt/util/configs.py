@@ -60,6 +60,13 @@ class Section:
 
 def parse_value(hint: Any, value: Any, name: str) -> Any:
     if isinstance(hint, type) and issubclass(hint, Section): return hint.parse(value, name)
+
+    # a tuple[item, ...] setting is a JSON list
+    if typing.get_origin(hint) is tuple:
+        validation.instance(value, list, name)
+        item, _ = typing.get_args(hint)
+        return tuple(parse_value(item, entry, f'{name}[{index}]') for index, entry in enumerate(value))
+
     if hint is float and isinstance(value, int) and not isinstance(value, bool): value = float(value)  # so "temp": 1 works
 
     if isinstance(value, bool) and hint is not bool: validation.require(False, f'{name} should be a number, not a boolean')
@@ -107,8 +114,10 @@ class Hparams(Section):
 
 @dataclasses.dataclass(frozen = True)
 class Modules(Section):
-    block: str = 'tmt0'
+    block: tuple[str, ...] = ('tmt0', )  # a pattern of blocks, repeated to fill core.layers
     loss: str = 'tmt0'
+
+    def check(self) -> None: validation.require(self.block, 'config.modules.block should name at least one block')
 
 # custom
 
@@ -163,12 +172,33 @@ class Config(Section):
         validation.instance(data, dict, name)
         validation.keys(data, ['core', 'hparams', 'modules'], ['custom'], name)
 
-        return cls(
+        config = cls(
             Core.parse(data['core'], f'{name}.core'),
             Hparams.parse(data['hparams'], f'{name}.hparams'),
             Modules.parse(data['modules'], f'{name}.modules'),
             parse_custom(data.get('custom', []))
         )
+        config.check()
+
+        return config
+
+    def check(self) -> None:
+        '''Checks every section, and how they fit together. parse checks the sections already, but a config built in code skips parse.'''
+
+        validation.instance(self.modules.block, tuple, 'config.modules.block')
+        for section in (self.core, self.hparams.opt, self.hparams, self.modules, *self.custom): section.check()
+
+        layers, pattern = self.core.layers, len(self.modules.block)
+        validation.require(
+            layers % pattern == 0,
+            f'config.core.layers ({layers}) should be a multiple of the length of config.modules.block ({pattern})'
+        )
+
+    @property
+    def stack(self) -> tuple[str, ...]:
+        '''The block for each layer: config.modules.block repeated to fill config.core.layers.'''
+
+        return self.modules.block * (self.core.layers // len(self.modules.block))
 
     def dump(self) -> dict[str, Any]:
         return {**super().dump(), 'custom': [{'type': entry.type, 'data': entry.dump()} for entry in self.custom]}
@@ -187,7 +217,7 @@ DEFAULT_GRID: Grid = {
         'layers': [16]
     },
     'modules': {
-        'block': ['tmt0'],
+        'block': [['tmt0']],
         'loss': ['tmt0']
     },
     'custom': [
@@ -227,7 +257,15 @@ def grid_axes(grid: Any, config: Config) -> dict[SettingPath, list[Any]]:
             validation.require(key in settings, f'sweep grid key {name!r} is not a model setting')
 
             if isinstance(settings[key], dict): walk(value, settings[key], (*path, key))
-            else: axis((*path, key), value)
+            else:
+                axis((*path, key), value)
+
+                # a list setting such as modules.block sweeps whole lists: [['tmt0'], ['tmt0', 'swa']]
+                if isinstance(settings[key], list):
+                    validation.require(
+                        all(isinstance(item, list) for item in value),
+                        f'sweep grid axis {name!r} should hold lists, one per candidate, such as [{settings[key]!r}]'
+                    )
 
     for key, value in grid.items():
         validation.instance(key, str, 'sweep grid key')

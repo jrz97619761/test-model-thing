@@ -78,17 +78,15 @@ class Model(nn.Module):
             f'config.core.vocab is {config.core.vocab}, but the tokenizer has {self.tokenizer.size} tokens'
         )
 
+        blocks.validate(config)
         self.config = config
-
-        validation.key_exists(config.modules.block, blocks.BLOCKS)
-        validation.key_exists(config.modules.loss, blocks.LOSSES)
 
         self.encoder = Encoder(config)
         self.decoder = Decoder(config)
 
         self.optimizer = Optimizer(config)
 
-        self.blocks: list[blocks.Block] = [blocks.BLOCKS[config.modules.block].cls(config) for _ in range(config.core.layers)]
+        self.blocks: list[blocks.Block] = [blocks.BLOCKS[name].cls(config) for name in config.stack]
         self.loss: blocks.Loss = blocks.LOSSES[config.modules.loss].cls(config)
 
         for block in self.blocks:

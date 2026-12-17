@@ -51,6 +51,28 @@ class Entry(NamedTuple):
 
 # base classes
 
+def find_custom(cls: type[Block] | type[Loss], config: configs.Config, name: str) -> configs.CustomConfig | None:
+    '''The config.custom entry a block or loss class reads, or None if it reads none.'''
+
+    if cls.customtype is None: return None
+
+    custom = config.find(cls.customtype)
+    validation.require(custom is not None, f'{name} needs a config.custom entry of type {cls.customtype.type!r}')
+
+    return custom
+
+def validate(config: configs.Config) -> None:
+    '''Checks what parsing cannot: the whole config, that its modules exist, and that each one's custom format is in config.custom.'''
+
+    config.check()
+
+    for name in config.modules.block:
+        validation.key_exists(name, BLOCKS)
+        find_custom(BLOCKS[name].cls, config, f'block {name!r}')
+
+    validation.key_exists(config.modules.loss, LOSSES)
+    find_custom(LOSSES[config.modules.loss].cls, config, f'loss {config.modules.loss!r}')
+
 class Block(nn.Module):
     customtype: ClassVar[type[configs.CustomConfig] | None] = None  # the config.custom format this block reads, if any
 
@@ -58,10 +80,7 @@ class Block(nn.Module):
         super().__init__()
 
         self.config = config
-        self.custom = None if self.customtype is None else config.find(self.customtype)
-
-        if self.customtype is not None:
-            validation.require(self.custom is not None, f'block needs a config.custom entry of type {self.customtype.type!r}')
+        self.custom = find_custom(type(self), config, 'block')
 
         self.schema = None
 
@@ -171,9 +190,11 @@ class Block(nn.Module):
 
 class Loss:
     nll: str | None = None  # name of the metric that holds next-token cross-entropy in nats, or None
+    customtype: ClassVar[type[configs.CustomConfig] | None] = None  # the config.custom format this loss reads, if any
 
     def __init__(self, config: configs.Config) -> None:
         self.config = config
+        self.custom = find_custom(type(self), config, 'loss')
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array: return mx.array(0.0)
 
