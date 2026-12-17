@@ -134,7 +134,8 @@ class Model(nn.Module):
         probs = mx.softmax(output)
         entropy = -mx.sum(probs * mx.log(probs + 1e-8)) / mx.log(mx.array(float(self.aux['vocab'])))
 
-        temp = mx.maximum(0.1, self.config['temp'] * (1.0 - self.config['temp'] * entropy)).item()
+        # kept as an array, so drawing a token waits for the GPU once, when the caller reads it
+        temp = mx.maximum(0.1, self.config['temp'] * (1.0 - self.config['temp'] * entropy))
         return mx.random.categorical(output / temp, key = key)
 
     def step(self, byte: mx.array, probes: list[mx.array] = [], frozen: bool = False) -> tuple[blocks.FwdOutput, tuple[mx.array, mx.array]]:
@@ -192,12 +193,13 @@ class Model(nn.Module):
             block.commit(states[i], traces)
 
         self.scatter_sparse(grads, sparse)
-        self.evaluate()
 
-        mx.eval(loss, *terms.values())
+        # one evaluation per update: parameters, optimizer state, block runtime state, and metrics together
+        self.optimizer.apply(
+            self, grads, loss, *terms.values(), *(getattr(block, field) for block in self.blocks for field in block.fields())
+        )
+
         if metrics is not None: metrics.update({name: float(value.item()) for name, value in terms.items()})
-
-        self.optimizer.apply(self, grads)
         return loss, (output, stop)
 
     def merge_grads(

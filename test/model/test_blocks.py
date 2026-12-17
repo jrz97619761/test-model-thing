@@ -121,9 +121,9 @@ def test_block_training(block, monkeypatch, block_init, model_snapshot):
     gradients = []
     update = model.optimizer.apply
 
-    def capture(model, grads):
+    def capture(model, grads, *pending, **kwargs):
         gradients.append(dict(util.tree_flatten(grads)))
-        update(model, grads)
+        update(model, grads, *pending, **kwargs)
 
     monkeypatch.setattr(model.optimizer, 'apply', capture)
 
@@ -553,7 +553,7 @@ def test_tmt0_traces_match_bptt(monkeypatch, model_init, layers, tie):
         model.reset()
 
         captured = {}
-        monkeypatch.setattr(model.optimizer, 'apply', lambda _, grads: captured.update(grads = grads))
+        monkeypatch.setattr(model.optimizer, 'apply', lambda _, grads, *__, **___: captured.update(grads = grads))
 
         sequence = list(b'abcabd abcabd xyz abc')
         for current, target in zip(sequence[:-1], sequence[1:]):

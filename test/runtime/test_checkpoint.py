@@ -160,9 +160,9 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, ass
     gradients = []
     apply = model.optimizer.apply
 
-    def capture(model, grads):
+    def capture(model, grads, *pending, **kwargs):
         gradients.append(dict(tree_flatten(grads))['encoder.embed.weight'][257].tolist())
-        apply(model, grads)
+        apply(model, grads, *pending, **kwargs)
 
     monkeypatch.setattr(model.optimizer, 'apply', capture)
     model.train_step((257, 257, False))
