@@ -9,6 +9,7 @@ import tmt.model.blocks as blocks
 import tmt.model.tokenizers as tokenizers
 import tmt.util.validation as validation
 
+import math
 from typing import Any
 
 type ModelInputs = tuple[int, int, bool]
@@ -34,16 +35,39 @@ class Optimizer:
         self.config = config
         self.aux = aux
 
+        schedule = config['lr']
+        if len(schedule) == 4:
+            warmup = schedule[3]
+
+            validation.instance(warmup, int, 'learning rate warmup steps')
+            validation.require(not isinstance(warmup, bool), 'learning rate warmup steps cannot be boolean')
+            validation.require(
+                0 <= warmup < schedule[1],
+                f'learning rate warmup steps should be between 0 and {schedule[1]}'
+            )
+
         self.opt = opt.AdamW(learning_rate = self.lr)
         self.compiled = None
 
     def lr(self, step: mx.array) -> mx.array:
+        schedule = self.config['lr']
+
         progress = mx.clip(
-            (step.astype(mx.float32) + 1.0 - float(self.config['lr'][0]))
-            / float(self.config['lr'][1] - self.config['lr'][0]),
+            (step.astype(mx.float32) + 1.0 - float(schedule[0]))
+            / float(schedule[1] - schedule[0]),
             0.0, 1.0
         )
-        return self.config['lr'][2] * (1.0 - 0.9 * progress)
+
+        if len(schedule) == 3: return schedule[2] * (1.0 - 0.9 * progress)
+
+        peak = float(schedule[2])
+        warmup = float(schedule[3])
+
+        decayed = peak * (0.1 + 0.45 * (1.0 + mx.cos(math.pi * progress)))
+        if warmup <= 0.0: return decayed
+
+        steps = step.astype(mx.float32) + 1.0
+        return mx.where(steps <= warmup, peak * steps / warmup, decayed)
 
     def apply(self, model: Model, grads: blocks.GradTree) -> None:
         if self.compiled is None:
