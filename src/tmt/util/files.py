@@ -15,7 +15,7 @@ from tmt.util.base import texts, types
 @contextmanager
 def atomic_output(
     path: types.FilePath, *, exclusive: bool = False, mode: int = 0o666, suffix: str = ''
-) -> Generator[Path]:
+) -> Generator[Path, None, None]:
     '''Write a complete file, then publish it after the caller closes its writer.'''
     ### atomic output contributed by chiragroy2007 ###
 
