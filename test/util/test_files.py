@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-import tmt.util.files as files
+from tmt.util import files
 
 from tmt.util.files import read_json, read_text, write_text
-from tmt.util.errors import TMTError
+from tmt.util.base.errors import TMTError
 
 
 def test_read_json_decodes_utf8(tmp_path):
@@ -24,11 +24,11 @@ def test_read_json_decodes_utf8(tmp_path):
 def test_read_json_rejects_invalid(tmp_path, contents, error):
     path = tmp_path / 'data.json'
     path.write_bytes(contents)
-    with pytest.raises(TMTError, match = f'{error}.*invalid json in path .*data\\.json'):
+    with pytest.raises(TMTError, match = f'{error}.*Received invalid JSON data:.*data\\.json'):
         read_json(path)
 
 def test_read_json_rejects_nested(tmp_path, monkeypatch):
-    import tmt.util.files as files
+    from tmt.util import files
 
     def deep(file): raise RecursionError('maximum recursion depth exceeded')
 
@@ -36,7 +36,7 @@ def test_read_json_rejects_nested(tmp_path, monkeypatch):
     monkeypatch.setattr(files.json, 'load', deep)
     path = tmp_path / 'data.json'
     path.write_bytes(b'[[]]')
-    with pytest.raises(TMTError, match = 'RecursionError.*invalid json in path .*data\\.json'):
+    with pytest.raises(TMTError, match = 'RecursionError.*Received invalid JSON data:.*data\\.json'):
         read_json(path)
 
 def test_text_round_trip(tmp_path):
@@ -46,7 +46,7 @@ def test_text_round_trip(tmp_path):
     with pytest.raises(FileExistsError): write_text(path, 'x', exclusive = True)
 
     path.write_bytes('café'.encode('latin-1'))
-    with pytest.raises(TMTError, match = 'UnicodeDecodeError.*not valid UTF-8 text'): read_text(path)
+    with pytest.raises(TMTError, match = 'UnicodeDecodeError.*Received invalid UTF8 text:'): read_text(path)
 
 def test_write_json_round_trip_and_keeps_mode(tmp_path):
     path = tmp_path / 'data.json'
@@ -100,7 +100,7 @@ def test_exclusive_write_does_not_overwrite_a_concurrent_creator(tmp_path, monke
 
 @pytest.mark.parametrize('exists', [False, True], ids = ['new', 'existing'])
 @pytest.mark.parametrize('failure', ['interrupt', 'fsync', 'replace'])
-def test_atomic_output_cleans_up_after_failure(tmp_path, monkeypatch, exists, failure):
+def test_atomic_output_cleans_up_after_failure(tmp_path, monkeypatch: pytest.MonkeyPatch, exists, failure):
     path = tmp_path / 'sample.bin'
     if exists: path.write_bytes(b'original')
     error = KeyboardInterrupt if failure == 'interrupt' else OSError

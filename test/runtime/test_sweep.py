@@ -8,9 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from tmt.runtime import checkpoint, runtime
-from tmt.util.errors import TMTError
-
-import tmt.util.configs as configs
+from tmt.util.base.errors import TMTError
+from tmt.util import configs
 
 def setup_sweep(tmp_path, model_settings, grid):
     config = tmp_path / 'model.json'
@@ -27,18 +26,18 @@ def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
                          name, seed, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4)
 
 @pytest.mark.parametrize(('grid', 'message'), [
-    ([], 'sweep grid should be of type dict'),
-    ({'seed': []}, "axis 'seed' must be nonempty"),
-    ({'seed': [-1]}, 'sweep grid seed'),
-    ({'seed': [2 ** 64]}, 'sweep grid seed'),
-    ({'seed': [True]}, "'sweep grid seed' should be an integer, not a boolean"),
-    ({'tokenizer': [None]}, 'cannot set tokenizer, use train start --bpe'),
-    ({'dim': [0]}, "config key 'dim'.*positive"),
+    ([], 'Expected type dict for Sweep grid'),
+    ({'seed': []}, "Expected array which is nonempty for Sweep grid axis 'seed'"),
+    ({'seed': [-1]}, 'Sweep grid seed'),
+    ({'seed': [2 ** 64]}, 'Sweep grid seed'),
+    ({'seed': [True]}, "Expected type int for Sweep grid seed, instead of type bool"),
+    ({'tokenizer': [None]}, 'Sweep grid key \\(cannot set tokenizer\\)'),
+    ({'dim': [0]}, "Expected positive number > 0 for Config key 'dim'"),
     ({'block': ['missing']}, "unknown key 'missing'"),
-    ({'dim': 4}, "axis 'dim' should be of type list"),
-    ({'layer': [1]}, "sweep grid key 'layer' is not a model setting"),
+    ({'dim': 4}, "Expected type list for Sweep grid axis 'dim'"),
+    ({'layer': [1]}, "Sweep grid key 'layer' is not a valid model setting"),
 ], ids = ['list', 'empty-axis', 'seed-low', 'seed-high', 'seed-bool', 'tokenizer', 'dim-zero', 'unknown-block', 'axis-scalar', 'misspelled'])
-def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid, message):
+def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch: pytest.MonkeyPatch, forbid_call, grid, message):
     paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
     with pytest.raises(TMTError, match = message):
@@ -47,14 +46,14 @@ def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, m
 
 @pytest.mark.parametrize('name', ['', '.', '..', '../esc', 'a/b', 'a\\b'],
                          ids = ['empty', 'dot', 'dot-dot', 'parent', 'slash', 'backslash'])
-def test_sweep_invalid_name_precedes_file_access(tmp_path, monkeypatch, forbid_call, name):
+def test_sweep_invalid_name_precedes_file_access(tmp_path, monkeypatch: pytest.MonkeyPatch, forbid_call, name):
     monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
-    with pytest.raises(TMTError, match = 'not a valid file or folder name'):
+    with pytest.raises(TMTError, match = 'Received invalid filename:'):
         run_sweep(['missing'] * 3, 'missing', 'missing', tmp_path / 'sweeps' / 'out', name = name)
     assert not any(tmp_path.iterdir())
 
 @pytest.mark.parametrize('seed', [-1, 2 ** 64])
-def test_sweep_invalid_seed_precedes_file_access(tmp_path, monkeypatch, forbid_call, seed):
+def test_sweep_invalid_seed_precedes_file_access(tmp_path, monkeypatch: pytest.MonkeyPatch, forbid_call, seed):
     monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
     with pytest.raises(TMTError):
         run_sweep(['missing'] * 3, 'missing', 'missing', tmp_path / 'out', seed)
@@ -124,7 +123,7 @@ def test_sweep_candidate_whole_number_temperature_is_float(model_settings):
     assert type(candidate['temp']) is float and candidate['temp'] == 1.0
 
 @pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
-def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch, error, status):
+def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch: pytest.MonkeyPatch, error, status):
     paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11, 22]})
     output = tmp_path / 'out'
     calls = []
@@ -143,6 +142,6 @@ def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeyp
     rows = (output / 'results.jsonl').read_bytes()
     assert len(rows.splitlines()) == 1
     assert json.loads(rows)['training']['seed'] == 11
-    with pytest.raises(TMTError, match = 'not empty'):
+    with pytest.raises(TMTError, match = 'Received nonempty directory:'):
         run_sweep(paths, grid, config, output)
     assert (output / 'results.jsonl').read_bytes() == rows

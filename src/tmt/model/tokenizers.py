@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import tmt.util.validation as validation
-import tmt.util.types as types
+from tmt.util import validation
+from tmt.util.base import types
 
 from typing import Any, Iterable, Sequence
 
@@ -29,16 +29,16 @@ class BPE(Tokenizer):
         self.ranks: dict[BytePair, int] = {}
 
         for pair in merges:
-            validation.instance(pair, list | tuple, 'bpe pair')
-            validation.require(len(pair) == 2, f'bpe pair length must be 2, found length {len(pair)}')
+            validation.instance(pair, list | tuple, 'BPE pair')
+            validation.bounded(len(pair), 'eq', 2, 'BPE pair length')
 
             for token in pair:
-                validation.instance(token, int, 'bpe token id')
-                validation.require(not isinstance(token, bool), 'bpe token id cannot be boolean')
+                validation.number(token, 'BPE token ID', floats = False)
 
-                validation.require(token != 256, f'bpe token id {token} must not be equal to stop token (256)')
-                validation.require(0 <= token < self.size, f'bpe merge must be pair of two existing non-stop tokens, not {token}')
-                validation.require(tuple(pair) not in self.ranks, f'bpe pair {tuple(pair)} is duplicated')
+                validation.bounded(token, 'ne', 256, 'BPE token ID (Not a stop token)')
+                validation.positive(token, 'BPE token ID', strict = False)
+                validation.bounded(token, 'lt', self.size, 'BPE token ID (Existing token)')
+                validation.iterable_elements((tuple(pair), ), self.ranks, 'Non-duplicate BPE pair', exclude = True)
 
             first, second = pair
             self.ranks[tuple(pair)] = self.size
@@ -50,7 +50,7 @@ class BPE(Tokenizer):
 
     @staticmethod
     def merge(data: bytes, ranks: dict[BytePair, int]) -> list[int]:
-        # heap merge contributed by reyvvon
+        ### heap merge contributed by reyvvon ###
             
         tokens = list(data)
         count = len(tokens)
@@ -82,28 +82,26 @@ class BPE(Tokenizer):
         return [token for token, kept in zip(tokens, alive) if kept]
 
 def validate_merges(merges: Merges, source: types.FilePath) -> None:
-    validation.require(merges, f'{str(source)!r} gave no merges, is the tokenizer file empty or invalid?')
+    validation.iterable_nonempty(merges, f'merges in tokenizer file {str(source)}')
     BPE(merges)
 
 class BPEConverter:
     @staticmethod
     def tmt(config: Any) -> Merges:
-        validation.instance(config, dict, 'tmt tokenizer bpe')
-        validation.key_difference(config, ['merges'], 'tmt tokenizer bpe')
-        validation.instance(config['merges'], list, 'tmt tokenizer bpe merges')
+        validation.instance(config, dict, 'TMT tokenizer BPE')
+        validation.key_difference(config, ['merges'], 'TMT Tokenizer BPE')
+        validation.instance(config['merges'], list, 'TMT Tokenizer BPE merges')
 
         return config['merges']
 
     @staticmethod
     def huggingface(config: Any) -> Merges:
-        validation.instance(config, dict, 'hf tokenizer')
-        validation.key_difference(config, ['model'], 'hf tokenizer', extra = False, banned = ['normalizer', 'pre_tokenizer', 'added_tokens'])
+        validation.instance(config, dict, 'HF tokenizer')
+        validation.key_difference(config, ['model'], 'HF tokenizer', extra = False, banned = ['normalizer', 'pre_tokenizer', 'added_tokens'])
 
-        validation.instance(config.get('model'), dict, 'hf tokenizer model')
-        validation.instance(config['model'].get('merges'), list, 'hf tokenizer merges list')
-        validation.require(
-            config['model'].get('type') == 'BPE', f'hf tokenizer must be of type BPE, currently type \'{config['model'].get('type')}\''
-        )
+        validation.instance(config.get('model'), dict, 'HF tokenizer model')
+        validation.instance(config['model'].get('merges'), list, 'HF tokenizer merges list')
+        validation.equality(config['model'].get('type'), 'BPE', 'HF tokenizer type')
 
         visible = [*range(33, 127), *range(161, 173), *range(174, 256)]
         hidden = [byte for byte in range(256) if byte not in visible]
@@ -116,14 +114,14 @@ class BPEConverter:
         for item in config['model']['merges']:
             pair = item.split(' ') if isinstance(item, str) else item
 
-            validation.instance(pair, list, 'byte pair')
-            validation.require(len(pair) == 2, f'byte pair is of length {len(pair)}, should be 2')
+            validation.instance(pair, list, 'Byte pair')
+            validation.equality(len(pair), 2, 'Byte pair')
 
             for symbol in pair:
-                validation.instance(symbol, str, 'hf bpe symbol')
-                validation.require(symbol in ids, 'hf bpe symbol is not of valid id')
+                validation.string(symbol, 'HF BPE symbol')
+                validation.iterable_elements((symbol, ), ids, 'HF BPE symbol')
 
-            validation.require(''.join(pair) not in ids, f'byte pair {tuple(pair)} is duplicated')
+            validation.iterable_elements((''.join(pair), ), ids, name = 'Byte pair (non-duplicate)', exclude = True)
 
             first, second = pair
             ids[first + second] = 257 + len(merges)
@@ -133,25 +131,26 @@ class BPEConverter:
 
     @staticmethod
     def tiktoken(config: Any) -> Merges:
-        validation.instance(config, str, 'tiktoken rank file')
+        validation.string(config, 'Tiktoken rank file')
+        conf: str = config
 
-        with validation.trycatch(ValueError, 'invalid tiktoken rank file'):
-            rows = [line.split() for line in config.splitlines() if line]
+        with validation.trycatch(ValueError, 'Invalid tiktoken rank file'):
+            rows = [line.split() for line in conf.splitlines() if line]
             ranked = sorted(
                 (int(rank), base64.b64decode(token, validate = True))
                 for token, rank in rows
             )
 
-        validation.require(
-            len({token for _, token in ranked if len(token) == 1}) == 256,
-            'tiktoken ranks must contain every byte'
+        validation.bounded(
+            len({token for _, token in ranked if len(token) == 1}),
+            'eq', 256, 'Tiktoken ranks (should contain every byte)'
         )
 
         ranks: dict[BytePair] = {}
         for _, token in ranked:
             if len(token) > 1:
                 pair = tuple(BPE.merge(token, ranks))
-                validation.require(len(pair) == 2, f'tiktoken token {token} is not one BPE merge')
+                validation.bounded(len(pair), 'eq', 2, 'Tiktoken token (should be one BPE merge)')
 
                 ranks[pair] = 257 + len(ranks)
 

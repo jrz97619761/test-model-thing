@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-import tmt.model.model as model
-import tmt.model.tokenizers as tokenizers
+from tmt.model import model, tokenizers
 
-import tmt.runtime.checkpoint as checkpoint
-import tmt.runtime.benchmark as benchmark
+from tmt.runtime import benchmark, checkpoint
 
-import tmt.util.validation as validation
-import tmt.util.files as files
-import tmt.util.configs as configs
-import tmt.util.types as types
+from tmt.util import validation, files, configs
+from tmt.util.base import types
 
 import mlx.core as mx
 
@@ -35,7 +31,7 @@ def sample(model: model.Model, prompt: str, steps: int, seed: int):
 
     try:
         model.reset()
-        for token in model.tokenizer.encode(files.encode_text(prompt, 'sample prompt')):
+        for token in model.tokenizer.encode(files.encode_text(prompt, 'Sample prompt')):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
         key = mx.random.key(seed)
@@ -59,11 +55,11 @@ def sample(model: model.Model, prompt: str, steps: int, seed: int):
 
 def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float = -1.0):
     validation.seed(seed)
-    validation.finite(temp, 'temperature')
+    validation.finite(temp, 'Temperature')
 
-    validation.require(prompt, 'prompt cannot be empty')
-    data = files.encode_text(prompt, 'prompt')
-    validation.require(steps >= 0, 'cannot have negative generation length')
+    validation.iterable_nonempty(prompt, 'Prompt')
+    data = files.encode_text(prompt, 'Prompt')
+    validation.positive(steps, 'Generation length', strict = False)
 
     model.reset()
     if temp >= 0.0: model.config['temp'] = temp
@@ -163,7 +159,7 @@ class TrainingRun:
 
         if resume: self.model, self.config = checkpoint.load(self.path)
         else:
-            validation.require(config is not None, 'empty config upon initializing new model')
+            validation.none(config, 'New model config', invert = True)
             checkpoint.validate_config(config)
 
             with checkpoint.preserve_seed():
@@ -176,7 +172,7 @@ class TrainingRun:
         documents = list(self.eval_files.get(self.max_bytes))
         validation.require(
             benchmark.bpb_targets(self.model, documents, [self.model.tokenizer.encode(document) for document in documents]),
-            f'eval glob {self.eval_files.pattern!r} has no next-token target within the byte budget {self.max_bytes} after tokenization'
+            f'Eval glob {self.eval_files.pattern!r} has no next-token target within the byte budget {self.max_bytes} after tokenization'
         )
 
         # directories
@@ -214,8 +210,8 @@ class TrainingRun:
     def validate(seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling):
         validation.seed(seed)
         validation.seed(sampling.seed)
-        validation.require(sampling.prompt, 'sample prompt is empty')
-        files.encode_text(sampling.prompt, 'sample prompt')
+        validation.iterable_nonempty(sampling.prompt, 'Sample prompt')
+        files.encode_text(sampling.prompt, 'Sample prompt')
 
         for name, value in zip(
             ('updates', 'sample_length', 'log_interval', 'save_interval', 'eval_interval', 'sample_interval'),
@@ -350,7 +346,7 @@ class TrainingRun:
             if self.completed >= self.updates: break
 
         self.check_interrupt()
-        validation.require(self.completed != start, 'failed to locate valid training targets')        
+        validation.bounded(self.completed, 'ne', start, err = 'Failed to locate valid training targets')
 
     def run(self) -> model.Model:
         def interrupt(*_): self.interrupted = True
@@ -457,22 +453,22 @@ def inspect(path: types.FilePath) -> dict[str, Any]:
 # sweep run
 
 def validate_grid(grid: Any, config: configs.Config) -> None:
-    validation.instance(grid, dict, 'sweep grid')
+    validation.instance(grid, dict, 'Sweep grid')
     for key, axis in grid.items():
-        validation.instance(key, str, 'sweep grid key')
-        validation.require(key != 'tokenizer', 'sweep grid cannot set tokenizer, use train start --bpe')
+        validation.instance(key, str, 'Sweep grid key')
+        validation.equality(key, 'tokenizer', 'Sweep grid key (cannot set tokenizer)', invert = True)
 
         # a misspelled key would otherwise become a new custom setting, and every candidate would match
-        validation.require(
-            key == 'seed' or key in config,
-            f'sweep grid key {key!r} is not a model setting; add custom settings to the base config\'s custom section first'
-        )
+        validation.expectall([
+            lambda: validation.equality(key, 'seed', 'Sweep grid key \'seed\''),
+            lambda: validation.iterable_elements((key, ), config, f'Sweep grid key {key!r}')
+        ], or_gate = True, msg = f'Sweep grid key {key!r} is not a valid model setting')
 
-        validation.instance(axis, list, f'sweep grid axis {key!r}')
-        validation.require(axis, f'sweep grid axis {key!r} must be nonempty')
+        validation.instance(axis, list, f'Sweep grid axis {key!r}')
+        validation.iterable_nonempty(axis, f'Sweep grid axis {key!r}')
 
         for value in axis:
-            if key == 'seed': validation.seed(value, 'sweep grid seed')
+            if key == 'seed': validation.seed(value, 'Sweep grid seed')
             else:
                 candidate = dict(config)
                 candidate[key] = configs.normalize(key, value)  # as a loaded config would hold it
@@ -600,7 +596,7 @@ def sweep(
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1
 ) -> dict[str, Any]:    
-    validation.file_name(name)
+    validation.string_filename(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
     config = checkpoint.load_config(config_path)
 
@@ -613,10 +609,10 @@ def sweep(
     dev_files = checkpoint.ByteFiles(dev_data).validate(max_bytes, 'dev')
 
     output = Path(output_path)
-    validation.require(
-        not (output.exists() and any(output.iterdir())),
-        f'sweep output folder {output} is not empty, choose a different output folder'
-    )
+    validation.expectall([
+        lambda: validation.path_notexists(output),
+        lambda: validation.path_empty(output)
+    ], or_gate = True, msg = f'Sweep output folder \'{output}\' is non-empty, choose a different folder')
 
     output.mkdir(parents = True, exist_ok = True)
     rows = []

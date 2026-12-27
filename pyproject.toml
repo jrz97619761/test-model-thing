@@ -24,6 +24,7 @@ cuda13 = ["mlx[cuda13]>=0.32.0; sys_platform == 'linux'"]
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
+pythonpath = ["src", "test"]
 
 [project.scripts]
 tmt = "tmt.cli.cli:main"

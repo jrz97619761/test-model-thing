@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from tmt.runtime.checkpoint import ByteFiles
-from tmt.util.errors import TMTError
+from tmt.util.base.errors import TMTError
 
 
 def test_byte_files_order_and_shared_budget(tmp_path):
@@ -26,10 +26,10 @@ def test_byte_files_budget_needs_a_byte_pair(tmp_path):
     (tmp_path / 'doc').write_bytes(b'abcd')
     pattern = str(tmp_path / 'doc')
     files = ByteFiles(pattern)
-    with pytest.raises(TMTError, match = 'at least 1 byte pair$'):
+    with pytest.raises(TMTError, match = 'Byte documents, instead'):
         files.validate(1)
     with pytest.raises(TMTError) as error: files.validate(1, 'eval')
-    assert str(error.value) == f'byte documents require at least 1 byte pair (eval glob {pattern!r}, byte budget 1)'
+    assert f'Byte documents (eval glob {pattern!r}, byte budget 1)' in str(error.value)
 
 def test_byte_files_empty_selection_and_unmatched(tmp_path):
     (tmp_path / 'empty').write_bytes(b'')
@@ -37,11 +37,12 @@ def test_byte_files_empty_selection_and_unmatched(tmp_path):
     for name in ('empty', 'directory'):
         files = ByteFiles(str(tmp_path / name))
         assert list(files.get()) == []
-        with pytest.raises(TMTError, match = 'at least 1 byte pair'):
+        with pytest.raises(TMTError, match = '> 0 for Byte documents'):
             files.validate()
     missing = str(tmp_path / 'missing*')
     with pytest.raises(TMTError) as error: ByteFiles(missing)
-    assert str(error.value) == f'no files matched glob {missing!r}'
+    assert f'glob Globs with no matching files: {missing}' in str(error.value)
+
 
 def test_byte_files_unreadable_file(tmp_path, monkeypatch):
     path = tmp_path / 'unreadable'

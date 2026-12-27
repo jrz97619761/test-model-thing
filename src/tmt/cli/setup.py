@@ -9,9 +9,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.status import Status
 
-import tmt.util.validation as validation
-import tmt.util.files as files
-import tmt.util.configs as configs
+from tmt.util import validation, files, configs
 
 @functools.cache
 def console() -> Console:
@@ -146,8 +144,10 @@ def check_training(seed: int, intervals: configs.Intervals, sample: configs.Samp
     for part, value in zip(('LOG', 'SAVE', 'EVAL', 'SAMPLE'), intervals): validation.positive(value, f'--intervals {part}')
 
     prompt, sample_seed, sample_length = sample
-    validation.require(prompt, '\'--sample PROMPT\' cannot be empty')
+
+    validation.iterable_nonempty(prompt, '--sample PROMPT')
     files.encode_text(prompt, '--sample PROMPT')
+
     validation.seed(sample_seed, '--sample SEED')
     validation.positive(sample_length, '--sample LENGTH')
 
@@ -158,13 +158,18 @@ def check_eval(length: int, window: tuple[int, ...]) -> None:
 def check_bench(seed: int, epochs: int, split: float) -> None:
     validation.seed(seed)
     validation.positive(epochs, '--epochs')
-    validation.require(0 <= split <= 1, '\'--split\' must be between 0 and 1')
+
+    validation.finite(split, '--split')
+    validation.bounded(split, 'ge', 0, '--split')
+    validation.bounded(split, 'le', 1, '--split')
 
 def check_generate(prompt: str, seed: int, length: int, temp: float) -> None:
     validation.seed(seed)
-    validation.require(prompt, '\'PROMPT\' cannot be empty')
+
+    validation.iterable_nonempty(prompt, 'PROMPT')
     files.encode_text(prompt, 'PROMPT')
-    validation.require(length >= 0, '\'--length\' cannot be negative')
+
+    validation.positive(length, '--length', strict = False)
     validation.finite(temp, '--temp')
 
 # cli handling
@@ -187,7 +192,7 @@ def wipe(folder: Path, status: Status) -> None:
     if folder.is_symlink(): console().print(f'[yellow]Symlink {escape(str(folder))} detected, leaving as is.[/yellow]', soft_wrap = True)
     elif can_write(folder, status): files.wipe(folder)
 
-def print_done(message: str, path: Path) -> None:
+def done(message: str, path: Path) -> None:
     console().print(f'[green]{message}\nPath: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)
 
 # tmt
@@ -197,14 +202,18 @@ CLICK_HINT = 'Use --help for more information'
 INTERRUPTS = (click.exceptions.Abort, KeyboardInterrupt)
 
 def wrap(fn):
-    from tmt.util import errors
+    from tmt.util.base import errors
     import sys
     
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        try: fn(*args, **kwargs)
+        try:
+            result = fn(*args, **kwargs)
+            if isinstance(result, int): sys.exit(result)
 
         except errors.TMTError as e: e.throw()
+
+        except BrokenPipeError: raise
 
         except click.FileError as e:
             errors.TMTError.warn(str(e), title = 'Failed to import file!', hint = CLICK_HINT, code = e.exit_code).throw()
@@ -213,14 +222,10 @@ def wrap(fn):
             errors.TMTError.warn(str(e), title = 'Failed to parse command!', hint = CLICK_HINT, code = e.exit_code).throw()
 
         except click.ClickException as e:
-            errors.TMTError.error(str(e), title = 'CLI error!', hint = CLICK_HINT, code = e.exit_code).throw()
+            errors.TMTError.error(str(e), title = 'Error!', hint = CLICK_HINT, code = e.exit_code).throw()
 
         except OSError as e:
-            errors.TMTError.error(str(e), title = 'OS error!', code = e.exit_code).throw()
-
-        except BrokenPipeError: raise
-
-        except click.exceptions.Exit as e: sys.exit(e.exit_code)
+            errors.TMTError.error(str(e), title = 'OS Error!', code = 1).throw()
 
         except INTERRUPTS:
             excepthook = sys.excepthook

@@ -1,21 +1,23 @@
-import tmt.util.validation as validation
-import tmt.util.types as types
+from tmt.util import validation
 
 import json
 import os
 import stat
 import tempfile
 from contextlib import contextmanager
-from typing import Any, Iterator, Literal
+from typing import Any, Generator, Literal
 from pathlib import Path
+
+from tmt.util.base import texts, types
 
 # complete file writes
 
 @contextmanager
 def atomic_output(
-    path: validation.FilePath, *, exclusive: bool = False, mode: int = 0o666, suffix: str = ''
-) -> Iterator[Path]:
-    """Write a complete file, then publish it after the caller closes its writer."""
+    path: types.FilePath, *, exclusive: bool = False, mode: int = 0o666, suffix: str = ''
+) -> Generator[Path]:
+    '''Write a complete file, then publish it after the caller closes its writer.'''
+    ### atomic output contributed by chiragroy2007 ###
 
     path = Path(path)
     if not exclusive and path.is_symlink():
@@ -38,10 +40,9 @@ def atomic_output(
         if exclusive:
             # Creating the destination link fails atomically if any entry already exists.
             os.link(temp, path)
-        else:
-            temp.replace(path)
+        else: temp.replace(path)
 
-def write_bytes(path: validation.FilePath, data: bytes) -> int:
+def write_bytes(path: types.FilePath, data: bytes) -> int:
     with atomic_output(path) as temp:
         size = temp.write_bytes(data)
     return size
@@ -49,11 +50,11 @@ def write_bytes(path: validation.FilePath, data: bytes) -> int:
 # text
 
 def encode_text(text: str, name: str) -> bytes:
-    with validation.trycatch(UnicodeEncodeError, f'\'{name}\' is not valid UTF-8'): return text.encode('utf-8')
+    with validation.trycatch(UnicodeEncodeError, texts.FILES_INVALID_UTF8(name)): return text.encode('utf-8')
 
 def read_text(path: types.FilePath) -> str:
     with open(path, encoding = 'utf-8') as file:
-        with validation.trycatch(UnicodeDecodeError, f'\'{path}\' is not valid UTF-8 text', True):
+        with validation.trycatch(UnicodeDecodeError, texts.FILES_INVALID_UTF8(path), True):
             return file.read()
 
 def write_text(path: types.FilePath, text: str, exclusive: bool = False) -> str:
@@ -65,7 +66,7 @@ def write_text(path: types.FilePath, text: str, exclusive: bool = False) -> str:
 
 def read_json(path: types.FilePath) -> Any:
     with open(path, encoding = 'utf-8') as file:
-        with validation.trycatch((ValueError, RecursionError), f'invalid json in path \'{path}\'', True):
+        with validation.trycatch((ValueError, RecursionError), texts.FILES_INVALID_JSON(path), True):
             return json.load(file)
 
 def write_json(path: types.FilePath, obj: Any, exclusive: bool = False) -> Any:
@@ -73,9 +74,7 @@ def write_json(path: types.FilePath, obj: Any, exclusive: bool = False) -> Any:
     return obj
 
 def append_jsonl(path: types.FilePath, row: Any) -> Any:
-    with open(path, 'a') as file:
-        file.write(json.dumps(row) + '\n')
-
+    with open(path, 'a') as file: file.write(json.dumps(row) + '\n')
     return row
 
 # folders

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import tmt.util.validation as validation
-import tmt.util.types as types
+from tmt.util import validation
+from tmt.util.base import types
 
 from typing import Any, NamedTuple
 
@@ -89,7 +89,7 @@ def group_config(config: Config) -> GroupedConfig:
 
 def ungroup_config(config: GroupedConfig) -> Config:
     # custom is the only optional section, so any other top-level key is a typo that would be ignored
-    validation.keys(config, ['core', 'hparams'], ['custom'], 'config')
+    validation.key_optional(config, ['core', 'hparams'], ['custom'], 'config')
 
     validation.key_difference(config['core'], ['modules', 'dimensions'], 'config.core')
     validation.key_difference(config['core']['modules'], ['block', 'loss'], 'config.core.modules')
@@ -111,7 +111,7 @@ def ungroup_config(config: GroupedConfig) -> Config:
     )
 
     for key in config.get('custom', {}):
-        validation.require(key not in flattened, 'custom model config attempts to override base config option')
+        validation.iterable_elements((key, ), flattened, 'Custom model config setting (should not override base config)', exclude = True)
 
         value = config['custom'][key]
         flattened[key] = value

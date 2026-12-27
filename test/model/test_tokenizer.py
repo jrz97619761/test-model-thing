@@ -4,7 +4,7 @@ import pytest
 import base64
 
 from tmt.model.tokenizers import BPE, BPEConverter, validate_merges
-from tmt.util.errors import TMTError
+from tmt.util.base.errors import TMTError
 
 @pytest.mark.parametrize(('merges', 'examples'), [
     ([[97, 98], [257, 97], [258, 98]], [(b'abab', [257, 257])]),
@@ -35,10 +35,10 @@ def test_token_merge(merges, examples):
     {'merges': [[0, 1], [0, 1]]},
 ])
 def test_token_invalid_merge(value):
-    with pytest.raises(TMTError, match = 'bpe'): BPE(BPEConverter.tmt(value))
+    with pytest.raises(TMTError, match = 'BPE'): BPE(BPEConverter.tmt(value))
 
 def test_validate_merges_rejects_empty():
-    with pytest.raises(TMTError, match = 'gave no merges'): validate_merges([], 'tok.json')
+    with pytest.raises(TMTError, match = 'instead of array which is empty'): validate_merges([], 'tok.json')
 
 def test_token_hf_converter():
     source = {'model': {'type': 'BPE', 'merges': ['a b', ['Ġ', 'ab']]}}

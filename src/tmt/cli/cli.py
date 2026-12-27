@@ -1,11 +1,9 @@
 import tmt.cli.setup as setup
 import rich_click as click
 
-import tmt.util.validation as validation
-import tmt.util.files as files
-import tmt.util.configs as configs
+from tmt.util import validation, files, configs
 
-import tmt.model.tokenizers as tokenizers
+from tmt.model import tokenizers
 
 from pathlib import Path
 from rich.status import Status
@@ -40,7 +38,7 @@ def init(path: Path, wipe: bool):
     with setup.console().status('Fetching datasets...') as status:
         for folder in ('train', 'eval', 'dev', 'cola'): make_folder(workspace / 'data' / folder, status)
 
-    setup.print_done('Workspace initialized.', path)
+    setup.done('Workspace initialized.', path)
 
 @click.group()
 def tokenizer():
@@ -69,7 +67,7 @@ def tokenizer_convert(format: str, input: Path, output: Path):
 
         files.write_json(output, {'merges': merges})
 
-    setup.print_done('Tokenizer converted.', output)
+    setup.done('Tokenizer converted.', output)
 
 @click.group()
 def train():
@@ -97,8 +95,8 @@ def train_start(
     import tmt.runtime.checkpoint as checkpoint_tmt
     import tmt.runtime.runtime as runtime
 
-    if run is not None: validation.file_name(run)
-    validation.file_name(name)
+    if run is not None: validation.string_filename(run)
+    validation.string_filename(name)
 
     setup.check_training(seed, intervals, sample, length, steps)
     validation.globs(train = data, eval = eval_data)
@@ -109,7 +107,7 @@ def train_start(
 
         if bpe is not None:
             loaded_bpe = files.read_json(bpe)
-            validation.instance(loaded_bpe, dict, f'BPE tokenizer {str(bpe)!r}')
+            validation.instance(loaded_bpe, dict, f'BPE tokenizer {str(bpe)}')
 
             merges = tokenizers.BPEConverter.tmt(loaded_bpe)
             tokenizers.validate_merges(merges, bpe)
@@ -117,10 +115,7 @@ def train_start(
     file = run or files.stamp('file')
     checkpoint_path = Path('runs') / file / (name + '.safetensors')
 
-    validation.require(
-        not checkpoint_path.exists(),
-        f'checkpoint {checkpoint_path} exists; use \'train resume\', or remove it'
-    )
+    validation.path_notexists(checkpoint_path)
 
     with setup.console().status('Training model'):
         runtime.TrainingRun(
@@ -129,7 +124,7 @@ def train_start(
             resume = False, max_bytes = length
         ).run()
 
-    setup.print_done(f'Training for {steps} steps complete.', checkpoint_path)
+    setup.done(f'Training for {steps} steps complete.', checkpoint_path)
 
 @train.command('resume')
 @setup.arg_path(folder = False, exists = True, writable = True)('checkpoint', help = 'Model checkpoint path')
@@ -157,7 +152,7 @@ def train_resume(
             resume = True, max_bytes = length
         ).run()
 
-    setup.print_done(f'Training for {steps} steps complete.', checkpoint)
+    setup.done(f'Training for {steps} steps complete.', checkpoint)
 
 @train.command('inspect')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -209,7 +204,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     setup.check_eval(length, window)
-    validation.file_output(output, checkpoint)
+    validation.path_output(output, checkpoint)
     validation.globs(eval = data)
     checkpoint_tmt.ByteFiles(data).validate(length, 'eval')
 
@@ -220,7 +215,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
             window
         ))
 
-    setup.print_done('Evaluation complete.', output)
+    setup.done('Evaluation complete.', output)
 
 @bench.command('bench')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -236,8 +231,8 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     setup.check_bench(seed, epochs, split)
-    validation.file_output(output, checkpoint)
-    validation.require(Path(data).is_file(), f'CoLA file {data!r} does not exist')
+    validation.path_output(output, checkpoint)
+    validation.path_file(data)
 
     with setup.console().status('Benchmarking model'):
         files.write_json(output, benchmark.benchmark(
@@ -246,7 +241,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
             epochs, split
         ))
 
-    setup.print_done('Benchmarking complete.', output)
+    setup.done('Benchmarking complete.', output)
 
 @click.command()
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -265,7 +260,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     setup.check_generate(prompt, seed, length, temp)
-    validation.file_output(output, checkpoint)
+    validation.path_output(output, checkpoint)
 
     with setup.console().status('Generating output'):
         generated = runtime.generate(
@@ -275,7 +270,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 
         files.write_bytes(output, generated)
 
-    setup.print_done('Generation complete.', output)
+    setup.done('Generation complete.', output)
 
 @click.command()
 @setup.arg_path(folder = False, exists = True)('grid', help = 'Grid JSON path')
@@ -309,7 +304,7 @@ def sweep(
             intervals, sample, length
         )
 
-    setup.print_done('Sweep complete.', output)
+    setup.done('Sweep complete.', output)
 
 # registration
 

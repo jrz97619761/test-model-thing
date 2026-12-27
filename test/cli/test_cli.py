@@ -5,178 +5,276 @@ from types import SimpleNamespace
 
 import pytest
 
+import helpers.util as helpers
+
 INTERVALS = (100, 500, 1000, 500)
 SAMPLE = ('The ', 11, 256)
 LONG = 'long' * 30
 TRAIN_START = ('train', 'start', 'model.json', '11', '--data', 'train.bin', '--eval-data', 'eval.bin')
+COLA = 'toy\t1\t\tWe run.\n'
 
-# init
+## init ##
 
-@pytest.mark.parametrize('args', [(), ('nested/ws', )], ids = ['cwd', 'path'])
-def test_init_workspace(tmp_path, run_cli, args):
-    import tmt.util.configs as configs
+@pytest.mark.parametrize('args', [
+    (), ('nested/ws', )
+], ids = ['cwd', 'nested'])
+def test_init_setup(
+    mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    args: helpers.CLIArgs
+):
+    from tmt.util import configs
 
-    code, _, stderr = run_cli('init', *args)
-    assert code == 0, stderr
-    root = tmp_path.joinpath(*args)
-    assert json.loads((root / 'model.json').read_text()) == configs.group_config(configs.DEFAULT_CONFIG)
-    assert json.loads((root / 'grid.json').read_text()) == configs.DEFAULT_GRID
-    assert {path.name for path in root.iterdir()} == {'model.json', 'grid.json', 'data', 'runs'}
-    assert {path.name for path in (root / 'data').iterdir()} == {'train', 'eval', 'dev', 'cola'}
+    result = run_cli('init', *args)
+    assert result.zero(), result.stderr
 
-@pytest.mark.parametrize(('answer', 'kept'), [('n', True), ('y', False)], ids = ['declined', 'accepted'])
-def test_init_asks_before_overwriting_a_file(tmp_path, run_cli, answer, kept):
-    (tmp_path / 'grid.json').write_text('existing')
-    code, _, stderr = run_cli('init', input = f'{answer}\n')
-    assert code == 0, stderr
-    assert ((tmp_path / 'grid.json').read_text() == 'existing') == kept
-    assert (tmp_path / 'model.json').is_file()
-    assert (tmp_path / 'runs').is_dir()
+    assert json.loads(mock_workspace.set_cwd(*args).read(mock_workspace.config)) == configs.group_config(configs.DEFAULT_CONFIG)
+    assert json.loads(mock_workspace.set_cwd(*args).read(mock_workspace.grid)) == configs.DEFAULT_GRID
 
-@pytest.mark.parametrize(('flags', 'answer', 'kept'), [
+    assert mock_workspace.set_cwd(*args).iternames() == {'model.json', 'grid.json', 'data', 'runs'}
+    assert mock_workspace.set_cwd(*args).iternames('data') == {'train', 'eval', 'dev', 'cola'}
+
+@pytest.mark.parametrize(('answer', 'keep'), [
+    ('n', True), ('y', False)
+], ids = ['declined', 'accepted'])
+def test_init_overwrites_files(
+    mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    answer: str, keep: bool
+):
+    mock_workspace.write(mock_workspace.grid, 'existing')
+
+    result = run_cli('init', input = f'{answer}\n')
+    assert result.zero(), result.stderr
+
+    assert (mock_workspace.read(mock_workspace.grid) == 'existing') == keep
+    assert mock_workspace.is_file(mock_workspace.config)
+    assert mock_workspace.is_dir(mock_workspace.runs)
+
+@pytest.mark.parametrize(('flags', 'answer', 'keep'), [
     ((), 'y', True), (('--wipe', ), 'n', True), (('--wipe', ), 'y', False),
 ], ids = ['default', 'wipe-declined', 'wipe-accepted'])
-def test_init_wipes_folders_only_with_flag(tmp_path, run_cli, flags, answer, kept):
-    code, _, stderr = run_cli('init')
-    assert code == 0, stderr
-    saved = [tmp_path / 'runs/old/model.safetensors', tmp_path / 'data/train/doc.bin']
-    saved[0].parent.mkdir()
-    for path in saved: path.write_bytes(b'saved')
+def test_init_wipes_folders(
+    mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    flags: helpers.CLIArgs, answer: str, keep: bool
+):
+    result = run_cli('init')
+    assert result.zero(), result.stderr
+
+    mock_workspace.mkdir('runs/old')
+    saved = (f'runs/old/{mock_workspace.checkpoint}', 'data/train/doc.bin')
+
+    for subpath in saved: mock_workspace.write(subpath, b'saved')
 
     # 2 file prompts, then with --wipe 1 prompt each for runs and the 4 data folders
-    code, stdout, stderr = run_cli('init', *flags, input = f'{answer}\n' * 7)
-    assert code == 0, stderr
-    assert [path.exists() for path in saved] == [kept, kept]
-    assert (stdout + stderr).count('Wipe directory') == (5 if flags else 0)
-    assert (tmp_path / 'runs').is_dir()
-    assert {path.name for path in (tmp_path / 'data').iterdir()} == {'train', 'eval', 'dev', 'cola'}
+    result = run_cli('init', *flags, input = f'{answer}\n' * 7)
+    assert result.zero(), result.stderr
 
-def test_init_wipe_skips_symlinked_folder(tmp_path, run_cli):
-    outside = tmp_path / 'outside'
-    outside.mkdir()
-    (outside / 'kept.bin').write_bytes(b'kept')
-    (tmp_path / 'ws').mkdir()
-    link = tmp_path / 'ws/runs'
-    link.symlink_to(outside, target_is_directory = True)
+    assert (result.stdout + result.stderr).count('Wipe directory') == (5 if flags else 0)
 
-    code, _, stderr = run_cli('init', 'ws', '--wipe', input = 'y\n' * 7)
-    assert code == 0, stderr
-    assert f'Symlink {(tmp_path / "ws").resolve() / "runs"} detected' in stderr
-    assert 'Wipe directory' not in stderr
-    assert link.is_symlink() and link.resolve() == outside.resolve()
-    assert (outside / 'kept.bin').read_bytes() == b'kept'
+    for subpath in saved: assert mock_workspace.exists(subpath) == keep
+    assert mock_workspace.is_dir(mock_workspace.runs)
+    assert mock_workspace.iternames('data') == {'train', 'eval', 'dev', 'cola'}
 
-@pytest.mark.parametrize('path', ['exp[draft]', 'tag[/b]', LONG], ids = ['tag', 'closing', 'long'])
-def test_init_prints_paths_as_text(tmp_path, run_cli, path):
-    # Brackets in the path would be read as Rich markup and dropped from the output.
-    grid = tmp_path / path / 'grid.json'
-    grid.parent.mkdir(parents = True)
-    grid.write_text('existing')
-    code, stdout, stderr = run_cli('init', path, input = 'n\n')
-    assert (code, stdout) == (0, '')
-    assert grid.read_text() == 'existing'
-    # Rich wraps long prompts to the console width, even mid-path.
-    assert ''.join(f'Overwrite file {grid}?'.split()) in ''.join(stderr.split())
+def test_init_skips_wiping_symlinks(
+    mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture
+):
+    mock_workspace.mkdir('outside')
+    mock_workspace.write('outside/kept.bin', b'kept')
+
+    mock_workspace.mkdir('ws')
+    mock_workspace.symlink('ws/runs', 'outside')
+
+    result = run_cli('init', 'ws', '--wipe', input = 'y\n' * 7)
+    assert result.zero(), result.stderr
+
+    assert f'Symlink {mock_workspace.resolve('ws') / mock_workspace.runs} detected' in result.stderr
+    assert 'Wipe directory' not in result.stderr
+
+    assert mock_workspace.is_symlink('ws/runs')
+    assert mock_workspace.resolve('ws/runs') == mock_workspace.resolve('outside')
+
+    assert mock_workspace.read('outside/kept.bin', binary = True) == b'kept'
+
+@pytest.mark.parametrize('path', [
+    'exp[draft]', 'tag[/b]', LONG
+], ids = ['opening', 'closing', 'long'])
+def test_init_prints_paths(
+    mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    path: str
+):
+    # brackets in the path would be read as rich markup and dropped from the output
+    from tmt.util.base import texts
+
+    grid = f'{path}/{mock_workspace.grid}'
+    mock_workspace.mkdir(path)
+    mock_workspace.write(grid, 'existing')
+
+    result = run_cli('init', path, input = 'n\n')
+    assert result.check(helpers.CLIResult(), stdout = result.equal, stderr = result.ignore)
+
+    assert mock_workspace.read(grid) == 'existing'
+    assert f'Overwrite file {mock_workspace.resolve(grid)}?' in texts.unwrap(result.stderr)
+
     # stderr is not a terminal here, so a wrapped success line would break the path across lines
-    assert str(grid.parent.resolve()) in stderr
+    assert str(mock_workspace.resolve(path)) in result.stderr
 
-# tokenizer
+## tokenizer ##
 
-@pytest.mark.parametrize('format', ['huggingface', 'tiktoken'])
-def test_tokenizer_convert_and_overwrite_prompt(tmp_path, run_cli, format):
-    source = tmp_path / 'source'
+@pytest.mark.parametrize('format', [
+    'huggingface', 'tiktoken'
+])
+def test_tokenizer_convert(
+    mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    format: str
+):
     if format == 'huggingface':
-        source.write_text(json.dumps({'model': {'type': 'BPE', 'merges': ['a b']}}))
+        mock_workspace.write('source', json.dumps({'model': {'type': 'BPE', 'merges': ['a b']}}))
     else:
         rows = [(bytes([i]), i) for i in range(256)] + [(b'ab', 256)]
-        source.write_text(''.join(f'{base64.b64encode(token).decode()} {rank}\n' for token, rank in rows))
-    args = ('tokenizer', 'convert', format, str(source), 'merges.json')
-    code, _, stderr = run_cli(*args)
-    assert code == 0, stderr
-    output = tmp_path / 'merges.json'
-    assert json.loads(output.read_text()) == {'merges': [[97, 98]]}
-    output.write_text('kept')
-    code, _, stderr = run_cli(*args, input = 'n\n')
-    assert code == 1 and 'converted' not in stderr.lower()
-    assert output.read_text() == 'kept'
-    code, _, stderr = run_cli(*args, input = 'y\n')
-    assert code == 0 and 'converted' in stderr.lower()
-    assert json.loads(output.read_text()) == {'merges': [[97, 98]]}
+        mock_workspace.write('source', ''.join(f'{base64.b64encode(token).decode()} {rank}\n' for token, rank in rows))
+
+    args = ('tokenizer', 'convert', format, 'source', 'merges.json')
+
+    result = run_cli(*args)
+    assert result.zero(), result.stderr
+
+    assert json.loads(mock_workspace.read('merges.json')) == {'merges': [[97, 98]]}
+    mock_workspace.write('merges.json', 'kept')
+
+    result = run_cli(*args, input = 'n\n')
+    assert result.check(
+        helpers.CLIResult(1, stderr = 'converted'),
+        stderr = lambda r, e: e not in r.lower()
+    )
+
+    assert mock_workspace.read('merges.json') == 'kept'
+
+    result = run_cli(*args, input = 'y\n')
+    assert result.check(
+        helpers.CLIResult(0, stderr = 'converted'),
+        stderr = lambda r, e: e in r.lower()
+    )
+
+    assert json.loads(mock_workspace.read('merges.json')) == {'merges': [[97, 98]]}
 
 @pytest.mark.parametrize(('format', 'contents', 'fragment'), [
-    ('huggingface', b'{"model": {"type": "WordPiece", "merges": ["a b"]}}', 'type BPE'),
-    ('huggingface', b'{"model": {"type": "BPE", "merges": []}}', 'no merges'),
-    ('tiktoken', b'not valid ranks', 'invalid tiktoken'),
-    ('tiktoken', b'\xff\xfe 0\n', "'bad' is not valid UTF-8"),
+    ('huggingface', b'{"model": {"type": "WordPiece", "merges": ["a b"]}}', 'instead of unequal objects WordPiece != BPE'),
+    ('huggingface', b'{"model": {"type": "BPE", "merges": []}}', 'for merges in tokenizer file bad, instead of array which is empty'),
+    ('tiktoken', b'not valid ranks', 'Invalid tiktoken rank file'),
+    ('tiktoken', b'\xff\xfe 0\n', 'Received invalid UTF8 text: bad'),
 ], ids = ['wordpiece', 'empty', 'ranks', 'binary'])
-def test_tokenizer_convert_rejects_invalid_source(tmp_path, run_cli, format, contents, fragment, compare_markup):
-    (tmp_path / 'bad').write_bytes(contents)
-    code, _, stderr = run_cli('tokenizer', 'convert', format, 'bad', 'out.json')
-    assert code == 1 and compare_markup(stderr, fragment) and 'Traceback' not in stderr
-    assert not (tmp_path / 'out.json').exists()
+def test_tokenizer_convert_invalid(
+    mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    format: str, contents: bytes, fragment: str
+):
+    mock_workspace.write('bad', contents)
 
-# train
+    result = run_cli('tokenizer', 'convert', format, 'bad', 'out.json')
+    assert result.error(fragment)
+    assert result.notraceback()
+
+    assert not mock_workspace.exists('out.json')
+
+## train ##
 
 @pytest.mark.parametrize('option', ['--run', '--name'])
 @pytest.mark.parametrize('name', ['', '.', '..', '../x', '/absolute', 'nested/name', 'nested\\name'])
-def test_train_rejects_invalid_run_name(workspace, run_cli, option, name):
-    before = set(workspace.iterdir())
-    code, _, stderr = run_cli(*TRAIN_START, option, name)
-    assert code == 1 and 'valid file or folder name' in stderr
-    assert set(workspace.iterdir()) == before
+def test_train_invalid_run_name(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    option: str, name: str
+):
+    before = set(base_workspace.iterdir())
+
+    result = run_cli(*TRAIN_START, option, name)
+    assert result.error('Received invalid filename:')
+
+    assert set(base_workspace.iterdir()) == before
 
 @pytest.mark.parametrize(('seed', 'options', 'fragment'), [
-    ('-1', (), "'seed'"), (str(2**64), (), "'seed'"),
+    ('-1', (), "Expected valid seed >= 0"), (str(2**64), (), "Expected valid seed >= 0"),
     ('11', ('--sample', 'The ', '-1', '4'), '--sample SEED'), ('11', ('--sample', 'The ', str(2**64), '4'), '--sample SEED'),
     ('11', ('--steps', '0'), '--steps'), ('11', ('--length', '0'), '--length'),
     ('11', ('--intervals', '0', '1', '1', '1'), '--intervals LOG'), ('11', ('--intervals', '1', '-1', '1', '1'), '--intervals SAVE'),
     ('11', ('--intervals', '1', '1', '0', '1'), '--intervals EVAL'), ('11', ('--intervals', '1', '1', '1', '0'), '--intervals SAMPLE'),
     ('11', ('--sample', 'The ', '11', '0'), '--sample LENGTH'), ('11', ('--sample', '', '11', '4'), '--sample PROMPT'),
 ])
-def test_train_invalid_values_before_model(workspace, run_cli, monkeypatch, forbid_call, seed, options, fragment):
+def test_train_invalid_inputs(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    seed: str, options: helpers.CLIArgs, fragment: str
+):
     from tmt.runtime import runtime
 
     monkeypatch.setattr(runtime.model, 'Model', forbid_call)
+
     args = ['train', 'start', '--data', 'train.bin', '--eval-data', 'eval.bin', '--run', 'bad', *options]
-    code, _, stderr = run_cli(*args, '--', 'model.json', seed)
-    assert code == 1 and fragment in stderr
-    assert not (workspace / 'runs').exists()
 
-def test_train_start_preserves_existing_checkpoint(workspace, run_cli, monkeypatch, forbid_call):
+    result = run_cli(*args, '--', 'model.json', seed)
+    assert result.error(fragment)
+
+    assert not base_workspace.exists(base_workspace.runs)
+
+def test_train_start_preserves_checkpoint(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
+):
     from tmt.runtime import runtime
 
-    path = workspace / 'runs/named/model.safetensors'
-    path.parent.mkdir(parents = True)
-    path.write_bytes(b'original checkpoint')
-    monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
-    code, _, stderr = run_cli(*TRAIN_START, '--run', 'named')
-    assert code == 1 and 'exists' in stderr
-    assert path.read_bytes() == b'original checkpoint'
-    assert list(path.parent.iterdir()) == [path]
+    folder = 'runs/named'
+    checkpoint = f'{folder}/{base_workspace.checkpoint}'
 
-@pytest.mark.parametrize('contents', ['[]', '"merges"', 'null'], ids = ['list', 'string', 'null'])
-def test_train_rejects_non_object_bpe(workspace, run_cli, monkeypatch, forbid_call, contents, compare_markup):
+    base_workspace.mkdir(folder)
+    base_workspace.write(checkpoint, b'original checkpoint')
+
+    monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
+
+    result = run_cli(*TRAIN_START, '--run', 'named')
+    assert result.error('Received existing path')
+
+    assert base_workspace.read(checkpoint, binary = True) == b'original checkpoint'
+    assert list(base_workspace.iterdir(folder)) == [base_workspace.get(checkpoint)]
+
+@pytest.mark.parametrize('contents', [
+    '[]', '"merges"', 'null'
+], ids = ['list', 'string', 'null'])
+def test_train_invalid_bpe(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    contents: str
+):
     from tmt.runtime import runtime
 
     monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
-    (workspace / 'bpe.json').write_text(contents)
-    code, _, stderr = run_cli(*TRAIN_START, '--bpe', 'bpe.json')
-    assert code == 1 and compare_markup(stderr, "BPE tokenizer 'bpe.json' should be of type dict")  and 'Traceback' not in stderr
-    assert not (workspace / 'runs').exists()
+    base_workspace.write('bpe.json', contents)
+
+    result = run_cli(*TRAIN_START, '--bpe', 'bpe.json')
+    assert result.error('Expected type dict for BPE tokenizer bpe.json')
+    assert result.notraceback()
+    
+    assert not base_workspace.exists(base_workspace.runs)
 
 @pytest.mark.parametrize('data', [
-    ('--data', 'missing/*', '--eval-data', 'eval.bin'), ('--data', 'train.bin', '--eval-data', 'missing/*'),
+    ('--data', 'missing/*', '--eval-data', 'eval.bin'),
+    ('--data', 'train.bin', '--eval-data', 'missing/*')
 ], ids = ['train', 'eval'])
-def test_train_input_failure_then_retry(workspace, run_cli, data):
+def test_train_invalid_data(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    data: helpers.CLIArgs
+):
     args = ['train', 'start', 'model.json', '11', '--run', 'retry', '--steps', '1']
-    code, _, _ = run_cli(*args, *data)
-    assert code == 1
-    assert not (workspace / 'runs/retry').exists()
-    code, _, stderr = run_cli(*args, '--data', 'train.bin', '--eval-data', 'eval.bin')
-    assert code == 0, stderr
-    root = workspace / 'runs/retry'
-    assert (root / 'model.safetensors').is_file()
-    manifest = json.loads((root / 'manifest/model/manifest.json').read_text())
+
+    result = run_cli(*args, *data)
+    assert result.check(helpers.CLIResult(1), stderr = result.ignore)
+
+    assert not base_workspace.exists('runs/retry')
+
+    result = run_cli(*args, '--data', 'train.bin', '--eval-data', 'eval.bin')
+    assert result.zero(), result.stderr
+
+    root = base_workspace.set_cwd('runs/retry')
+    assert root.is_file(base_workspace.checkpoint)
+
+    manifest = json.loads(root.read(f'manifest/model/manifest.json'))
+
     assert manifest['run']['status'] == 'complete'
     assert manifest['progress']['completed'] == 1
 
@@ -190,274 +288,409 @@ def test_train_input_failure_then_retry(workspace, run_cli, data):
     (('sweep', 'grid.json', 'model.json', 'out', '11'), ('train', ), 'eval'),
     (('sweep', 'grid.json', 'model.json', 'out', '11'), ('train', 'eval'), 'dev'),
 ], ids = ['start-train', 'start-eval', 'resume-train', 'resume-eval', 'bench', 'sweep-train', 'sweep-eval', 'sweep-dev'])
-def test_fresh_workspace_names_the_empty_glob(tmp_path, run_cli, monkeypatch, forbid_call, data_folders, command, filled, role):
+def test_cli_missing_glob(
+    mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    mock_data: helpers.MockData,
+    command: helpers.CLIArgs, filled: helpers.CLIArgs, role: str
+):
     from tmt.runtime import checkpoint
 
-    code, _, stderr = run_cli('init')
-    assert code == 0, stderr
-    (tmp_path / 'model.safetensors').write_bytes(b'not loaded')
-    data_folders(*filled)
+    result = run_cli('init')
+    assert result.zero(), result.stderr
+
+    mock_workspace.write(mock_workspace.checkpoint, b'not loaded')
+    mock_data(*filled)
 
     monkeypatch.setattr(checkpoint, 'load', forbid_call)
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
-    before = sorted(tmp_path.rglob('*'))
-    code, _, stderr = run_cli(*command)
-    assert code == 1 and f"no files matched {role} glob 'data/{role}/**'" in stderr
-    assert sorted(tmp_path.rglob('*')) == before
+
+    before = sorted(mock_workspace.rglob('*'))
+    
+    result = run_cli(*command)
+    assert result.error(f'Received glob {role} with no matching files: data/{role}/**')
+
+    assert sorted(mock_workspace.rglob('*')) == before
 
 @pytest.mark.parametrize(('command', 'data', 'role'), [
     (('train', 'start', 'model.json', '11'), ('--data', 'empty/**', '--eval-data', 'eval.bin'), 'train'),
     (('train', 'start', 'model.json', '11'), ('--data', 'train.bin', '--eval-data', 'empty/**'), 'eval'),
     (('sweep', 'grid.json', 'model.json', 'out', '11'), ('--data', 'train.bin', '--eval-data', 'eval.bin', '--dev-data', 'empty/**'), 'dev'),
 ], ids = ['start-train', 'start-eval', 'sweep-dev'])
-def test_glob_of_empty_files_rejected(workspace, run_cli, monkeypatch, forbid_call, command, data, role):
+def test_cli_empty_glob(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    command: helpers.CLIArgs, data: helpers.CLIArgs, role: str
+):
     from tmt.runtime import runtime
 
-    (workspace / 'empty').mkdir()
-    for name in ('a.bin', 'b.bin'): (workspace / 'empty' / name).write_bytes(b'')
+    base_workspace.mkdir('empty')
+    for name in ('a.bin', 'b.bin'): base_workspace.write(f'empty/{name}', b'')
+
     monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
     monkeypatch.setattr(runtime, 'sweep', forbid_call)
-    before = sorted(workspace.rglob('*'))
-    code, _, stderr = run_cli(*command, *data)
-    assert code == 1 and f"{role} glob 'empty/**' matched only empty files" in stderr
-    assert sorted(workspace.rglob('*')) == before
+
+    before = sorted(base_workspace.rglob('*'))
+
+    result = run_cli(*command, *data)
+    assert result.error(f'Received glob {role} with only empty files: empty/**')
+
+    assert sorted(base_workspace.rglob('*')) == before
 
 @pytest.mark.parametrize(('eval_data', 'extra', 'fragment'), [
-    (b'efgh', ('--length', '1'), "byte pair (eval glob 'eval.bin', byte budget 1)"),
-    (b'AB', ('--length', '2', '--bpe', 'bpe.json'), "eval glob 'eval.bin' has no next-token target within the byte budget 2"),
+    (b'efgh', ('--length', '1'), 'Byte documents (eval glob \'eval.bin\', byte budget 1)'),
+    (b'AB', ('--length', '2', '--bpe', 'bpe.json'), 'Eval glob \'eval.bin\' has no next-token target within the byte budget 2 after tokenization'),
 ], ids = ['byte', 'bpe'])
-def test_train_eval_budget_without_target_before_run_folder(workspace, run_cli, monkeypatch, forbid_call, unwrap, eval_data, extra, fragment):
+def test_train_empty_eval_targets(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    eval_data: bytes, extra: helpers.CLIArgs, fragment: str
+):
     from tmt.runtime import runtime
 
-    (workspace / 'eval.bin').write_bytes(eval_data)
-    (workspace / 'bpe.json').write_text(json.dumps({'merges': [[65, 66]]}))
+    base_workspace.write('eval.bin', eval_data)
+    base_workspace.write('bpe.json', json.dumps({'merges': [[65, 66]]}))
+
     monkeypatch.setattr(runtime.model.Model, 'train_step', forbid_call)
-    code, _, stderr = run_cli(*TRAIN_START, '--run', 'short', *extra)
-    # the error box wraps long messages
-    assert code == 1 and fragment in unwrap(stderr)
-    assert not (workspace / 'runs').exists()
+
+    result = run_cli(*TRAIN_START, '--run', 'short', *extra)
+    assert result.error(fragment)
+
+    assert not base_workspace.exists(base_workspace.runs)
 
 @pytest.fixture
-def training_runs(record_calls):
+def training_runs(record_call_helper: helpers.RecordCallHelper) -> helpers.RecordCall:
     from tmt.runtime import runtime
 
-    return record_calls(runtime, 'TrainingRun', SimpleNamespace(run = lambda: None))
+    return record_call_helper(runtime, 'TrainingRun', SimpleNamespace(run = lambda: None))
 
 @pytest.mark.parametrize(('extra', 'expected'), [
     (('--run', 'named'), 'runs/named/model.safetensors'),
     (('--run', 'named', '--name', 'custom'), 'runs/named/custom.safetensors'),
     ((), 'runs/fixed/model.safetensors'),
 ], ids = ['run', 'name', 'stamp'])
-def test_train_start_dispatch(workspace, run_cli, monkeypatch, training_runs, extra, expected):
+def test_train_start_dispatch(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, training_runs: helpers.RecordCall,
+    extra: helpers.CLIArgs, expected: str
+):
     from tmt.util import files
 
     monkeypatch.setattr(files, 'stamp', lambda _: 'fixed')
-    code, _, stderr = run_cli('train', 'start', 'model.json', '13', '--data', 'train.bin', '--eval-data', 'eval.bin', '--steps', '2', *extra)
-    assert code == 0, stderr
+    
+    result = run_cli('train', 'start', 'model.json', '13', '--data', 'train.bin', '--eval-data', 'eval.bin', '--steps', '2', *extra)
+    assert result.zero(), result.stderr
+
     (args, kwargs), = training_runs
+
     assert args[0] == Path(expected)
     assert args[1:3] == ('train.bin', 'eval.bin')
     assert args[3] is not None and args[4] is None
     assert args[5:] == (13, 2, INTERVALS, SAMPLE)
+
     assert kwargs == {'resume': False, 'max_bytes': 8192}
 
-def test_train_success_line_keeps_long_path_on_one_line(workspace, run_cli, training_runs):
-    code, _, stderr = run_cli(*TRAIN_START, '--run', LONG)
-    assert code == 0, stderr
+def test_train_long_path_single_line(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    training_runs: helpers.RecordCall
+):
+    result = run_cli(*TRAIN_START, '--run', LONG)
+    assert result.zero(), result.stderr
+
     # stderr is not a terminal here, so a wrapped path would break across lines
-    assert str((workspace / f'runs/{LONG}/model.safetensors').resolve()) in stderr
+    assert str(base_workspace.get(f'runs/{LONG}/model.safetensors').resolve()) in result.stderr
 
 @pytest.mark.parametrize(('extra', 'data'), [
     ((), ('data/train/**', 'data/eval/**')),
     (('--data', 'train.bin'), ('train.bin', 'data/eval/**')),
     (('--eval-data', 'eval.bin'), ('data/train/**', 'eval.bin')),
 ], ids = ['defaults', 'train', 'eval'])
-def test_train_resume_dispatch_and_defaults(workspace, saved_model, run_cli, data_folders, training_runs, extra, data):
-    data_folders('train', 'eval')
-    code, _, stderr = run_cli('train', 'resume', 'model.safetensors', '13', *extra)
-    assert code == 0, stderr
+def test_train_resume_dispatch(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture, mock_data: helpers.MockData,
+    training_runs: helpers.RecordCall,
+    extra: helpers.CLIArgs, data: helpers.CLIArgs
+):
+    mock_data('train', 'eval')
+    
+    result = run_cli('train', 'resume', 'model.safetensors', '13', *extra)
+    assert result.zero(), result.stderr
+
     assert training_runs == [(
         (Path('model.safetensors'), *data, None, None, 13, 10000, INTERVALS, SAMPLE),
         {'resume': True, 'max_bytes': 8192},
     )]
 
+## train list ##
+
 @pytest.mark.parametrize(('module', 'listed', 'other'), [
     ('block', 'BLOCKS', 'LOSSES'), ('loss', 'LOSSES', 'BLOCKS'),
 ], ids = ['block', 'loss'])
-def test_train_list(run_cli, monkeypatch, module, listed, other):
+def test_train_list(
+    run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
+    module: str, listed: str, other: str
+):
     from tmt.model import blocks
 
     monkeypatch.setitem(getattr(blocks, listed), 'probe[x]', blocks.Entry(object, 'Listed [here].'))
     monkeypatch.setitem(getattr(blocks, other), 'unlisted', blocks.Entry(object, 'Other registry.'))
-    code, stdout, stderr = run_cli('train', 'list', module)
-    assert code == 0, stderr
+
+    result = run_cli('train', 'list', module)
+    assert result.zero(), result.stderr
+
     registry = getattr(blocks, listed)
-    assert stdout.splitlines() == [f'{name}: {entry.desc}' for name, entry in registry.items()]
-    assert stdout.splitlines()[-1] == 'probe[x]: Listed [here].'
+    assert result.stdout.splitlines() == [f'{name}: {entry.desc}' for name, entry in registry.items()]
+    assert result.stdout.splitlines()[-1] == 'probe[x]: Listed [here].'
 
-# inspect
+## train inspect ##
 
-def test_inspect_checkpoint_and_manifest(workspace, saved_model, run_cli):
+def test_inspect_checkpoint_manifest(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture
+):
     from tmt.runtime.checkpoint import validate_config, load
     from tmt.util.configs import group_config
 
-    code, stdout, stderr = run_cli('train', 'inspect', str(saved_model))
-    assert code == 0, stderr
-    summary = json.loads(stdout)
+    result = run_cli('train', 'inspect', str(checkpoint))
+    assert result.zero(), result.stderr
+
+    summary = json.loads(result.stdout)
+
     assert summary['opt_step'] == 0 and summary['param_count'] > 0
-    assert summary['config'] == group_config(validate_config(load(saved_model).config))
+    assert summary['config'] == group_config(validate_config(load(checkpoint).config))
     assert summary['run'] is None
-    manifest = workspace / 'manifest/model/manifest.json'
-    manifest.parent.mkdir(parents = True)
-    manifest.write_text(json.dumps({'run': {'status': 'complete'}, 'training': {'seed': 17}, 'progress': {'completed': 23}}))
-    code, stdout, stderr = run_cli('train', 'inspect', str(saved_model))
-    assert code == 0, stderr
-    assert json.loads(stdout)['run'] == {'status': 'complete', 'seed': 17, 'completed': 23}
+
+    manifest = base_workspace.set_cwd('manifest/model')
+    manifest.mkdir('')
+    manifest.write('manifest.json', json.dumps({'run': {'status': 'complete'}, 'training': {'seed': 17}, 'progress': {'completed': 23}}))
+    
+    result = run_cli('train', 'inspect', str(checkpoint))
+    assert result.zero(), result.stderr
+
+    assert json.loads(result.stdout)['run'] == {'status': 'complete', 'seed': 17, 'completed': 23}
 
 @pytest.mark.parametrize('record', ['{', '[]', '{}', '{"run": {}, "training": [], "progress": {}}'])
-def test_inspect_rejects_invalid_manifest(workspace, saved_model, run_cli, record):
-    manifest = workspace / 'manifest/model/manifest.json'
-    manifest.parent.mkdir(parents = True)
-    manifest.write_text(record)
-    code, stdout, stderr = run_cli('train', 'inspect', str(saved_model))
-    assert code == 1 and not stdout and 'Error' in stderr
+def test_inspect_invalid_manifest(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture,
+    record: str
+):
+    manifest = base_workspace.set_cwd('manifest/model')
+    manifest.mkdir('')
+    manifest.write('manifest.json', record)
 
-def test_inspect_invalid_checkpoint(workspace, run_cli):
-    (workspace / 'invalid.safetensors').write_bytes(b'invalid')
-    code, stdout, stderr = run_cli('train', 'inspect', 'invalid.safetensors')
-    assert code == 1 and not stdout and 'Error' in stderr
+    result = run_cli('train', 'inspect', str(checkpoint))
+    assert result.check(helpers.CLIResult(1, stderr = 'of type'), stdout = result.notexists)
 
-# bench
+def test_inspect_invalid_checkpoint(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture
+):
+    base_workspace.write('invalid.safetensors', b'invalid')
+    
+    result = run_cli('train', 'inspect', 'invalid.safetensors')
+    assert result.check(helpers.CLIResult(1, stderr = 'Checkpoint header length'), stdout = result.notexists)
 
-def test_bench_eval_output_and_no_target(workspace, saved_model, run_cli):
-    code, _, stderr = run_cli('bench', 'eval', str(saved_model), 'score.json', '--data', 'eval.bin', '--length', '2', '--window', '1')
-    assert code == 0, stderr
-    score = json.loads((workspace / 'score.json').read_text())
+## bench ##
+
+def test_eval_empty_targets(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture
+):
+    result = run_cli('bench', 'eval', str(checkpoint), base_workspace.score, '--data', 'eval.bin', '--length', '2', '--window', '1')
+    assert result.zero(), result.stderr
+
+    score = json.loads(base_workspace.read(base_workspace.score))
+
     assert score['inputs'] == 2
     assert score['full']['targets'] == score['full']['scored_bytes'] == 1
     assert score['windows'][0]['window'] == 1
-    (workspace / 'short.bin').write_bytes(b'x')
-    code, _, stderr = run_cli('bench', 'eval', str(saved_model), 'missing.json', '--data', 'short.bin')
-    assert code == 1 and 'byte pair' in stderr
-    assert not (workspace / 'missing.json').exists()
+
+    base_workspace.write('short.bin', b'x')
+
+    result = run_cli('bench', 'eval', str(checkpoint), 'missing.json', '--data', 'short.bin')
+    assert result.error('for Byte documents')
+
+    assert not base_workspace.exists('missing.json')
 
 @pytest.mark.parametrize(('extra', 'fragment'), [
-    (('--length', '0'), "'--length'"), (('--window', '1', '--window', '0'), "'--window'"),
-    (('--length', '1'), "byte documents require at least 1 byte pair (eval glob 'eval.bin', byte budget 1)"),
+    (('--length', '0'), '--length'), (('--window', '1', '--window', '0'), '--window'),
+    (('--length', '1'), 'Expected positive number > 0 for Byte documents (eval glob \'eval.bin\', byte budget 1)'),
 ], ids = ['length', 'window', 'budget'])
-def test_bench_eval_invalid_options(workspace, saved_model, run_cli, monkeypatch, forbid_call, unwrap, extra, fragment):
-    from tmt.runtime import checkpoint
+def test_eval_invalid_options(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    extra: helpers.CLIArgs, fragment: str
+):
+    from tmt.runtime import checkpoint as checkpoint_tmt
 
-    monkeypatch.setattr(checkpoint, 'load', forbid_call)
-    code, _, stderr = run_cli('bench', 'eval', str(saved_model), 'score.json', '--data', 'eval.bin', *extra)
-    # the error box wraps long messages
-    assert code == 1 and fragment in unwrap(stderr)
-    assert not (workspace / 'score.json').exists()
+    monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
+
+    result = run_cli('bench', 'eval', str(checkpoint), base_workspace.score, '--data', 'eval.bin', *extra)
+    assert result.error(fragment)
+
+    assert not base_workspace.exists(base_workspace.score)
 
 @pytest.mark.parametrize('command', [
     ('bench', 'eval', '{}', 'model.safetensors', '--data', 'eval.bin'),
     ('bench', 'bench', '{}', './model.safetensors', '11'),
     ('generate', '{}', 'model.safetensors', 'prompt', '11'),
 ], ids = ['eval', 'bench', 'generate'])
-def test_output_cannot_replace_checkpoint(workspace, saved_model, run_cli, monkeypatch, forbid_call, command):
-    from tmt.runtime import checkpoint
+def test_output_existing_checkpoint(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    command: helpers.CLIArgs
+):
+    from tmt.runtime import checkpoint as checkpoint_tmt
 
-    original = saved_model.read_bytes()
-    monkeypatch.setattr(checkpoint, 'load', forbid_call)
-    code, _, stderr = run_cli(*(str(saved_model) if part == '{}' else part for part in command))
-    assert code == 1 and 'is the checkpoint' in stderr
-    assert saved_model.read_bytes() == original
+    original = base_workspace.read(base_workspace.checkpoint, binary = True)
+    monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
+
+    result = run_cli(*(str(checkpoint) if part == '{}' else part for part in command))
+    assert result.error('identical source and output paths')
+
+    assert base_workspace.read(base_workspace.checkpoint, binary = True) == original
 
 @pytest.mark.parametrize('command', [
     ('bench', 'eval', '{}', 'missing/score.json'),
     ('bench', 'bench', '{}', 'missing/score.json', '11'),
     ('generate', '{}', 'missing/out.bin', 'x', '11'),
 ], ids = ['eval', 'bench', 'generate'])
-def test_missing_output_folder_before_checkpoint_load(workspace, saved_model, run_cli, monkeypatch, forbid_call, command):
-    from tmt.runtime import checkpoint
+def test_output_invalid_parent(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    command: helpers.CLIArgs
+):
+    from tmt.runtime import checkpoint as checkpoint_tmt
 
-    monkeypatch.setattr(checkpoint, 'load', forbid_call)
-    code, _, stderr = run_cli(*(str(saved_model) if part == '{}' else part for part in command))
-    assert code == 1 and 'parent folder' in stderr
+    monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
+    
+    result = run_cli(*(str(checkpoint) if part == '{}' else part for part in command))
+    assert result.error('path with invalid parent directory')
 
-@pytest.mark.parametrize(('extra', 'expected'), [
-    ((), ('data/cola/dev.tsv', 7, 1, 0.5)),
-    (('--data', 'cola.tsv', '--epochs', '2', '--split', '0.25'), ('cola.tsv', 7, 2, 0.25)),
+@pytest.mark.parametrize(('extra', 'expected', 'subpath'), [
+    ((), ('data/cola/dev.tsv', 7, 1, 0.5), 'data/cola'),
+    (('--data', 'cola.tsv', '--epochs', '2', '--split', '0.25'), ('cola.tsv', 7, 2, 0.25), ''),
 ], ids = ['defaults', 'options'])
-def test_bench_bench_dispatch_and_output(workspace, saved_model, run_cli, record_calls, extra, expected):
+def test_bench_dispatch(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture, record_call_helper: helpers.RecordCallHelper,
+    extra: helpers.CLIArgs, expected: tuple[str | int | float, ...], subpath: str
+):
     from tmt.runtime import benchmark
 
-    cola = workspace / expected[0]
-    cola.parent.mkdir(parents = True, exist_ok = True)
-    cola.write_text('toy\t1\t\tWe run.\n')
-    calls = record_calls(benchmark, 'benchmark', {'bpb': {'full': {'bpb': 1}}, 'cola': []})
-    code, _, stderr = run_cli('bench', 'bench', str(saved_model), 'score.json', '7', *extra)
-    assert code == 0, stderr
+    base_workspace.mkdir(subpath, exist_ok = True)
+    base_workspace.write(expected[0], COLA)
+
+    calls = record_call_helper(benchmark, 'benchmark', {'bpb': {'full': {'bpb': 1}}, 'cola': []})
+
+    result = run_cli('bench', 'bench', str(checkpoint), base_workspace.score, '7', *extra)
+    assert result.zero(), result.stderr
+
     (args, kwargs), = calls
     assert (args[1:], kwargs) == (expected, {})
-    assert json.loads((workspace / 'score.json').read_text()) == {'bpb': {'full': {'bpb': 1}}, 'cola': []}
+    assert json.loads(base_workspace.read(base_workspace.score)) == {'bpb': {'full': {'bpb': 1}}, 'cola': []}
 
 @pytest.mark.parametrize(('extra', 'fragment'), [
-    (('--epochs', '0'), "'--epochs'"),
-    (('--split', '-0.1'), "'--split' must be between 0 and 1"),
-    (('--split', '1.5'), "'--split' must be between 0 and 1"),
-    (('--split', 'nan'), "'--split' must be between 0 and 1"),
-    (('--data', 'missing.tsv'), "CoLA file 'missing.tsv' does not exist"),
+    (('--epochs', '0'), 'Expected positive number > 0 for --epochs'),
+    (('--split', '-0.1'), 'Expected number within bounds >= 0 for --split'),
+    (('--split', '1.5'), 'Expected number within bounds <= 1 for --split'),
+    (('--split', 'nan'), 'Expected finite number (neither infinity nor NaN) for --split'),
+    (('--data', 'missing.tsv'), 'Received nonexistent path: missing.tsv'),
 ], ids = ['epochs', 'split-low', 'split-high', 'split-nan', 'missing-cola'])
-def test_bench_bench_invalid_options_before_checkpoint_load(workspace, saved_model, run_cli, monkeypatch, forbid_call, extra, fragment):
-    from tmt.runtime import checkpoint
+def test_bench_invalid_options(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    extra: helpers.CLIArgs, fragment: str
+):
+    from tmt.runtime import checkpoint as checkpoint_tmt
 
-    (workspace / 'data/cola').mkdir(parents = True)
-    (workspace / 'data/cola/dev.tsv').write_text('toy\t1\t\tWe run.\n')
-    monkeypatch.setattr(checkpoint, 'load', forbid_call)
-    code, _, stderr = run_cli('bench', 'bench', str(saved_model), 'score.json', '11', *extra)
-    assert code == 1 and fragment in stderr
-    assert not (workspace / 'score.json').exists()
+    cola = base_workspace.set_cwd('data/cola')
+    cola.mkdir('')
+    cola.write('dev.tsv', COLA)
 
-# generate
+    monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
+
+    result = run_cli('bench', 'bench', str(checkpoint), base_workspace.score, '11', *extra)
+    assert result.error(fragment)
+
+    assert not base_workspace.exists(base_workspace.score)
+
+## generate ##
 
 @pytest.mark.parametrize(('prompt', 'extra', 'fragment'), [
-    ('', (), "'PROMPT' cannot be empty"), ('\udcff', (), "'PROMPT' is not valid UTF-8"),
-    ('prompt', ('--length=-1', ), "'--length' cannot be negative"), ('prompt', ('--temp=nan', ), "'--temp' should be finite"),
-    ('prompt', ('--temp=inf', ), "'--temp' should be finite"), ('prompt', ('--temp=-inf', ), "'--temp' should be finite"),
+    ('', (), 'Expected array which is nonempty for PROMPT'),
+    ('\udcff', (), 'Caught an exception of type UnicodeEncodeError: Received invalid UTF8 text:'),
+    ('prompt', ('--length=-1', ), 'Expected nonnegative number >= 0 for --length'),
+    ('prompt', ('--temp=nan', ), 'Expected finite number (neither infinity nor NaN) for --temp'),
+    ('prompt', ('--temp=inf', ), 'Expected finite number (neither infinity nor NaN) for --temp'),
+    ('prompt', ('--temp=-inf', ), 'Expected finite number (neither infinity nor NaN) for --temp'),
 ], ids = ['empty', 'utf8', 'length', 'nan', 'inf', '-inf'])
-def test_generate_invalid_options(workspace, saved_model, run_cli, monkeypatch, forbid_call, prompt, extra, fragment):
-    from tmt.runtime import checkpoint
+def test_generate_invalid_options(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    prompt: str, extra: helpers.CLIArgs, fragment: str
+):
+    from tmt.runtime import checkpoint as checkpoint_tmt
 
-    monkeypatch.setattr(checkpoint, 'load', forbid_call)
-    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', prompt, '11', *extra)
-    assert code == 1 and fragment in stderr
-    assert not (workspace / 'out.bin').exists()
+    monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
+
+    result = run_cli('generate', str(checkpoint), 'out.bin', prompt, '11', *extra)
+    assert result.error(fragment)
+
+    assert not base_workspace.exists('out.bin')
 
 @pytest.mark.parametrize(('extra', 'length', 'temp'), [
     ((), 512, -1.0), (('--length', '3', '--temp', '0.75'), 3, 0.75),
 ], ids = ['defaults', 'options'])
-def test_generate_dispatch(workspace, saved_model, run_cli, record_calls, extra, length, temp):
+def test_generate_dispatch(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture, record_call_helper: helpers.RecordCallHelper,
+    extra: helpers.CLIArgs, length: int, temp: float
+):
     from tmt.runtime import runtime
 
-    calls = record_calls(runtime, 'generate', b'out')
-    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '11', *extra)
-    assert code == 0, stderr
+    calls = record_call_helper(runtime, 'generate', b'out')
+
+    result = run_cli('generate', str(checkpoint), 'out.bin', 'prompt', '11', *extra)
+    assert result.zero(), result.stderr
+
     (args, kwargs), = calls
     assert (args[1:], kwargs) == (('prompt', length, 11, temp), {})
-    assert (workspace / 'out.bin').read_bytes() == b'out'
 
-def test_generate_zero_length(workspace, saved_model, run_cli):
-    code, _, stderr = run_cli('generate', str(saved_model), 'out.bin', 'prompt', '11', '--length', '0')
-    assert code == 0, stderr
-    assert (workspace / 'out.bin').read_bytes() == b''
+    assert base_workspace.read('out.bin', binary = True) == b'out'
+
+def test_generate_zero_length(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture
+):
+    result = run_cli('generate', str(checkpoint), 'out.bin', 'prompt', '11', '--length', '0')
+    assert result.zero(), result.stderr
+
+    assert base_workspace.read('out.bin', binary = True) == b''
 
 @pytest.mark.parametrize(('command', 'rest'), [
     (('generate', ), ('out', 'x')), (('bench', 'bench'), ('out', )),
 ], ids = ['generate', 'bench'])
 @pytest.mark.parametrize('seed', ['-1', str(2**64)])
-def test_seed_rejected_before_checkpoint_load(workspace, saved_model, run_cli, monkeypatch, forbid_call, command, rest, seed):
-    from tmt.runtime import checkpoint
+def test_seed_rejected_before_checkpoint_load(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    command: helpers.CLIArgs, rest: helpers.CLIArgs, seed: str
+):
+    from tmt.runtime import checkpoint as checkpoint_tmt
 
-    monkeypatch.setattr(checkpoint, 'load', forbid_call)
-    code, _, stderr = run_cli(*command, '--', str(saved_model), *rest, seed)
-    assert code == 1 and 'seed' in stderr
-    assert not (workspace / 'out').exists()
+    monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
+
+    result = run_cli(*command, '--', str(checkpoint), *rest, seed)
+    assert result.error('seed')
+
+    assert not base_workspace.exists('out')
 
 # sweep
 
@@ -470,15 +703,21 @@ def test_seed_rejected_before_checkpoint_load(workspace, saved_model, run_cli, m
     (('--eval-data', 'eval.bin'), (('data/train/**', 'eval.bin', 'data/dev/**'), 'model', 10000, INTERVALS, SAMPLE, 8192)),
     (('--dev-data', 'dev.bin'), (('data/train/**', 'data/eval/**', 'dev.bin'), 'model', 10000, INTERVALS, SAMPLE, 8192)),
 ], ids = ['defaults', 'options', 'eval', 'dev'])
-def test_sweep_dispatch(workspace, run_cli, data_folders, record_calls, extra, expected):
+def test_sweep_dispatch(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
+    mock_data: helpers.MockData, record_call_helper: helpers.RecordCallHelper,
+    extra: helpers.CLIArgs, expected: tuple[str | int | tuple[str | int, ...], ...]
+):
     from tmt.runtime import runtime
 
-    data_folders('train', 'eval', 'dev')
-    calls = record_calls(runtime, 'sweep')
-    code, _, stderr = run_cli('sweep', 'grid.json', 'model.json', 'results', '7', *extra)
-    assert code == 0, stderr
+    mock_data('train', 'eval', 'dev')
+    calls = record_call_helper(runtime, 'sweep')
+    
+    result = run_cli('sweep', 'grid.json', 'model.json', 'results', '7', *extra)
+    assert result.zero(), result.stderr
+
     data, name, steps, intervals, sample, length = expected
     assert calls == [((
-        *data, Path('grid.json'), Path('model.json'), Path('results'),
+        *data, Path(base_workspace.grid), Path(base_workspace.config), Path('results'),
         name, 7, steps, intervals, sample, length,
     ), {})]

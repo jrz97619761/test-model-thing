@@ -10,11 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 from tmt.runtime import checkpoint, runtime
-
-from tmt.util.errors import TMTError
-
-import tmt.util.files as files
-import tmt.util.configs as configs
+from tmt.util.base.errors import TMTError
+from tmt.util import files, configs
 
 SAMPLING = configs.Sampling('A', 7, 2)
 
@@ -54,7 +51,7 @@ def train_inputs(run, monkeypatch):
 
     return inputs_seen
 
-def test_byte_pairs_resume_and_archives(make_run, monkeypatch, model_snapshot):
+def test_byte_pairs_resume_and_archives(make_run, monkeypatch: pytest.MonkeyPatch, model_snapshot):
     first = make_run(data = bytes((0, 255, 65, 10)), updates = 4)
     seen = train_inputs(first, monkeypatch)
     assert seen == [(0, 255, False), (255, 65, False), (65, 10, False), (10, 256, True)]
@@ -71,7 +68,7 @@ def test_byte_pairs_resume_and_archives(make_run, monkeypatch, model_snapshot):
     assert rows(resumed.manifest_dir / 'loss.jsonl')[:len(prior_rows)] == prior_rows
     assert manifest(resumed)['progress'] == {'completed': 2, 'opt': {'initial': 4, 'current': 6}}
 
-def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settings):
+def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch: pytest.MonkeyPatch, model_settings):
     run = make_run(updates = 5, intervals = (3, 2, 100, 100))
     records = []
     original_write = files.write_json
@@ -124,7 +121,7 @@ def test_worker_thread_does_not_register_signals(make_run, monkeypatch):
     assert run.opt_step == 1
 
 @pytest.mark.parametrize(('error', 'resume'), [(OSError, False), (KeyboardInterrupt, True)], ids=['failure', 'interrupt'])
-def test_failed_run_finalizes_progress(make_run, monkeypatch, error, resume):
+def test_failed_run_finalizes_progress(make_run, monkeypatch: pytest.MonkeyPatch, error, resume):
     if resume:
         initial = make_run(updates = 2)
         initial.run()
@@ -152,7 +149,7 @@ def test_failed_run_finalizes_progress(make_run, monkeypatch, error, resume):
 
 def test_empty_and_one_byte_documents(make_run, tmp_path, monkeypatch):
     empty = make_run(data = b'', updates = 1)
-    with pytest.raises(TMTError, match='failed to locate valid training targets'): empty.run()
+    with pytest.raises(TMTError, match = 'Failed to locate valid training targets'): empty.run()
     assert manifest(empty)['run']['status'] == 'failed'
     assert manifest(empty)['progress']['completed'] == 0
     assert not empty.checkpoint.exists()
@@ -204,7 +201,7 @@ def test_sampling_and_evaluation_schedule_preserve_training(make_run, model_snap
     (11, 1, (1, 1, 1, 1), ('A', 7, 0)),
     *[(11, 1, tuple(0 if i == j else 1 for i in range(4)), ('A', 7, 1)) for j in range(4)],
 ], ids=['seed-low', 'seed-high', 'sample-seed', 'prompt', 'prompt-utf8', 'updates', 'length', 'log', 'save', 'eval', 'sample'])
-def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call, seed, updates, intervals, sampling):
+def test_training_validation_before_file_work(tmp_path, monkeypatch: pytest.MonkeyPatch, forbid_call, seed, updates, intervals, sampling):
     monkeypatch.setattr(checkpoint, 'ByteFiles', forbid_call)
     with pytest.raises(TMTError):
         runtime.TrainingRun(tmp_path / 'model.safetensors', 'missing', 'missing', None, None,
@@ -212,10 +209,10 @@ def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call
     assert not list(tmp_path.iterdir())
 
 @pytest.mark.parametrize(('held', 'merges', 'max_bytes', 'message'), [
-    (b'WXYZ', None, 1, r"at least 1 byte pair \(eval glob '.*held.bin', byte budget 1\)"),
-    (b'AB', [[65, 66]], 2, r"eval glob '.*held.bin' has no next-token target within the byte budget 2 after tokenization"),
+    (b'WXYZ', None, 1, r"Expected positive number > 0 for Byte documents \(eval glob '.*held.bin', byte budget 1\)"),
+    (b'AB', [[65, 66]], 2, r"Eval glob '.*held.bin' has no next-token target within the byte budget 2 after tokenization"),
 ], ids = ['byte', 'bpe'])
-def test_eval_budget_without_target_before_folders(tmp_path, monkeypatch, model_settings, forbid_call, held, merges, max_bytes, message):
+def test_eval_budget_without_target_before_folders(tmp_path, monkeypatch: pytest.MonkeyPatch, model_settings, forbid_call, held, merges, max_bytes, message):
     (tmp_path / 'train.bin').write_bytes(b'ABABC')
     (tmp_path / 'held.bin').write_bytes(held)
     if merges is None: monkeypatch.setattr(runtime.model, 'Model', forbid_call)
@@ -229,13 +226,13 @@ def test_eval_budget_without_target_before_folders(tmp_path, monkeypatch, model_
 
 @pytest.mark.parametrize('resume', [False, True], ids = ['fresh', 'resume'])
 @pytest.mark.parametrize('phase', ['update', 'sample', 'eval', 'save'])
-def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, model_settings, model_snapshot, assert_snapshots_match, resume, phase):
+def test_interrupt_saves_completed_update(tmp_path, monkeypatch: pytest.MonkeyPatch, model_create, model_settings, model_snapshot, assert_snapshots_match, resume, phase):
     train = tmp_path / 'train.bin'
     held = tmp_path / 'eval.bin'
     train.write_bytes(b'ABC')
     held.write_bytes(b'ABC')
     saved = tmp_path / 'model.safetensors'
-    expected = model_init()
+    expected = model_create()
     if resume:
         expected.train_step((65, 66, False))
         checkpoint.save(saved, expected, expected.config, None)
@@ -280,7 +277,7 @@ def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, mod
     ([b'ABCD', b'EFG'], None, 7, 5, None),
     ([b'ABABC'], [[65, 66]], 3, 3, [257, 67, 256]),
 ], ids = ['byte', 'bpe'])
-def test_train_bpb(tmp_path, monkeypatch, model_settings, docs, merges, updates, scored_bytes, targets):
+def test_train_bpb(tmp_path, monkeypatch: pytest.MonkeyPatch, model_settings, docs, merges, updates, scored_bytes, targets):
     data = tmp_path / 'train'; data.mkdir()
     for i, doc in enumerate(docs): (data / f'{i:03d}.bin').write_bytes(doc)
     held = tmp_path / 'eval'; held.mkdir(); (held / 'a.bin').write_bytes(b'ABC')
@@ -312,7 +309,7 @@ def test_train_bpb(tmp_path, monkeypatch, model_settings, docs, merges, updates,
 @pytest.mark.parametrize(('updates', 'interval', 'ends'), [
     (1, 2, [1]), (2, 2, [2]), (5, 2, [2, 4, 5]),
 ], ids=['partial', 'exact', 'multiple'])
-def test_loss_report_values(tmp_path, monkeypatch, model_settings, updates, interval, ends):
+def test_loss_report_values(tmp_path, monkeypatch: pytest.MonkeyPatch, model_settings, updates, interval, ends):
     data = tmp_path / 'train.bin'; data.write_bytes(b'abcdef')
     held = tmp_path / 'held.bin'; held.write_bytes(b'WXYZ')
     run = runtime.TrainingRun(tmp_path / 'model.safetensors', str(data), str(held), model_settings, None,
