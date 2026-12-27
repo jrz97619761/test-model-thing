@@ -1,3 +1,4 @@
+from __future__ import annotations
 from tmt.util import validation
 
 import json

@@ -1,3 +1,4 @@
+from __future__ import annotations
 from typing import NamedTuple, Any, NoReturn, TYPE_CHECKING, Generator, Literal
 from collections.abc import Callable
 from dataclasses import dataclass, field

@@ -1,3 +1,4 @@
+from __future__ import annotations
 import operator
 from functools import reduce
 from typing import Any, Annotated, Union, TypeAliasType, NewType, get_origin, get_args, is_typeddict, Iterable, Mapping

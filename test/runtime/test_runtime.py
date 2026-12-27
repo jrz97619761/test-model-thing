@@ -1,3 +1,4 @@
+from __future__ import annotations
 from tmt.runtime.checkpoint import DummyByteFiles
 from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, Intervals, Sampling, group_config
 from tmt.runtime.runtime import run_manifest, sweep_manifest

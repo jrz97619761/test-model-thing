@@ -1,3 +1,4 @@
+from __future__ import annotations
 import tmt.cli.setup as setup
 import rich_click as click
 
