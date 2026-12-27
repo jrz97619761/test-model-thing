@@ -1,23 +1,66 @@
 import pytest
 
-import json
+import json, sys
 from pathlib import Path
+
+from typing import NamedTuple
+from collections.abc import Callable
 
 # invocation
 
+class CLIResult(NamedTuple):
+    code: int
+    stdout: str
+    stderr: str
+
+    @staticmethod
+    def include(received: str, expected: str) -> bool: return expected in received
+
+    @staticmethod
+    def exclude(received: str, expected: str) -> bool: return expected not in received
+
+    @staticmethod
+    def equal(received: str, expected: str) -> bool: return expected == received
+
+    @staticmethod
+    def unequal(received: str, expected: str) -> bool: return expected != received
+
+    def check(
+        self, expected: CLIResult,
+        out_handler: Callable[[str, str], bool] = include,
+        err_handler: Callable[[str, str], bool] = include
+    ): return all(
+        self.code == expected.code,
+        out_handler(self.stdout, expected.stdout),
+        err_handler(self.stderr, expected.stderr)
+    )
+
 @pytest.fixture
-def run_cli(tmp_path, monkeypatch):
+def run_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture):
     from click.testing import CliRunner
-    # Importing cli is what registers the commands on the group.
+
+    # importing cli registers the commands on the group
     from tmt.cli import cli
 
     monkeypatch.chdir(tmp_path)
 
-    def run(*argv, input = None):
+    def run(*argv, input = None) -> CLIResult:
         runner = CliRunner()
-        result = runner.invoke(cli.setup.tmt, list(argv), input = input)
+        try: result = runner.invoke(
+            cli.setup.tmt, list(argv), input = input, standalone_mode = False
+        )
 
-        return result.exit_code, result.stdout, result.stderr
+        except KeyboardInterrupt as e:
+            sys.excepthook(type(e), e, e.__traceback__)
+            captured = capsys.readouterr()
+            return CLIResult(1, captured.out, captured.err)
+
+        if isinstance(result.exception, SystemExit):
+            code = result.exception.code
+            print(repr(result.exception))
+            result.exit_code = code if isinstance(code, int) else (1 if code else 0)
+
+        return CLIResult(result.exit_code, result.stdout, result.stderr)
 
     return run
 
@@ -47,7 +90,7 @@ def plain_output(monkeypatch):
     for name in ('GITHUB_ACTIONS', 'FORCE_COLOR', 'PY_COLORS'):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(rich_click.rich_click, 'FORCE_TERMINAL', None)
-    monkeypatch.setattr(setup, 'CONSOLE', Console(stderr = True))
+    #monkeypatch.setattr(setup, 'console', Console(stderr = True))
 
 @pytest.fixture
 def unwrap():

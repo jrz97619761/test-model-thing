@@ -8,7 +8,8 @@ import pytest
 import tmt.util.files as files
 
 from tmt.util.files import read_json, read_text, write_text
-from tmt.util.validation import ValidationError
+from tmt.util.errors import TMTError
+
 
 def test_read_json_decodes_utf8(tmp_path):
     path = tmp_path / 'data.json'
@@ -23,7 +24,7 @@ def test_read_json_decodes_utf8(tmp_path):
 def test_read_json_rejects_invalid(tmp_path, contents, error):
     path = tmp_path / 'data.json'
     path.write_bytes(contents)
-    with pytest.raises(ValidationError, match = f'{error}.*invalid json in path .*data\\.json'):
+    with pytest.raises(TMTError, match = f'{error}.*invalid json in path .*data\\.json'):
         read_json(path)
 
 def test_read_json_rejects_nested(tmp_path, monkeypatch):
@@ -35,7 +36,7 @@ def test_read_json_rejects_nested(tmp_path, monkeypatch):
     monkeypatch.setattr(files.json, 'load', deep)
     path = tmp_path / 'data.json'
     path.write_bytes(b'[[]]')
-    with pytest.raises(ValidationError, match = 'RecursionError.*invalid json in path .*data\\.json'):
+    with pytest.raises(TMTError, match = 'RecursionError.*invalid json in path .*data\\.json'):
         read_json(path)
 
 def test_text_round_trip(tmp_path):
@@ -45,7 +46,7 @@ def test_text_round_trip(tmp_path):
     with pytest.raises(FileExistsError): write_text(path, 'x', exclusive = True)
 
     path.write_bytes('café'.encode('latin-1'))
-    with pytest.raises(ValidationError, match = 'UnicodeDecodeError.*not valid UTF-8 text'): read_text(path)
+    with pytest.raises(TMTError, match = 'UnicodeDecodeError.*not valid UTF-8 text'): read_text(path)
 
 def test_write_json_round_trip_and_keeps_mode(tmp_path):
     path = tmp_path / 'data.json'

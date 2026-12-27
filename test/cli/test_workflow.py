@@ -10,7 +10,7 @@ def run_script(script, *args, cwd):
 
 def assert_interrupted(result):
     assert result.returncode == -signal.SIGINT, result.stderr
-    assert result.stderr.splitlines().count('tmt: interrupted') == 1
+    assert result.stderr.splitlines().count('TMT interrupted.') == 1
     assert 'Traceback' not in result.stderr
 
 @pytest.mark.parametrize('use_bpe', [False, True], ids = ['byte', 'bpe'])

@@ -5,7 +5,8 @@ import pytest
 
 from tmt.model.tokenizers import BPE
 from tmt.runtime import runtime
-from tmt.util.validation import ValidationError
+from tmt.util.errors import TMTError
+
 
 class ScriptedModel:
     def __init__(self, tokens):
@@ -62,14 +63,14 @@ def test_generation_and_sample_limits(length, generate_tokens, sample_tokens, ex
 def test_generate_rejects_invalid_input_before_model_work(prompt, steps, seed, temp, message, monkeypatch, forbid_call):
     model = ScriptedModel([])
     monkeypatch.setattr(model, 'reset', forbid_call)
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         runtime.generate(model, prompt, steps, seed, temp)
 
 @pytest.mark.parametrize('seed', [-1, 2 ** 64], ids = ['low', 'high'])
 def test_sample_validates_seed_before_snapshot(seed, monkeypatch, forbid_call):
     model = ScriptedModel([])
     monkeypatch.setattr(model, 'snapshot', forbid_call)
-    with pytest.raises(ValidationError, match = 'sampling seed'):
+    with pytest.raises(TMTError, match = 'sampling seed'):
         runtime.sample(model, 'a', 1, seed)
 
 def test_generate_seed_and_caller_rng(monkeypatch):

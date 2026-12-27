@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tmt.util.validation as validation
+import tmt.util.types as types
 
 from typing import Any, NamedTuple
 
@@ -53,7 +54,7 @@ DEFAULT_GRID: Grid = {
 def normalize(key: str, value: Any) -> ConfigValue:
     '''JSON lists become tuples, and a whole number where the default is a float becomes a float, so "temp": 1 works.'''
 
-    value = validation.tuplify(value)
+    value = types.tuplify(value)
 
     default = DEFAULT_CONFIG.get(key)
     if isinstance(default, float) and isinstance(value, int) and not isinstance(value, bool): return float(value)

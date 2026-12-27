@@ -11,7 +11,8 @@ import pytest
 
 from tmt.runtime import checkpoint, runtime
 
-from tmt.util.validation import ValidationError
+from tmt.util.errors import TMTError
+
 import tmt.util.files as files
 import tmt.util.configs as configs
 
@@ -151,7 +152,7 @@ def test_failed_run_finalizes_progress(make_run, monkeypatch, error, resume):
 
 def test_empty_and_one_byte_documents(make_run, tmp_path, monkeypatch):
     empty = make_run(data = b'', updates = 1)
-    with pytest.raises(ValidationError, match='failed to locate valid training targets'): empty.run()
+    with pytest.raises(TMTError, match='failed to locate valid training targets'): empty.run()
     assert manifest(empty)['run']['status'] == 'failed'
     assert manifest(empty)['progress']['completed'] == 0
     assert not empty.checkpoint.exists()
@@ -205,7 +206,7 @@ def test_sampling_and_evaluation_schedule_preserve_training(make_run, model_snap
 ], ids=['seed-low', 'seed-high', 'sample-seed', 'prompt', 'prompt-utf8', 'updates', 'length', 'log', 'save', 'eval', 'sample'])
 def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call, seed, updates, intervals, sampling):
     monkeypatch.setattr(checkpoint, 'ByteFiles', forbid_call)
-    with pytest.raises(ValidationError):
+    with pytest.raises(TMTError):
         runtime.TrainingRun(tmp_path / 'model.safetensors', 'missing', 'missing', None, None,
                             seed, updates, configs.Intervals(*intervals), configs.Sampling(*sampling))
     assert not list(tmp_path.iterdir())
@@ -219,7 +220,7 @@ def test_eval_budget_without_target_before_folders(tmp_path, monkeypatch, model_
     (tmp_path / 'held.bin').write_bytes(held)
     if merges is None: monkeypatch.setattr(runtime.model, 'Model', forbid_call)
     path = tmp_path / 'runs' / 'r' / 'model.safetensors'
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         runtime.TrainingRun(
             path, str(tmp_path / 'train.bin'), str(tmp_path / 'held.bin'), model_settings, merges, 11, 1,
             configs.Intervals(1, 1, 1, 1), configs.Sampling('A', 1, 2), max_bytes = max_bytes

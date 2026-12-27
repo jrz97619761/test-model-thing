@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tmt.util.validation as validation
+import tmt.util.types as types
 
 from typing import Any, Iterable, Sequence
 
@@ -80,7 +81,7 @@ class BPE(Tokenizer):
 
         return [token for token, kept in zip(tokens, alive) if kept]
 
-def validate_merges(merges: Merges, source: validation.FilePath) -> None:
+def validate_merges(merges: Merges, source: types.FilePath) -> None:
     validation.require(merges, f'{str(source)!r} gave no merges, is the tokenizer file empty or invalid?')
     BPE(merges)
 

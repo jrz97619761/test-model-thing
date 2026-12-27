@@ -1,4 +1,5 @@
 import tmt.util.validation as validation
+import tmt.util.types as types
 
 import json
 import os
@@ -47,28 +48,31 @@ def write_bytes(path: validation.FilePath, data: bytes) -> int:
 
 # text
 
-def read_text(path: validation.FilePath) -> str:
+def encode_text(text: str, name: str) -> bytes:
+    with validation.trycatch(UnicodeEncodeError, f'\'{name}\' is not valid UTF-8'): return text.encode('utf-8')
+
+def read_text(path: types.FilePath) -> str:
     with open(path, encoding = 'utf-8') as file:
         with validation.trycatch(UnicodeDecodeError, f'\'{path}\' is not valid UTF-8 text', True):
             return file.read()
 
-def write_text(path: validation.FilePath, text: str, exclusive: bool = False) -> str:
+def write_text(path: types.FilePath, text: str, exclusive: bool = False) -> str:
     with atomic_output(path, exclusive = exclusive) as temp:
         temp.write_text(text, encoding = 'utf-8')
     return text
 
 # jsons
 
-def read_json(path: validation.FilePath) -> Any:
+def read_json(path: types.FilePath) -> Any:
     with open(path, encoding = 'utf-8') as file:
         with validation.trycatch((ValueError, RecursionError), f'invalid json in path \'{path}\'', True):
             return json.load(file)
 
-def write_json(path: validation.FilePath, obj: Any, exclusive: bool = False) -> Any:
+def write_json(path: types.FilePath, obj: Any, exclusive: bool = False) -> Any:
     write_text(path, json.dumps(obj, indent = 4) + '\n', exclusive)
     return obj
 
-def append_jsonl(path: validation.FilePath, row: Any) -> Any:
+def append_jsonl(path: types.FilePath, row: Any) -> Any:
     with open(path, 'a') as file:
         file.write(json.dumps(row) + '\n')
 
@@ -76,7 +80,7 @@ def append_jsonl(path: validation.FilePath, row: Any) -> Any:
 
 # folders
 
-def wipe(path: validation.FilePath, keep_dirs: bool = True) -> None:
+def wipe(path: types.FilePath, keep_dirs: bool = True) -> None:
     path = Path(path)
     if not path.exists(): return
 

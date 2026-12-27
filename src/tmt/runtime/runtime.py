@@ -9,6 +9,7 @@ import tmt.runtime.benchmark as benchmark
 import tmt.util.validation as validation
 import tmt.util.files as files
 import tmt.util.configs as configs
+import tmt.util.types as types
 
 import mlx.core as mx
 
@@ -34,7 +35,7 @@ def sample(model: model.Model, prompt: str, steps: int, seed: int):
 
     try:
         model.reset()
-        for token in model.tokenizer.encode(validation.utf8(prompt, 'sample prompt')):
+        for token in model.tokenizer.encode(files.encode_text(prompt, 'sample prompt')):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
         key = mx.random.key(seed)
@@ -61,7 +62,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     validation.finite(temp, 'temperature')
 
     validation.require(prompt, 'prompt cannot be empty')
-    data = validation.utf8(prompt, 'prompt')
+    data = files.encode_text(prompt, 'prompt')
     validation.require(steps >= 0, 'cannot have negative generation length')
 
     model.reset()
@@ -136,7 +137,7 @@ def run_manifest(
 class TrainingRun:
     def __init__(
             self,
-            path: validation.FilePath, data: validation.FilePath, eval_data: validation.FilePath,
+            path: types.FilePath, data: types.FilePath, eval_data: types.FilePath,
             config: configs.Config | None, merges: tokenizers.Merges | None, seed: int, updates: int,
             intervals: configs.Intervals, sampling: configs.Sampling,
             resume: bool = False, max_bytes: int = -1
@@ -214,7 +215,7 @@ class TrainingRun:
         validation.seed(seed)
         validation.seed(sampling.seed)
         validation.require(sampling.prompt, 'sample prompt is empty')
-        validation.utf8(sampling.prompt, 'sample prompt')
+        files.encode_text(sampling.prompt, 'sample prompt')
 
         for name, value in zip(
             ('updates', 'sample_length', 'log_interval', 'save_interval', 'eval_interval', 'sample_interval'),
@@ -429,7 +430,7 @@ class TrainingRun:
 
         return self.model
 
-def inspect(path: validation.FilePath) -> dict[str, Any]:
+def inspect(path: types.FilePath) -> dict[str, Any]:
     model, config = checkpoint.load(path)
 
     summary = {
@@ -593,8 +594,8 @@ def sweep_result(
     }
 
 def sweep(
-    data: validation.FilePath, eval_data: validation.FilePath, dev_data: validation.FilePath,
-    grid_path: validation.FilePath, config_path: validation.FilePath, output_path: validation.FilePath,
+    data: types.FilePath, eval_data: types.FilePath, dev_data: types.FilePath,
+    grid_path: types.FilePath, config_path: types.FilePath, output_path: types.FilePath,
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1

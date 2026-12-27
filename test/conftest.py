@@ -8,6 +8,15 @@ def forbid_call():
     def fail(*args, **kwargs): pytest.fail('unexpected call before input validation')
     return fail
 
+# cli
+
+@pytest.fixture(autouse = True)
+def plain_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tmt.util import errors
+
+    monkeypatch.setattr(errors.TMTError, 'show', errors.TMTError.show_plain)
+    monkeypatch.setattr(errors.TMTError, '__str__', errors.TMTError.plain)
+
 # model
 
 @pytest.fixture

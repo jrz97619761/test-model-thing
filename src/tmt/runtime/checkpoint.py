@@ -5,13 +5,14 @@ import json
 import os
 import random
 
-from typing import Any, Generator, Iterator, Literal, NamedTuple
+from typing import Any, Generator, Iterator, NamedTuple
 from pathlib import Path
 from contextlib import contextmanager
 
 import tmt.util.validation as validation
 import tmt.util.files as files
 import tmt.util.configs as configs
+import tmt.util.types as types
 
 import tmt.model.model as model
 import tmt.model.blocks as blocks
@@ -63,7 +64,7 @@ def validate_config(config: configs.Config) -> configs.Config:
 
     return config
 
-def validate_headers(path: validation.FilePath) -> tuple[configs.Config, tokenizers.Merges | None]:
+def validate_headers(path: types.FilePath) -> tuple[configs.Config, tokenizers.Merges | None]:
     with validation.trycatch((UnicodeDecodeError, json.JSONDecodeError), 'failed to decode checkpoint header', True):
         # decode envelope
 
@@ -107,14 +108,14 @@ def validate_headers(path: validation.FilePath) -> tuple[configs.Config, tokeniz
     validation.instance(raw_config['tokenizer'].get('merges'), list | None, 'tokenizer merges')
 
     return {
-        key: validation.tuplify(value)
+        key: types.tuplify(value)
         for key, value in raw_config['model'].items()
     }, raw_config['tokenizer'].get('merges')
 
 def dump_headers(config: configs.Config, merges: tokenizers.Merges | None):
     return json.dumps({'version': configs.VERSION, 'model': config, 'tokenizer': {'merges': merges}})
 
-def load_config(path: validation.FilePath) -> configs.Config:
+def load_config(path: types.FilePath) -> configs.Config:
     data = files.read_json(path)
     validation.instance(data, dict, 'config json')
 
@@ -140,7 +141,7 @@ def unflatten(tensors: dict[str, Any], key: str) -> Any:
 
 # save load
 
-def save(path: validation.FilePath, m: model.Model, config: configs.Config, merges: tokenizers.Merges | None):
+def save(path: types.FilePath, m: model.Model, config: configs.Config, merges: tokenizers.Merges | None):
     import mlx.core as mx
 
     validate_config(config)
@@ -161,7 +162,7 @@ class Loaded(NamedTuple):
     model: model.Model
     config: configs.Config
 
-def load(path: validation.FilePath) -> Loaded:
+def load(path: types.FilePath) -> Loaded:
     import mlx.core as mx
 
     config, merges = validate_headers(path)
@@ -207,7 +208,7 @@ def load(path: validation.FilePath) -> Loaded:
 # byte data handling
 
 class ByteFiles:
-    def __init__(self, pattern: validation.FilePath) -> None:
+    def __init__(self, pattern: types.FilePath) -> None:
         self.paths = sorted(glob.glob(pattern, recursive = True))
         validation.require(self.paths, f'no files matched glob {pattern!r}')
 
@@ -252,11 +253,11 @@ class ByteFiles:
         return [str(Path(path).resolve()) for path in self.paths if not Path(path).is_dir()]
 
     @staticmethod
-    def load(pattern: validation.FilePath, size: int = -1) -> Iterator[bytes]:
+    def load(pattern: types.FilePath, size: int = -1) -> Iterator[bytes]:
         yield from ByteFiles(pattern).get(size)
 
 class DummyByteFiles:
-    def __init__(self, pattern: validation.FilePath) -> None:
+    def __init__(self, pattern: types.FilePath) -> None:
         self.pattern = pattern
         
     def filenames(self) -> list[str]: return []

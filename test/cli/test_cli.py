@@ -109,10 +109,10 @@ def test_tokenizer_convert_and_overwrite_prompt(tmp_path, run_cli, format):
     ('tiktoken', b'not valid ranks', 'invalid tiktoken'),
     ('tiktoken', b'\xff\xfe 0\n', "'bad' is not valid UTF-8"),
 ], ids = ['wordpiece', 'empty', 'ranks', 'binary'])
-def test_tokenizer_convert_rejects_invalid_source(tmp_path, run_cli, format, contents, fragment):
+def test_tokenizer_convert_rejects_invalid_source(tmp_path, run_cli, format, contents, fragment, compare_markup):
     (tmp_path / 'bad').write_bytes(contents)
     code, _, stderr = run_cli('tokenizer', 'convert', format, 'bad', 'out.json')
-    assert code == 1 and fragment in stderr and 'Traceback' not in stderr
+    assert code == 1 and compare_markup(stderr, fragment) and 'Traceback' not in stderr
     assert not (tmp_path / 'out.json').exists()
 
 # train
@@ -155,13 +155,13 @@ def test_train_start_preserves_existing_checkpoint(workspace, run_cli, monkeypat
     assert list(path.parent.iterdir()) == [path]
 
 @pytest.mark.parametrize('contents', ['[]', '"merges"', 'null'], ids = ['list', 'string', 'null'])
-def test_train_rejects_non_object_bpe(workspace, run_cli, monkeypatch, forbid_call, contents):
+def test_train_rejects_non_object_bpe(workspace, run_cli, monkeypatch, forbid_call, contents, compare_markup):
     from tmt.runtime import runtime
 
     monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
     (workspace / 'bpe.json').write_text(contents)
     code, _, stderr = run_cli(*TRAIN_START, '--bpe', 'bpe.json')
-    assert code == 1 and "BPE tokenizer 'bpe.json' should be of type dict" in stderr and 'Traceback' not in stderr
+    assert code == 1 and compare_markup(stderr, "BPE tokenizer 'bpe.json' should be of type dict")  and 'Traceback' not in stderr
     assert not (workspace / 'runs').exists()
 
 @pytest.mark.parametrize('data', [

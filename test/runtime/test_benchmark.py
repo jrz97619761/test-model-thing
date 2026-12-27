@@ -56,12 +56,13 @@ def evaluation_model():
 def test_bpb_rejects_invalid_before_model_work(evaluation_model, documents, windows, merges, message,
                                                monkeypatch, forbid_call):
     from tmt.runtime.benchmark import bpb_score
-    from tmt.util.validation import ValidationError
+    from tmt.util.errors import TMTError
+
 
     model = evaluation_model(merges)
     monkeypatch.setattr(model, 'snapshot', forbid_call)
     monkeypatch.setattr(model, 'step', forbid_call)
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         bpb_score(model, documents, windows)
 
 def test_bpb_uniform_byte_score(evaluation_model):
@@ -211,11 +212,11 @@ def test_cola_preserves_sentence_bytes(tmp_path):
 ], ids=['empty', 'blank-lines', 'one-row', 'three-fields', 'embedded-tab', 'trailing-tab', 'leading-tab', 'empty-sentence', 'blank-sentence', 'label-2', 'label-text', 'latin-1'])
 def test_cola_rejects_malformed_rows(tmp_path, text, message):
     from tmt.runtime.benchmark import cola_load
-    from tmt.util.validation import ValidationError
+    from tmt.util.errors import TMTError
 
     data = tmp_path / 'cola.tsv'
     data.write_bytes(text if isinstance(text, bytes) else text.encode('utf-8'))
-    with pytest.raises(ValidationError, match=message):
+    with pytest.raises(TMTError, match=message):
         cola_load(data)
 
 def test_cola_missing_file(tmp_path):
@@ -237,7 +238,7 @@ def test_cola_missing_file(tmp_path):
 def test_benchmark_validates_before_freeze(tmp_path, seed, epochs, split, message, forbid_call):
     from types import SimpleNamespace
     from tmt.runtime.benchmark import benchmark
-    from tmt.util.validation import ValidationError
+    from tmt.util.errors import TMTError
 
-    with pytest.raises(ValidationError, match=message):
+    with pytest.raises(TMTError, match=message):
         benchmark(SimpleNamespace(freeze=forbid_call), tmp_path / 'missing.tsv', seed, epochs, split)

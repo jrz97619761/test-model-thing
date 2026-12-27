@@ -7,7 +7,7 @@ import mlx.utils as util
 
 from tmt.model.blocks import BLOCKS, Entry, Block, TMT0Block, FieldNames, Fields, FwdOutput, BwdInput, GradTree, BwdOutput
 from tmt.model.model import Model
-from tmt.util.validation import ValidationError
+from tmt.util.errors import TMTError
 from tmt.util.configs import Config
 
 from typing import Any
@@ -97,7 +97,7 @@ def test_block_lazy_validation(operation):
     assert block.schema is None
 
     states = mx.zeros((2, ))
-    with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'):
+    with pytest.raises(TMTError, match = 'non-matching shape and/or dtype'):
         match operation:
             case 'commit': block.commit({'states': states}, {})
             case 'result': block.validate_output(mx.zeros((4, )), mx.zeros((4, )), {'states': states})
@@ -331,7 +331,7 @@ def test_block_checkpoint(block, tmp_path, block_init, model_snapshot, assert_sn
 def test_block_invalid_def(monkeypatch, blocktype, message, model_init):
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(blocktype, ''))
 
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         model_init({'block': 'invalid'})
 
 @pytest.mark.parametrize(
@@ -354,7 +354,7 @@ def test_block_invalid_fwd(monkeypatch, fault, model_init):
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(Invalid, ''))
     model: Model = model_init({'block': 'invalid'})
 
-    with pytest.raises(ValidationError, match = 'block'): model.step(mx.array(65), frozen = True)
+    with pytest.raises(TMTError, match = 'block'): model.step(mx.array(65), frozen = True)
 
 @pytest.mark.parametrize(('fault', 'message'), [
     ('missing', 'adjusted gradient'),
@@ -386,7 +386,7 @@ def test_block_invalid_bwd(monkeypatch, fault, message, forbid_call, model_init)
     model: Model = model_init({'block': 'invalid', 'layers': 2})
     
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
-    with pytest.raises(ValidationError, match = message): model.train_step((65, 66, False))
+    with pytest.raises(TMTError, match = message): model.train_step((65, 66, False))
 
 def test_block_feature_shape(monkeypatch, block_init):
     from tmt.runtime.benchmark import cola_rollout
@@ -394,7 +394,7 @@ def test_block_feature_shape(monkeypatch, block_init):
     model: Model = block_init('matrixcache')
     monkeypatch.setattr(model.blocks[-1], 'features', lambda _: mx.zeros((4, 4)))
 
-    with pytest.raises(ValidationError, match = 'feature'): cola_rollout(model, b'ABC')
+    with pytest.raises(TMTError, match = 'feature'): cola_rollout(model, b'ABC')
 
 def test_block_init_step_pure(block_init, model_snapshot):
     def shared(model: Model):

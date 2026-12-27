@@ -31,13 +31,13 @@ def init(path: Path, wipe: bool):
         if wipe: setup.wipe(folder, status)
         folder.mkdir(parents = True, exist_ok = True)
 
-    with setup.CONSOLE.status('Setting up workspace...') as status:
+    with setup.console().status('Setting up workspace...') as status:
         for file, value in (('model.json', configs.group_config(configs.DEFAULT_CONFIG)), ('grid.json', configs.DEFAULT_GRID)):
             if setup.can_write(workspace / file, status): files.write_json(workspace / file, value)
 
         make_folder(workspace / 'runs', status)
 
-    with setup.CONSOLE.status('Fetching datasets...') as status:
+    with setup.console().status('Fetching datasets...') as status:
         for folder in ('train', 'eval', 'dev', 'cola'): make_folder(workspace / 'data' / folder, status)
 
     setup.print_done('Workspace initialized.', path)
@@ -57,13 +57,13 @@ def tokenizer_convert(format: str, input: Path, output: Path):
     The TMT format is a JSON with a nonempty merges list of token ID pairs. 
     '''
 
-    with setup.CONSOLE.status('Converting tokenizer'):
+    with setup.console().status('Converting tokenizer'):
         match format:
             case 'huggingface': merges = tokenizers.BPEConverter.huggingface(files.read_json(input))
             case 'tiktoken':
                 merges = tokenizers.BPEConverter.tiktoken(files.read_text(input))
 
-    with setup.CONSOLE.status('Writing converted JSON to file') as status:
+    with setup.console().status('Writing converted JSON to file') as status:
         tokenizers.validate_merges(merges, input)
         if not setup.can_write(output, status): raise click.Abort()
 
@@ -103,7 +103,7 @@ def train_start(
     setup.check_training(seed, intervals, sample, length, steps)
     validation.globs(train = data, eval = eval_data)
 
-    with setup.CONSOLE.status('Loading model config'):
+    with setup.console().status('Loading model config'):
         loaded_config = checkpoint_tmt.load_config(config)
         merges = None
 
@@ -122,7 +122,7 @@ def train_start(
         f'checkpoint {checkpoint_path} exists; use \'train resume\', or remove it'
     )
 
-    with setup.CONSOLE.status('Training model'):
+    with setup.console().status('Training model'):
         runtime.TrainingRun(
             checkpoint_path, data, eval_data, loaded_config, merges,
             seed, steps, intervals, sample,
@@ -150,7 +150,7 @@ def train_resume(
     setup.check_training(seed, intervals, sample, length, steps)
     validation.globs(train = data, eval = eval_data)
 
-    with setup.CONSOLE.status('Training model'):
+    with setup.console().status('Training model'):
         runtime.TrainingRun(
             checkpoint, data, eval_data, None, None,
             seed, steps, intervals, sample,
@@ -213,7 +213,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
     validation.globs(eval = data)
     checkpoint_tmt.ByteFiles(data).validate(length, 'eval')
 
-    with setup.CONSOLE.status('Evaluating model'):
+    with setup.console().status('Evaluating model'):
         files.write_json(output, benchmark.bpb_score(
             checkpoint_tmt.load(checkpoint).model,
             list(checkpoint_tmt.ByteFiles.load(data, length)),
@@ -239,7 +239,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
     validation.file_output(output, checkpoint)
     validation.require(Path(data).is_file(), f'CoLA file {data!r} does not exist')
 
-    with setup.CONSOLE.status('Benchmarking model'):
+    with setup.console().status('Benchmarking model'):
         files.write_json(output, benchmark.benchmark(
             checkpoint_tmt.load(checkpoint).model,
             data, seed,
@@ -267,7 +267,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
     setup.check_generate(prompt, seed, length, temp)
     validation.file_output(output, checkpoint)
 
-    with setup.CONSOLE.status('Generating output'):
+    with setup.console().status('Generating output'):
         generated = runtime.generate(
             checkpoint_tmt.load(checkpoint).model,
             prompt, length, seed, temp
@@ -301,7 +301,7 @@ def sweep(
     setup.check_training(seed, intervals, sample, length, steps)
     validation.globs(train = data, eval = eval_data, dev = dev_data)
 
-    with setup.CONSOLE.status('Sweeping through grid'):
+    with setup.console().status('Sweeping through grid'):
         runtime.sweep(
             data, eval_data, dev_data,
             grid, config, output,
@@ -317,8 +317,6 @@ for cmd in (
     init, tokenizer, train, bench, generate, sweep
 ): setup.tmt.add_command(cmd)
 
-@setup.wrap_interrupt
+@setup.wrap
 def main():
-    # an uncaught KeyboardInterrupt makes Python exit by SIGINT, so shells and loops see the interrupt
-    try: setup.tmt()
-    except setup.Interrupted: raise KeyboardInterrupt from None
+    setup.tmt(standalone_mode = False)

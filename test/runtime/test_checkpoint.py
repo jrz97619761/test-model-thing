@@ -5,7 +5,8 @@ import json
 
 from tmt.runtime.checkpoint import load_config, validate_config
 from tmt.util.configs import DEFAULT_CONFIG, group_config, ungroup_config
-from tmt.util.validation import ValidationError, tuplify
+from tmt.util.errors import TMTError
+from tmt.util.types import tuplify
 
 def test_config_grouping():
     assert group_config(DEFAULT_CONFIG) == {
@@ -70,7 +71,7 @@ def test_config_reject_invalid(tmp_path, contents, message):
         contents = json.dumps({**group_config(DEFAULT_CONFIG), **contents})
     path.write_text(contents)
 
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         load_config(path)
 
 @pytest.mark.parametrize(('group', 'key', 'value', 'message'), [
@@ -120,12 +121,12 @@ def test_config_rejects_grouped_fields(tmp_path, group, key, value, message):
     groups[group][key] = value
     path = tmp_path / 'model.json'
     path.write_text(json.dumps(data))
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         load_config(path)
 
 @pytest.mark.parametrize('lr', [(1, 2), (1, 2, 0.001, 4)], ids = ['short', 'long'])
 def test_config_rejects_lr_length(lr):
-    with pytest.raises(ValidationError, match = 'should hold lower, upper and rate'):
+    with pytest.raises(TMTError, match = 'should hold lower, upper and rate'):
         validate_config({**DEFAULT_CONFIG, 'lr': lr})
 
 def test_config_accepts_zero_rate_and_temperature(tmp_path):
@@ -158,7 +159,7 @@ def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call
 
     monkeypatch.setattr(random, 'seed', forbid_call)
     monkeypatch.setattr(mx.random, 'seed', forbid_call)
-    with pytest.raises(ValidationError, match = 'seed'):
+    with pytest.raises(TMTError, match = 'seed'):
         seed(value)
 
 def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, assert_snapshots_match, monkeypatch):
@@ -236,7 +237,7 @@ def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch, 
     path.write_bytes(payload)
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     monkeypatch.setattr(mx, 'load', forbid_call)
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         checkpoint.load(path)
 
 @pytest.mark.parametrize(('mutation', 'message'), [
@@ -263,7 +264,7 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monke
     path.write_bytes(len(raw).to_bytes(8, 'little') + raw)
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     monkeypatch.setattr(mx, 'load', forbid_call)
-    with pytest.raises(ValidationError, match = message): checkpoint.load(path)
+    with pytest.raises(TMTError, match = message): checkpoint.load(path)
 
 @pytest.mark.parametrize(('fault', 'message'), [
     ('missing', 'missing keys.*decoder.decode.weight'),
@@ -311,7 +312,7 @@ def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch, fault, message):
     if fault not in trace_values:
         def reject_update(*args, **kwargs): pytest.fail('installed invalid tensors')
         monkeypatch.setattr(checkpoint.model.Model, 'update', reject_update)
-    with pytest.raises(ValidationError, match = message): checkpoint.load(path)
+    with pytest.raises(TMTError, match = message): checkpoint.load(path)
 
 @pytest.mark.parametrize(('exists', 'failure'), [
     (False, 'write'), (True, 'write'),
@@ -407,7 +408,7 @@ def test_checkpoint_load_rng(saved_checkpoint, monkeypatch, failure):
     mx.random.state[0][...] = mlx_state
     if failure is None: checkpoint.load(path)
     else:
-        with pytest.raises(KeyboardInterrupt if failure == 'interrupt' else (ValueError if failure == 'constructor' else ValidationError)): checkpoint.load(path)
+        with pytest.raises(KeyboardInterrupt if failure == 'interrupt' else (ValueError if failure == 'constructor' else TMTError)): checkpoint.load(path)
     assert random.getstate() == python_state
     assert mx.array_equal(mx.random.state[0], mlx_state).item()
     assert random.random() == expected_python

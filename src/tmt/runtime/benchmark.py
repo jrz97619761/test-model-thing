@@ -7,6 +7,7 @@ import mlx.optimizers as opt
 import tmt.util.validation as validation
 import tmt.util.files as files
 import tmt.util.configs as configs
+import tmt.util.types as types
 
 import tmt.runtime.checkpoint as checkpoint
 import tmt.model.model as model
@@ -33,7 +34,7 @@ class CoLAHead(nn.Module):
         loss = nn.losses.cross_entropy(choice[None, :], mx.array([label])).mean()
         return loss, choice
 
-def cola_load(path: validation.FilePath) -> CoLAData:
+def cola_load(path: types.FilePath) -> CoLAData:
     data = []
 
     # reading in text mode turns \r\n and \r into \n, so splitting on \n keeps the file's own rows
@@ -49,7 +50,7 @@ def cola_load(path: validation.FilePath) -> CoLAData:
         validation.require(label in (0, 1), f'CoLA row {row} has invalid label {raw_label!r}, expected 0 or 1')
         validation.require(sentence.strip(), f'CoLA row {row} has empty sentence')
 
-        data.append((validation.utf8(sentence, f'CoLA row {row} sentence'), label))
+        data.append((files.encode_text(sentence, f'CoLA row {row} sentence'), label))
 
     validation.require(len(data) >= 2, 'CoLA data must contain at least two valid 4-column rows')
     return data
@@ -230,7 +231,7 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 # benchmark
 
 def benchmark(
-        model: model.Model, cola: validation.FilePath,
+        model: model.Model, cola: types.FilePath,
         seed: int, epochs: int = 1, split: float = 0.5
     ):
     validation.seed(seed)
