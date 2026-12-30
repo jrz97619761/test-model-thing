@@ -5,11 +5,28 @@ import mlx.nn as nn
 import mlx.optimizers as opt
 import mlx.utils as util
 
-from tmt.model import blocks, tokenizers
+from tmt.model import blocks, losses, tokenizers
 
 from tmt.util import validation, configs
+from tmt.util.base import types
 
 from typing import NamedTuple
+
+# config
+
+def validate(config: configs.Config) -> None:
+    '''Checks what parsing cannot: the whole config, that its modules exist, and that each one's custom format is in config.custom.'''
+
+    config.check()
+
+    for name in config.modules.block:
+        validation.key_exists(name, blocks.BLOCKS)
+        config.read(blocks.BLOCKS[name].cls.customtype, f'block {name!r}')
+
+    validation.key_exists(config.modules.loss, losses.LOSSES)
+    config.read(losses.LOSSES[config.modules.loss].cls.customtype, f'loss {config.modules.loss!r}')
+
+# model
 
 class ModelInputs(NamedTuple):
     current: int
@@ -76,7 +93,7 @@ class Model(nn.Module):
             f'config.core.vocab is {config.core.vocab}, but the tokenizer has {self.tokenizer.size} tokens'
         )
 
-        blocks.validate(config)
+        validate(config)
         self.config = config
 
         self.encoder = Encoder(config)
@@ -85,13 +102,13 @@ class Model(nn.Module):
         self.optimizer = Optimizer(config)
 
         self.blocks: list[blocks.Block] = [blocks.BLOCKS[name].cls(config) for name in config.stack]
-        self.loss: blocks.Loss = blocks.LOSSES[config.modules.loss].cls(config)
+        self.loss: losses.Loss = losses.LOSSES[config.modules.loss].cls(config)
 
         for block in self.blocks:
             validation.instance(block, blocks.Block, 'block')
             block.create_schema()
 
-        validation.instance(self.loss, blocks.Loss, 'loss')
+        validation.instance(self.loss, losses.Loss, 'loss')
 
         mx.eval(self.parameters())
 
@@ -107,10 +124,10 @@ class Model(nn.Module):
         for block in self.blocks: block.reset()
         self.evaluate()
 
-    def snapshot(self) -> list[blocks.Fields]:
+    def snapshot(self) -> list[types.Fields]:
         return [block.snapshot() for block in self.blocks]
 
-    def restore(self, snapshot: list[blocks.Fields]):
+    def restore(self, snapshot: list[types.Fields]):
         validation.iterable_length(snapshot, self.blocks, 'Model snapshot')
 
         for block, fields in zip(self.blocks, snapshot):

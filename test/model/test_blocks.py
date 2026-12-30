@@ -5,10 +5,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.utils as util
 
-from tmt.model.blocks import BLOCKS, LOSSES, Entry, Block, Loss, CEOnlyLoss, TMT0Block, FieldNames, Fields, FwdOutput, BwdInput, GradTree, BwdOutput, EncoderGrad
+from tmt.model.blocks import BLOCKS, Block, TMT0Block, FieldNames, FwdOutput, BwdInput, GradTree, BwdOutput, EncoderGrad
+from tmt.model.losses import LOSSES, Loss, CEOnlyLoss
 from tmt.model.model import Model
 from tmt.runtime.checkpoint import validate_config
 from tmt.util.base.errors import TMTError
+from tmt.util.base.types import Entry, Fields
 from tmt.util.configs import VERSION, Config, Core, Hparams, Modules, TMT0Config
 
 from typing import Any

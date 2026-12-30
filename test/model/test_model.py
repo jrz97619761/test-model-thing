@@ -7,7 +7,7 @@ import math
 import random
 
 from tmt.model.model import Model
-from tmt.model.blocks import LOSSES, Loss
+from tmt.model.losses import LOSSES, Loss
 from tmt.util.base.errors import TMTError
 
 @pytest.mark.parametrize(('merges', 'vocab'), [(None, 257), ([[97, 98]], 258)], ids = ['bytes', 'bpe'])

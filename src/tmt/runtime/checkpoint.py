@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from tmt.util import validation, files, configs
 from tmt.util.base import types, texts
 
-from tmt.model import model, blocks, tokenizers
+from tmt.model import model, tokenizers
 
 # seed
 
@@ -39,7 +39,7 @@ def seed(s: int) -> None:
 
 def validate_config(config: configs.Config) -> configs.Config:
     validation.instance(config, configs.Config, 'model config')
-    blocks.validate(config)
+    model.validate(config)
 
     return config
 

@@ -1,3 +1,5 @@
+import dataclasses
+import itertools
 import json
 
 import pytest
@@ -92,6 +94,39 @@ def test_grid_axes_default():
 ], ids = ['unknown-key', 'scalar-axis', 'custom-missing'])
 def test_grid_axes_rejects(grid, config, message):
     with pytest.raises(TMTError, match = message): configs.grid_axes(grid, config)
+
+def test_default_grid_leaves_out_hparams():
+    assert DEFAULT_GRID == {
+        'core': {'dim': [512, 1024], 'layers': [16]},
+        'modules': {'block': [['tmt0']], 'loss': ['tmt0']},
+        'custom': [{'type': 'tmt0', 'data': {'spread': [32]}}],
+        'seed': [11, 22]
+    }
+
+def test_create_grid_covers_configs():
+    pattern = DEFAULT_CONFIG.replace('modules', block = ('tmt0', 'swa')).replace('hparams', temp = 0.5)
+    spread = configs.override(DEFAULT_CONFIG, {('custom', 'tmt0', 'spread'): 8})
+    bare = dataclasses.replace(DEFAULT_CONFIG, custom = ())
+
+    grid = configs.create_grid([bare, pattern, spread, DEFAULT_CONFIG])
+    assert grid == {
+        'core': {'dim': [512], 'layers': [16]},
+        'hparams': {'opt': {'rate': [0.0005], 'upper': [120000], 'lower': [40000]}, 'temp': [0.75, 0.5]},
+        'modules': {'block': [['tmt0'], ['tmt0', 'swa']], 'loss': ['tmt0']},
+        'custom': [{'type': 'tmt0', 'data': {'spread': [32, 8]}}]
+    }
+
+    # every config comes back as one of the grid's candidates
+    axes = configs.grid_axes(grid, DEFAULT_CONFIG)
+    candidates = [configs.override(DEFAULT_CONFIG, dict(zip(axes, values))) for values in itertools.product(*axes.values())]
+    assert all(config in candidates for config in (pattern, spread, DEFAULT_CONFIG))
+
+@pytest.mark.parametrize(('chosen', 'sections', 'message'), [
+    ([], None, 'configs for a sweep grid'),
+    ([DEFAULT_CONFIG], ['cores'], 'sweep grid section'),
+], ids = ['no-configs', 'unknown-section'])
+def test_create_grid_rejects(chosen, sections, message):
+    with pytest.raises(TMTError, match = message): configs.create_grid(chosen, sections = sections)
 
 def test_override_parses_and_checks():
     changed = configs.override(DEFAULT_CONFIG, {('hparams', 'temp'): 1, ('custom', 'tmt0', 'spread'): 8})

@@ -8,6 +8,7 @@ import math
 from typing import Any, ClassVar, NamedTuple
 
 from tmt.util import validation, configs
+from tmt.util.base.types import Entry, Fields
 
 # types
 
@@ -15,7 +16,6 @@ type GradValue = mx.array | dict[str, GradValue] | list[GradValue]
 type GradTree = dict[str, GradValue]
 
 type FieldNames = tuple[str, ...]
-type Fields = dict[str, mx.array | None]
 
 class FwdOutput(NamedTuple):
     '''What a block's forward returns: its output, its new states, and any values it saves for its own grads().'''
@@ -44,33 +44,7 @@ class BwdOutput(NamedTuple):
 
 type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
 
-class Entry(NamedTuple):
-    cls: Any
-    desc: str
-
 # base classes
-
-def find_custom(cls: type[Block] | type[Loss], config: configs.Config, name: str) -> configs.CustomConfig | None:
-    '''The config.custom entry a block or loss class reads, or None if it reads none.'''
-
-    if cls.customtype is None: return None
-
-    custom = config.find(cls.customtype)
-    validation.require(custom is not None, f'{name} needs a config.custom entry of type {cls.customtype.type!r}')
-
-    return custom
-
-def validate(config: configs.Config) -> None:
-    '''Checks what parsing cannot: the whole config, that its modules exist, and that each one's custom format is in config.custom.'''
-
-    config.check()
-
-    for name in config.modules.block:
-        validation.key_exists(name, BLOCKS)
-        find_custom(BLOCKS[name].cls, config, f'block {name!r}')
-
-    validation.key_exists(config.modules.loss, LOSSES)
-    find_custom(LOSSES[config.modules.loss].cls, config, f'loss {config.modules.loss!r}')
 
 class Block(nn.Module):
     customtype: ClassVar[type[configs.CustomConfig] | None] = None  # the config.custom format this block reads, if any
@@ -79,7 +53,7 @@ class Block(nn.Module):
         super().__init__()
 
         self.config = config
-        self.custom = find_custom(type(self), config, 'block')
+        self.custom = config.read(self.customtype, 'block')
 
         self.schema = None
 
@@ -186,16 +160,6 @@ class Block(nn.Module):
     def validate_output(self, x: mx.array, enc: mx.array, states: Fields):
         validation.array_match(x, enc, 'Block output x')
         self.validate(self.statefields, states)
-
-class Loss:
-    nll: str | None = None  # name of the metric that holds next-token cross-entropy in nats, or None
-    customtype: ClassVar[type[configs.CustomConfig] | None] = None  # the config.custom format this loss reads, if any
-
-    def __init__(self, config: configs.Config) -> None:
-        self.config = config
-        self.custom = find_custom(type(self), config, 'loss')
-
-    def loss(self, fields: Fields, metrics: Fields) -> mx.array: return mx.array(0.0)
 
 # implementations
 
@@ -312,40 +276,8 @@ class TMT0Block(Block):
     def dense_embedtrace(self) -> mx.array:
         return mx.zeros((self.config.core.vocab, self.embedrows.shape[1])).at[self.embedids].add(self.embedrows)
 
-class CEOnlyLoss(Loss):
-    nll = 'ce'
-
-    def loss(self, fields: Fields, metrics: Fields) -> mx.array:
-        output, target = fields['output'], fields['target']
-
-        if target is not None: metrics['ce'] = -output[target] + mx.logsumexp(output)
-        else: metrics['ce'] = mx.array(0.0)
-
-        return metrics['ce']
-
-class TMT0Loss(Loss):
-    nll = 'crossentropy'
-
-    def loss(self, fields: Fields, metrics: Fields) -> mx.array:
-        x, output, target, target_emb = fields['x'], fields['output'], fields['target'], fields['target_emb']
-
-        loss = metrics['variance'] = mx.maximum(0.0, 1.0 - mx.sqrt(mx.var(x) + 1e-4))
-        
-        metrics['latentpred'] = mx.mean(mx.square(x - target_emb))
-        metrics['crossentropy'] = -output[target] + mx.logsumexp(output)
-
-        loss = loss + metrics['latentpred']
-        loss = loss - output[target] + mx.logsumexp(output) # keep this order - reyvvon
-
-        return loss
-
 # register
 
 BLOCKS: dict[str, Entry] = {
     'tmt0': Entry(TMT0Block, 'Mamba-inspired recurrent trace unit block.')
-}
-
-LOSSES: dict[str, Entry] = {
-    'ceonly': Entry(CEOnlyLoss, 'Crossentropy loss.'),
-    'tmt0': Entry(TMT0Loss, 'Combination of crossentropy, variance, and latent prediction loss.')
 }

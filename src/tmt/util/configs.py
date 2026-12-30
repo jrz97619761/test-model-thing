@@ -5,7 +5,7 @@ import typing
 
 from tmt.util import validation
 
-from typing import Any, ClassVar, NamedTuple, Self
+from typing import Any, ClassVar, Iterable, NamedTuple, Self
 
 type Grid = dict[str, Any]
 
@@ -205,92 +205,136 @@ class Config(Section):
     def find(self, cls: type[CustomConfig]) -> CustomConfig | None:
         return next((entry for entry in self.custom if entry.type == cls.type), None)
 
+    def read(self, cls: type[CustomConfig] | None, name: str) -> CustomConfig | None:
+        '''The custom entry a block or loss called `name` reads, or None if it reads none (cls is None). A missing entry is an error.'''
+
+        if cls is None: return None
+
+        custom = self.find(cls)
+        validation.require(custom is not None, f'{name} needs a config.custom entry of type {cls.type!r}')
+
+        return custom
+
     def replace(self, section: str, **changes: Any) -> Config:
         return dataclasses.replace(self, **{section: dataclasses.replace(getattr(self, section), **changes)})
 
 DEFAULT_CONFIG = Config(Core(), Hparams(), Modules(), (TMT0Config(), ))
 
-DEFAULT_GRID: Grid = {
-    'core': {
-        'dim': [512, 1024],
-        'layers': [16]
-    },
-    'modules': {
-        'block': [['tmt0']],
-        'loss': ['tmt0']
-    },
-    'custom': [
-        {'type': 'tmt0', 'data': {'spread': [32]}}
-    ],
-    'seed': [11, 22]
-}
-
 # grid
 
 type SettingPath = tuple[str, ...]
+
+def grid_axis(path: SettingPath, values: Any, setting: Any = None) -> list[Any]:
+    name = '.'.join(path)
+
+    validation.instance(values, list, f'sweep grid axis {name!r}')
+    validation.require(values, f'sweep grid axis {name!r} must be nonempty')
+
+    # a list setting such as modules.block sweeps whole lists: [['tmt0'], ['tmt0', 'swa']]
+    if isinstance(setting, list):
+        validation.require(
+            all(isinstance(item, list) for item in values),
+            f'sweep grid axis {name!r} should hold lists, one per candidate, such as [{setting!r}]'
+        )
+
+    return values
+
+def grid_section(node: Any, settings: dict[str, Any], path: SettingPath) -> dict[SettingPath, list[Any]]:
+    validation.instance(node, dict, f'sweep grid section {'.'.join(path)!r}')
+    axes: dict[SettingPath, list[Any]] = {}
+
+    for key, value in node.items():
+        validation.instance(key, str, 'sweep grid key')
+        subpath = (*path, key)
+
+        # a misspelled key would otherwise sweep nothing, and every candidate would match
+        validation.require(key in settings, f'sweep grid key {'.'.join(subpath)!r} is not a model setting')
+
+        if isinstance(settings[key], dict): axes.update(grid_section(value, settings[key], subpath))
+        else: axes[subpath] = grid_axis(subpath, value, settings[key])
+
+    return axes
+
+def grid_custom(entries: Any, config: Config) -> dict[SettingPath, list[Any]]:
+    validation.instance(entries, list, 'sweep grid custom')
+
+    settings = {entry.type: entry.dump() for entry in config.custom}
+    axes: dict[SettingPath, list[Any]] = {}
+
+    for index, entry in enumerate(entries):
+        name = f'sweep grid custom[{index}]'
+
+        validation.instance(entry, dict, name)
+        validation.key_difference(entry, ['type', 'data'], name)
+        validation.instance(entry['type'], str, f'{name}.type')
+        validation.require(
+            entry['type'] in settings,
+            f'{name} type {entry['type']!r} is not in the base config; add it to the base config\'s custom list first'
+        )
+
+        axes.update(grid_section(entry['data'], settings[entry['type']], ('custom', entry['type'])))
+
+    return axes
 
 def grid_axes(grid: Any, config: Config) -> dict[SettingPath, list[Any]]:
     '''The grid's axes by path. A grid has model.json's shape with a list of values at each swept setting, and a top-level seed list.'''
 
     validation.instance(grid, dict, 'sweep grid')
 
-    base = config.dump()
+    settings = config.dump()
     axes: dict[SettingPath, list[Any]] = {}
-
-    def axis(path: SettingPath, values: Any) -> None:
-        name = '.'.join(path)
-
-        validation.instance(values, list, f'sweep grid axis {name!r}')
-        validation.require(values, f'sweep grid axis {name!r} must be nonempty')
-
-        axes[path] = values
-
-    def walk(node: Any, settings: Any, path: SettingPath) -> None:
-        validation.instance(node, dict, f'sweep grid section {'.'.join(path)!r}')
-
-        for key, value in node.items():
-            validation.instance(key, str, 'sweep grid key')
-            name = '.'.join((*path, key))
-
-            # a misspelled key would otherwise sweep nothing, and every candidate would match
-            validation.require(key in settings, f'sweep grid key {name!r} is not a model setting')
-
-            if isinstance(settings[key], dict): walk(value, settings[key], (*path, key))
-            else:
-                axis((*path, key), value)
-
-                # a list setting such as modules.block sweeps whole lists: [['tmt0'], ['tmt0', 'swa']]
-                if isinstance(settings[key], list):
-                    validation.require(
-                        all(isinstance(item, list) for item in value),
-                        f'sweep grid axis {name!r} should hold lists, one per candidate, such as [{settings[key]!r}]'
-                    )
 
     for key, value in grid.items():
         validation.instance(key, str, 'sweep grid key')
 
-        if key == 'seed': axis(('seed', ), value)
-        elif key == 'custom':
-            validation.instance(value, list, 'sweep grid custom')
-            types = {entry['type']: entry['data'] for entry in base['custom']}
-
-            for index, entry in enumerate(value):
-                name = f'sweep grid custom[{index}]'
-
-                validation.instance(entry, dict, name)
-                validation.key_difference(entry, ['type', 'data'], name)
-                validation.instance(entry['type'], str, f'{name}.type')
-                validation.require(
-                    entry['type'] in types,
-                    f'{name} type {entry['type']!r} is not in the base config; add it to the base config\'s custom list first'
-                )
-
-                walk(entry['data'], types[entry['type']], ('custom', entry['type']))
+        if key == 'seed': axes[('seed', )] = grid_axis(('seed', ), value)
+        elif key == 'custom': axes.update(grid_custom(value, config))
         else:
-            validation.require(key in ('core', 'hparams', 'modules'), f'sweep grid key {key!r} is not a model setting')
-            walk(value, base[key], (key, ))
+            validation.require(key in settings, f'sweep grid key {key!r} is not a model setting')
+            axes.update(grid_section(value, settings[key], (key, )))
 
     return axes
+
+def merge_settings(nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    '''One tree of settings with, at each setting, the list of distinct values the given trees hold.'''
+
+    merged = {}
+    for key in dict.fromkeys(key for node in nodes for key in node):
+        values = [node[key] for node in nodes if key in node]
+
+        if isinstance(values[0], dict): merged[key] = merge_settings(values)
+        else: merged[key] = [value for index, value in enumerate(values) if value not in values[:index]]
+
+    return merged
+
+def create_grid(configs: Iterable[Config], seeds: Iterable[int] = (), sections: Iterable[str] | None = None) -> Grid:
+    '''The sweep grid that covers the given configs: each setting lists every value it takes in them.
+
+    A sweep runs all combinations, so configs that differ in several settings give more candidates than configs.
+    `sections` limits the grid to those sections, and leaves the rest to the sweep's model.json.'''
+
+    configs = list(configs)
+    validation.iterable_nonempty(configs, 'configs for a sweep grid')
+
+    grid = merge_settings([{
+        **config.dump(), 'custom': {entry.type: entry.dump() for entry in config.custom}
+    } for config in configs])
+
+    if sections is not None:
+        sections = list(sections)
+        validation.iterable_elements(sections, grid, 'sweep grid section')
+        grid = {key: grid[key] for key in sections}
+
+    if 'custom' in grid: grid['custom'] = [{'type': name, 'data': data} for name, data in grid['custom'].items()]
+    if seeds := list(seeds): grid['seed'] = seeds
+
+    return grid
+
+# hparams are left out, so a sweep takes them from model.json
+DEFAULT_GRID = create_grid(
+    (DEFAULT_CONFIG, DEFAULT_CONFIG.replace('core', dim = 1024)),
+    seeds = (11, 22), sections = ('core', 'modules', 'custom')
+)
 
 def override(config: Config, changes: dict[SettingPath, Any]) -> Config:
     '''The config with each path set to its value, parsed and checked as model.json would be.'''

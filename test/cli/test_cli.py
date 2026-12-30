@@ -431,22 +431,23 @@ def test_train_resume_dispatch(
 
 ## train list ##
 
-@pytest.mark.parametrize(('module', 'listed', 'other'), [
-    ('block', 'BLOCKS', 'LOSSES'), ('loss', 'LOSSES', 'BLOCKS'),
-], ids = ['block', 'loss'])
+@pytest.mark.parametrize('module', ['block', 'loss'])
 def test_train_list(
     run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
-    module: str, listed: str, other: str
+    module: str
 ):
-    from tmt.model import blocks
+    from tmt.model.blocks import BLOCKS
+    from tmt.model.losses import LOSSES
+    from tmt.util.base.types import Entry
 
-    monkeypatch.setitem(getattr(blocks, listed), 'probe[x]', blocks.Entry(object, 'Listed [here].'))
-    monkeypatch.setitem(getattr(blocks, other), 'unlisted', blocks.Entry(object, 'Other registry.'))
+    registry, other = (BLOCKS, LOSSES) if module == 'block' else (LOSSES, BLOCKS)
+
+    monkeypatch.setitem(registry, 'probe[x]', Entry(object, 'Listed [here].'))
+    monkeypatch.setitem(other, 'unlisted', Entry(object, 'Other registry.'))
 
     result = run_cli('train', 'list', module)
     assert result.zero(), result.stderr
 
-    registry = getattr(blocks, listed)
     assert result.stdout.splitlines() == [f'{name}: {entry.desc}' for name, entry in registry.items()]
     assert result.stdout.splitlines()[-1] == 'probe[x]: Listed [here].'
 

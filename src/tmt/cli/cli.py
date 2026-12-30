@@ -171,7 +171,8 @@ def train_inspect(checkpoint: Path):
 def train_list(module: str):
     '''List all available modules of a specific type.'''
     
-    from tmt.model.blocks import BLOCKS, LOSSES
+    from tmt.model.blocks import BLOCKS
+    from tmt.model.losses import LOSSES
 
     from rich.console import Console
     from rich.markup import escape
