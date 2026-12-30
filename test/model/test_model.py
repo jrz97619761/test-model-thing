@@ -8,7 +8,7 @@ import random
 
 from tmt.model.model import Model
 from tmt.model.blocks import LOSSES, Loss
-from tmt.util.validation import ValidationError
+from tmt.util.base.errors import TMTError
 
 @pytest.mark.parametrize(('merges', 'vocab'), [(None, 257), ([[97, 98]], 258)], ids = ['bytes', 'bpe'])
 def test_model_fills_vocab_from_tokenizer(model_settings, merges, vocab):
@@ -19,16 +19,16 @@ def test_model_fills_vocab_from_tokenizer(model_settings, merges, vocab):
     assert model.tokenizer.size == vocab
     assert model.encoder.embed.weight.shape == (vocab, 4)
 
-def test_model_rejects_mismatched_vocab(model_init, monkeypatch, forbid_call):
+def test_model_rejects_mismatched_vocab(model_create, monkeypatch, forbid_call):
     import tmt.model.model as module
 
     monkeypatch.setattr(module, 'Encoder', forbid_call)
-    with pytest.raises(ValidationError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
-        model_init({'core.vocab': 258})
+    with pytest.raises(TMTError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
+        model_create({'core.vocab': 258})
 
-def test_model_rejects_unknown_block_in_pattern(model_init):
-    with pytest.raises(ValidationError, match = "unknown key 'missing'"):
-        model_init({'modules.block': ['tmt0', 'missing'], 'core.layers': 2})
+def test_model_rejects_unknown_block_in_pattern(model_create):
+    with pytest.raises(TMTError, match = "unknown key 'missing'"):
+        model_create({'modules.block': ['tmt0', 'missing'], 'core.layers': 2})
 
 @pytest.mark.parametrize(('layers', 'block', 'message'), [
     (3, ('tmt0', 'tmt0'), 'config\\.core\\.layers \\(3\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
@@ -37,10 +37,10 @@ def test_model_rejects_unknown_block_in_pattern(model_init):
 def test_model_rejects_code_built_pattern(model_settings, layers, block, message):
     # replace skips parse, so Model must check the pattern rather than drop layers or divide by zero
     config = model_settings.replace('core', layers = layers).replace('modules', block = block)
-    with pytest.raises(ValidationError, match = message): Model(config)
+    with pytest.raises(TMTError, match = message): Model(config)
 
-def test_model_recurrence(model_init):
-    model: Model = model_init({'modules.block': ['tmt0']})
+def test_model_recurrence(model_create):
+    model: Model = model_create({'modules.block': ['tmt0']})
     model.reset()
 
     layer = model.blocks[0]
@@ -57,8 +57,8 @@ def test_model_recurrence(model_init):
     second, _ = model.step(byte, frozen = True)
     assert mx.allclose(second.states[0]['states'], expected_state, atol = 1e-06).item()
 
-def test_model_loss(model_init):
-    model: Model = model_init()
+def test_model_loss(model_create):
+    model: Model = model_create()
     lossfn: Loss = LOSSES[model.config.modules.loss].cls(model.config)
 
     x = mx.array([0.0, 0.5, 1.0, 1.5])
@@ -83,8 +83,8 @@ def test_model_loss(model_init):
     for name, value in loss_components.items():
         assert float(model_components[name].item()) == pytest.approx(float(value.item()), rel = 0, abs = 1e-5), name
 
-def test_model_stop_token(model_init):
-    model: Model = model_init({'modules.loss': 'ceonly'})
+def test_model_stop_token(model_create):
+    model: Model = model_create({'modules.loss': 'ceonly'})
     logits, stop = model.decoder(mx.zeros((model.config.core.dim, )))
 
     assert logits.shape == (257, )
@@ -104,8 +104,8 @@ def test_model_stop_token(model_init):
     }, {})
     assert float(loss.item()) == pytest.approx(expected)
 
-def test_model_train_step(monkeypatch, model_init):
-    model: Model = model_init()
+def test_model_train_step(monkeypatch: pytest.MonkeyPatch, model_create):
+    model: Model = model_create()
 
     def trigger(*args, **kwargs): pytest.fail('model.sample called')
     monkeypatch.setattr(model, 'sample', trigger)
@@ -122,8 +122,8 @@ def test_model_train_step(monkeypatch, model_init):
         assert math.isfinite(float(loss.item()))
         assert int(model.optimizer.opt.state['step'].item()) == step
 
-def test_optimizer_traces_once(monkeypatch, model_init):
-    model: Model = model_init()
+def test_optimizer_traces_once(monkeypatch: pytest.MonkeyPatch, model_create):
+    model: Model = model_create()
     optimizer = model.optimizer.opt
 
     calls = []

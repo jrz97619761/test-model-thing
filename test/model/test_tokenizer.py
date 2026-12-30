@@ -4,7 +4,7 @@ import pytest
 import base64
 
 from tmt.model.tokenizers import BPE, BPEConverter, validate_merges
-from tmt.util.validation import ValidationError
+from tmt.util.base.errors import TMTError
 
 @pytest.mark.parametrize(('merges', 'examples'), [
     ([[97, 98], [257, 97], [258, 98]], [(b'abab', [257, 257])]),
@@ -35,17 +35,17 @@ def test_token_merge(merges, examples):
     {'merges': [[0, 1], [0, 1]]},
 ])
 def test_token_invalid_merge(value):
-    with pytest.raises(ValidationError, match = 'bpe'): BPE(BPEConverter.tmt(value))
+    with pytest.raises(TMTError, match = 'BPE'): BPE(BPEConverter.tmt(value))
 
 def test_validate_merges_rejects_empty():
-    with pytest.raises(ValidationError, match = 'gave no merges'): validate_merges([], 'tok.json')
+    with pytest.raises(TMTError, match = 'instead of array which is empty'): validate_merges([], 'tok.json')
 
 def test_token_hf_converter():
     source = {'model': {'type': 'BPE', 'merges': ['a b', ['Ġ', 'ab']]}}
     assert BPEConverter.huggingface(source) == [(97, 98), (32, 257)]
 
     source['pre_tokenizer'] = {'type': 'ByteLevel'}
-    with pytest.raises(ValidationError, match = 'banned keys'): BPEConverter.huggingface(source)
+    with pytest.raises(TMTError, match = 'banned keys'): BPEConverter.huggingface(source)
 
 def test_token_tiktoken_converter():
     rows = [(bytes([i]), i) for i in range(256)] + [(b'ab', 256), (b'aba', 257)]
@@ -55,5 +55,5 @@ def test_token_tiktoken_converter():
     )
 
     assert BPEConverter.tiktoken(text) == [(97, 98), (257, 97)]
-    with pytest.raises(ValidationError, match = 'rank file'): BPEConverter.tiktoken('not-base64! 0')
-    with pytest.raises(ValidationError, match = 'every byte'): BPEConverter.tiktoken('YQ== 0')
+    with pytest.raises(TMTError, match = 'rank file'): BPEConverter.tiktoken('not-base64! 0')
+    with pytest.raises(TMTError, match = 'every byte'): BPEConverter.tiktoken('YQ== 0')

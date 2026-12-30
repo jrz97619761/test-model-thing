@@ -1,12 +1,37 @@
 from __future__ import annotations
 import pytest
 
+from pathlib import Path
+from typing import Any
+
+import helpers.util as helpers
+
 # general
 
 @pytest.fixture
-def forbid_call():
+def forbid_call() -> helpers.ForbidCall:
     def fail(*args, **kwargs): pytest.fail('unexpected call before input validation')
     return fail
+
+# cli
+
+@pytest.fixture(autouse = True)
+def plain_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tmt.util.base import errors
+
+    monkeypatch.setattr(errors.TMTError, 'show', errors.TMTError.show_plain)
+    monkeypatch.setattr(errors.TMTError, '__str__', errors.TMTError.plain)
+
+@pytest.fixture
+def mock_workspace(tmp_path: Path) -> helpers.MockWorkspace:
+    return helpers.MockWorkspace(tmp_path)
+
+@pytest.fixture
+def mock_workspace_factory(tmp_path_factory: pytest.TempPathFactory) -> helpers.MockWorkspaceFactory:
+    def create(name: str):
+        return helpers.MockWorkspace(tmp_path_factory.mktemp(name))
+
+    return create
 
 # model
 
@@ -23,37 +48,39 @@ def config_override():
 @pytest.fixture
 def model_settings(config_override):
     from tmt.util.configs import DEFAULT_CONFIG
-    return config_override(DEFAULT_CONFIG, {'core.dim': 4, 'core.layers': 1, 'custom.tmt0.spread': 4})
+    return config_override(DEFAULT_CONFIG, {
+        'core.dim': 4, 'core.layers': 1, 'custom.tmt0.spread': 4
+    })
 
 @pytest.fixture
-def model_init(model_settings, config_override):
+def model_create(model_settings, config_override) -> helpers.CreateModel:
     from tmt.runtime.checkpoint import preserve_seed, seed
     from tmt.model.model import Model
 
-    def create(overrides = {}, model_seed = 11):
+    def create(overrides: dict[str, Any] = {}, model_seed: int = 11) -> Model:
         with preserve_seed():
             seed(model_seed)
-            return Model(config_override(model_settings, overrides))
+            return Model((config_override(model_settings, overrides)))
 
     return create
 
 @pytest.fixture
-def model_snapshot():
+def model_snapshot() -> helpers.SnapshotModel:
     from mlx.utils import tree_flatten
     from tmt.model.model import Model
 
     def take(model: Model):
-        tree = {
+        return {name: value.tolist() for name, value in tree_flatten({
             'parameters': model.trainable_parameters(),
             'optimizer': model.optimizer.opt.state,
             'runtime': model.snapshot(),
-        }
-        return {name: value.tolist() for name, value in tree_flatten(tree)}
+        })}
 
     return take
 
 @pytest.fixture
 def assert_snapshots_match():
+    ### assert snapshots match contributed by willowwf ###
     import mlx.core as mx
 
     # Outside Metal, MLX can round the same float32 training step differently depending on

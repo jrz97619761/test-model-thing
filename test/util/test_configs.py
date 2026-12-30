@@ -4,7 +4,7 @@ import pytest
 
 from tmt.util import configs
 from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, Config, TMT0Config
-from tmt.util.validation import ValidationError
+from tmt.util.base.errors import TMTError
 
 # parse and dump
 
@@ -33,14 +33,14 @@ def test_config_custom_is_optional():
     assert Config.parse(data).custom == ()
 
 @pytest.mark.parametrize(('change', 'message'), [
-    (lambda data: data['hparams'].pop('temp'), "'config\\.hparams' has missing keys: 'temp'"),
-    (lambda data: data['modules'].update(spread = 32), "'config\\.modules' has extra keys: 'spread'"),
+    (lambda data: data['hparams'].pop('temp'), "for config.hparams, instead of having missing keys 'temp'"),
+    (lambda data: data['modules'].update(spread = 32), "for config.modules, instead of having extra keys 'spread'"),
     (lambda data: data['core'].update(layers = True), 'config\\.core\\.layers should be a number, not a boolean'),
     (lambda data: data['custom'].append({'type': 'other', 'data': {}}), "'other' is not a known custom format"),
     (lambda data: data['custom'].append({'type': 'tmt0', 'data': {'spread': 8}}), 'config\\.custom should hold each type at most once'),
     (lambda data: data['hparams']['opt'].update(upper = 40000), 'config\\.hparams\\.opt\\.upper should be above config\\.hparams\\.opt\\.lower'),
-    (lambda data: data['modules'].update(block = 'tmt0'), 'config\\.modules\\.block should be of type list'),
-    (lambda data: data['modules'].update(block = ['tmt0', 1]), 'config\\.modules\\.block\\[1\\] should be of type str'),
+    (lambda data: data['modules'].update(block = 'tmt0'), 'Expected type list for config.modules.block'),
+    (lambda data: data['modules'].update(block = ['tmt0', 1]), 'Expected type str for config.modules.block\\[1\\]'),
     (lambda data: data['modules'].update(block = []), 'config\\.modules\\.block should name at least one block'),
     (
         lambda data: data['modules'].update(block = ['tmt0'] * 3),
@@ -50,7 +50,7 @@ def test_config_custom_is_optional():
 def test_config_parse_rejects(change, message):
     data = DEFAULT_CONFIG.dump()
     change(data)
-    with pytest.raises(ValidationError, match = message): Config.parse(data)
+    with pytest.raises(TMTError, match = message): Config.parse(data)
 
 @pytest.mark.parametrize(('block', 'layers', 'stack'), [
     (('tmt0', ), 3, ('tmt0', 'tmt0', 'tmt0')),
@@ -83,7 +83,7 @@ def test_grid_axes_default():
 
 @pytest.mark.parametrize(('grid', 'config', 'message'), [
     ({'core': {'dimm': [4]}}, DEFAULT_CONFIG, "sweep grid key 'core\\.dimm' is not a model setting"),
-    ({'hparams': {'opt': {'rate': 0.1}}}, DEFAULT_CONFIG, "axis 'hparams\\.opt\\.rate' should be of type list"),
+    ({'hparams': {'opt': {'rate': 0.1}}}, DEFAULT_CONFIG, "Expected type list for sweep grid axis 'hparams.opt.rate'"),
     (
         {'custom': [{'type': 'tmt0', 'data': {'spread': [16]}}]},
         Config(DEFAULT_CONFIG.core, DEFAULT_CONFIG.hparams, DEFAULT_CONFIG.modules),
@@ -91,12 +91,12 @@ def test_grid_axes_default():
     ),
 ], ids = ['unknown-key', 'scalar-axis', 'custom-missing'])
 def test_grid_axes_rejects(grid, config, message):
-    with pytest.raises(ValidationError, match = message): configs.grid_axes(grid, config)
+    with pytest.raises(TMTError, match = message): configs.grid_axes(grid, config)
 
 def test_override_parses_and_checks():
     changed = configs.override(DEFAULT_CONFIG, {('hparams', 'temp'): 1, ('custom', 'tmt0', 'spread'): 8})
     assert type(changed.hparams.temp) is float and changed.hparams.temp == 1.0
     assert changed.custom == (TMT0Config(spread = 8), )
 
-    with pytest.raises(ValidationError, match = "'config\\.core\\.dim' should be positive"):
+    with pytest.raises(TMTError, match = 'Expected positive number > 0 for config.core.dim'):
         configs.override(DEFAULT_CONFIG, {('core', 'dim'): 0})

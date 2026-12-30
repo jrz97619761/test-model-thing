@@ -5,13 +5,11 @@ import mlx.nn as nn
 import mlx.optimizers as opt
 import mlx.utils as util
 
-import tmt.model.blocks as blocks
-import tmt.model.tokenizers as tokenizers
+from tmt.model import blocks, tokenizers
 
-import tmt.util.validation as validation
-import tmt.util.configs as configs
+from tmt.util import validation, configs
 
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 class ModelInputs(NamedTuple):
     current: int
@@ -113,7 +111,7 @@ class Model(nn.Module):
         return [block.snapshot() for block in self.blocks]
 
     def restore(self, snapshot: list[blocks.Fields]):
-        validation.iterable_length(snapshot, self.blocks, 'model snapshot')
+        validation.iterable_length(snapshot, self.blocks, 'Model snapshot')
 
         for block, fields in zip(self.blocks, snapshot):
             block.validate(block.fields(), fields)
@@ -186,12 +184,15 @@ class Model(nn.Module):
             if encoder is not None:
                 validation.instance(encoder, blocks.EncoderGrad, 'encoder gradient')
                 ids, rows = encoder
-                weight = grads['encoder']['embed']['weight']
+                weight: mx.array = grads['encoder']['embed']['weight']
 
                 validation.array(ids)
                 validation.array(rows)
-                validation.require(ids.ndim == 1 and ids.dtype == mx.int32, 'sparse encoder gradient ids should be a 1D int32 array')
-                validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'sparse encoder gradient rows')
+                validation.expectall([
+                    lambda: validation.bounded(ids.ndim, 'eq', 1, 'Sparse encoder gradient ID ndim'),
+                    lambda: validation.equality(ids.dtype, mx.int32, 'Sparse encoder gradient ID dtype')
+                ])
+                validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'Sparse encoder gradient rows')
 
                 grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
 

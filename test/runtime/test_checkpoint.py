@@ -1,3 +1,4 @@
+from __future__ import annotations
 import pytest
 
 from pathlib import Path
@@ -5,7 +6,8 @@ import json
 
 from tmt.runtime.checkpoint import load_config, validate_config
 from tmt.util.configs import DEFAULT_CONFIG, Opt, TMT0Config
-from tmt.util.validation import ValidationError
+from tmt.util.base.errors import TMTError
+from tmt.util.base.types import tuplify
 
 def write_config(path: Path, data) -> Path:
     path.write_text(data if isinstance(data, str) else json.dumps(data))
@@ -16,20 +18,20 @@ def test_config_save_load(tmp_path):
     assert load_config(path) == DEFAULT_CONFIG
 
 @pytest.mark.parametrize(('contents', 'message'), [
-    ('{', 'invalid json in path'),
-    ('[]', 'config should be of type dict'),
-    ('{"core": {}}', "'config' has missing keys.*hparams"),
-    ({'core': {}}, "'config\\.core' has missing keys"),
-    ({'hparams': {'opt': {}}}, "'config\\.hparams' has missing keys.*temp"),
-    ({'core': []}, 'config\\.core should be of type dict'),
-    ({'custom': [1]}, 'config\\.custom\\[0\\] should be of type dict'),
-    ({'custom': 'tmt0'}, 'config\\.custom should be of type list'),
-    ({'custom': None}, 'config\\.custom should be of type list'),
-    ({'custom': [{'type': 'tmt0'}]}, "'config\\.custom\\[0\\]' has missing keys: 'data'"),
-    ({'custom': [{'type': 'other', 'data': {}}]}, "'other' is not a known custom format"),
+    ('{', 'invalid JSON data'),
+    ('[]', 'Expected type dict for config'),
+    ('{"core": {}}', "having missing keys 'hparams'"),
+    ({'core': {}}, "having missing keys"),
+    ({'hparams': {'opt': {}}}, "having missing keys 'temp'"),
+    ({'core': []}, 'Expected type dict for config.core'),
+    ({'custom': [1]}, 'Expected type dict for config'),
+    ({'custom': 'tmt0'}, 'Expected type list for config.custom'),
+    ({'custom': None}, 'Expected type list for config.custom'),
+    ({'custom': [{'type': 'tmt0'}]}, 'Expected all keys in \'data\', \'type\' for config.custom\\[0\\]'),
+    ({'custom': [{'type': 'other', 'data': {}}]}, '\'other\' is not a known custom format'),
     ({'custom': [{'type': 'tmt0', 'data': {'spread': 4}}] * 2}, 'should hold each type at most once'),
-    ({'custom': []}, "block 'tmt0' needs a config\\.custom entry of type 'tmt0'"),
-    ({'custon': {'probe': 1}}, "'config' has extra keys: 'custon'"),
+    ({'custom': []}, 'block \'tmt0\' needs a config\\.custom entry of type \'tmt0\''),
+    ({'custon': {'probe': 1}}, "having extra keys 'custon'"),
 ], ids = [
     'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping',
     'custom-entry', 'custom-string', 'custom-null', 'custom-no-data', 'custom-unknown', 'custom-duplicate',
@@ -39,48 +41,48 @@ def test_config_reject_invalid(tmp_path, contents, message):
     if isinstance(contents, dict): contents = {**DEFAULT_CONFIG.dump(), **contents}
     path = write_config(tmp_path / 'model.json', contents)
 
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         load_config(path)
 
 @pytest.mark.parametrize(('layers', 'block', 'message'), [
     (3, ('tmt0', 'tmt0'), 'config\\.core\\.layers \\(3\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
     (16, (), 'config\\.modules\\.block should name at least one block'),
-    (16, ['tmt0'], 'config\\.modules\\.block should be of type tuple'),
-    (0, ('tmt0', ), "'config\\.core\\.layers' should be positive"),
+    (16, ['tmt0'], 'Expected type tuple for config.modules.block'),
+    (0, ('tmt0', ), 'Expected positive number > 0 for config.core.layers'),
 ], ids = ['remainder', 'empty', 'list', 'layers-zero'])
 def test_validate_config_rejects_code_built(layers, block, message):
     # replace skips parse, so validate_config must check the sections itself
     config = DEFAULT_CONFIG.replace('core', layers = layers).replace('modules', block = block)
-    with pytest.raises(ValidationError, match = message): validate_config(config)
+    with pytest.raises(TMTError, match = message): validate_config(config)
 
 @pytest.mark.parametrize(('section', 'key', 'value', 'message'), [
     ('core', 'dim', True, 'config\\.core\\.dim should be a number, not a boolean'),
-    ('core', 'layers', 1.5, 'config\\.core\\.layers should be of type int'),
-    ('tmt0', 'spread', '4', 'config\\.custom\\.tmt0\\.spread should be of type int'),
-    ('core', 'dim', 0, "'config\\.core\\.dim' should be positive"),
-    ('core', 'layers', -1, "'config\\.core\\.layers' should be positive"),
-    ('core', 'vocab', 0, "'config\\.core\\.vocab' should be positive"),
-    ('tmt0', 'spread', 0, "'config\\.custom\\.tmt0\\.spread' should be positive"),
+    ('core', 'layers', 1.5, 'Expected type int for config.core.layers'),
+    ('tmt0', 'spread', '4', 'Expected type int for config.custom.tmt0.spread'),
+    ('core', 'dim', 0, "Expected positive number > 0 for config.core.dim"),
+    ('core', 'layers', -1, "Expected positive number > 0 for config.core.layers"),
+    ('core', 'vocab', 0, "Expected positive number > 0 for config.core.vocab"),
+    ('tmt0', 'spread', 0, "Expected positive number > 0 for config.custom.tmt0.spread"),
     ('modules', 'block', ['tmt0', 'missing-block'], 'unknown key.*missing-block'),
     ('modules', 'loss', 'missing-loss', 'unknown key.*missing-loss'),
-    ('modules', 'block', 'tmt0', 'config\\.modules\\.block should be of type list'),
-    ('hparams', 'temp', True, 'config\\.hparams\\.temp should be a number, not a boolean'),
-    ('hparams', 'temp', '1', 'config\\.hparams\\.temp should be of type float'),
-    ('hparams', 'temp', -0.1, 'positive'),
-    ('hparams', 'temp', float('nan'), 'positive'),
-    ('hparams', 'temp', float('inf'), 'finite'),
-    ('hparams', 'temp', float('-inf'), 'positive'),
-    ('opt', 'lower', -1, 'positive'),
-    ('opt', 'upper', -1, 'positive'),
-    ('opt', 'rate', -0.1, 'positive'),
-    ('opt', 'rate', float('nan'), 'positive'),
-    ('opt', 'rate', float('inf'), 'finite'),
-    ('opt', 'rate', float('-inf'), 'positive'),
-    ('opt', 'lower', 120000, 'config\\.hparams\\.opt\\.upper should be above config\\.hparams\\.opt\\.lower'),
-    ('modules', 'extra', 1, "'config\\.modules' has extra keys: 'extra'"),
-    ('core', 'extra', 1, "'config\\.core' has extra keys: 'extra'"),
-    ('opt', 'extra', 1, "'config\\.hparams\\.opt' has extra keys: 'extra'"),
-    ('tmt0', 'dim', 4, "'config\\.custom\\.tmt0' has extra keys: 'dim'"),
+    ('modules', 'block', 'tmt0', 'Expected type list for config.modules.block, instead of type str'),
+    ('hparams', 'temp', True, 'config.hparams.temp should be a number, not a boolean'),
+    ('hparams', 'temp', '1', 'Expected type float for config.hparams.temp, instead of type str'),
+    ('hparams', 'temp', -0.1, 'Expected nonnegative number >= 0'),
+    ('hparams', 'temp', float('nan'), 'Expected nonnegative number >= 0'),
+    ('hparams', 'temp', float('inf'), 'Expected finite number'),
+    ('hparams', 'temp', float('-inf'), 'Expected nonnegative number >= 0'),
+    ('opt', 'lower', -1, 'Expected nonnegative number >= 0'),
+    ('opt', 'upper', -1, 'Expected nonnegative number >= 0'),
+    ('opt', 'rate', -0.1, 'Expected nonnegative number >= 0'),
+    ('opt', 'rate', float('nan'), 'Expected nonnegative number >= 0'),
+    ('opt', 'rate', float('inf'), 'Expected finite number'),
+    ('opt', 'rate', float('-inf'), 'Expected nonnegative number >= 0'),
+    ('opt', 'lower', 120000, 'config.hparams.opt.upper should be above config.hparams.opt.lower'),
+    ('modules', 'extra', 1, "for config.modules, instead of having extra keys 'extra'"),
+    ('core', 'extra', 1, "for config.core, instead of having extra keys 'extra'"),
+    ('opt', 'extra', 1, "for config.hparams.opt, instead of having extra keys 'extra'"),
+    ('tmt0', 'dim', 4, "for config.custom.tmt0, instead of having extra keys 'dim'"),
 ], ids = [
     'dim-bool', 'layers-float', 'spread-string', 'dim-zero', 'layers-negative', 'vocab-zero', 'spread-zero',
     'unknown-block', 'unknown-loss', 'block-type', 'temp-bool', 'temp-string', 'temp-negative', 'temp-nan',
@@ -97,7 +99,7 @@ def test_config_rejects_grouped_fields(tmp_path, section, key, value, message):
     sections[section][key] = value
     path = write_config(tmp_path / 'model.json', data)
 
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         load_config(path)
 
 def test_config_accepts_zero_rate_and_temperature(tmp_path):
@@ -123,14 +125,14 @@ def test_config_whole_number_float_settings_load_as_float(tmp_path, value):
     assert type(config.find(TMT0Config).spread) is int
 
 @pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11', True])
-def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch, forbid_call):
+def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch: pytest.MonkeyPatch, forbid_call):
     import random
     import mlx.core as mx
     from tmt.runtime.checkpoint import seed
 
     monkeypatch.setattr(random, 'seed', forbid_call)
     monkeypatch.setattr(mx.random, 'seed', forbid_call)
-    with pytest.raises(ValidationError, match = 'seed'):
+    with pytest.raises(TMTError, match = 'Seed'):
         seed(value)
 
 def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, assert_snapshots_match, monkeypatch):
@@ -180,11 +182,11 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, ass
     assert loaded.optimizer.opt.state['step'].item() == 3
 
 @pytest.fixture
-def saved_checkpoint(tmp_path, model_init):
+def saved_checkpoint(tmp_path, model_create):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
-    model = model_init()
+    model = model_create()
     path = tmp_path / 'model.safetensors'
     checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
     tensors = dict(mx.load(path))
@@ -192,15 +194,15 @@ def saved_checkpoint(tmp_path, model_init):
     return path, model, tensors, metadata
 
 @pytest.mark.parametrize(('payload', 'message'), [
-    (b'', 'truncated checkpoint header length'),
-    ((0).to_bytes(8, 'little'), 'invalid checkpoint header length'),
-    ((100).to_bytes(8, 'little') + b'{}', 'invalid checkpoint header length'),
-    ((1).to_bytes(8, 'little') + b'{', 'failed to decode checkpoint header'),
-    ((2).to_bytes(8, 'little') + b'[]', 'checkpoint header'),
-    ((2).to_bytes(8, 'little') + b'{}', 'checkpoint header object'),
-    ((7).to_bytes(8, 'little') + b'{"x":1}', 'checkpoint metadata'),
+    (b'', 'Checkpoint header length \\(truncated!\\)'),
+    ((0).to_bytes(8, 'little'), 'Checkpoint header length'),
+    ((100).to_bytes(8, 'little') + b'{}', 'Checkpoint header length'),
+    ((1).to_bytes(8, 'little') + b'{', 'Failed to decode checkpoint header'),
+    ((2).to_bytes(8, 'little') + b'[]', 'Checkpoint header'),
+    ((2).to_bytes(8, 'little') + b'{}', 'Checkpoint header object'),
+    ((7).to_bytes(8, 'little') + b'{"x":1}', 'Checkpoint metadata'),
 ], ids = ['empty', 'zero-length', 'truncated', 'json', 'list', 'empty-object', 'metadata'])
-def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch, forbid_call, payload, message):
+def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch: pytest.MonkeyPatch, forbid_call, payload, message):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
@@ -208,19 +210,19 @@ def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch, 
     path.write_bytes(payload)
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     monkeypatch.setattr(mx, 'load', forbid_call)
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         checkpoint.load(path)
 
 @pytest.mark.parametrize(('mutation', 'message'), [
-    ('no-tensors', 'no tensors'), ('bad-json', 'invalid json'),
-    ('version', 'checkpoint version is not 2\\.0'), ('version-int', 'checkpoint version should be of type str'),
-    ('model', 'checkpoint model config should be of type dict'), ('tokenizer', 'tokenizer metadata'),
-    ('merges', 'tokenizer merges'),
-    ('dim', 'checkpoint model config\\.core\\.dim should be a number, not a boolean'),
-    ('vocab', 'checkpoint model config is missing core\\.vocab'),
-    ('block', "unknown key 'unknown'.*'tmt0'"), ('loss', "unknown key 'unknown'.*'ceonly'"),
+    ('no-tensors', 'Checkpoint has no valid tensors'), ('bad-json', 'invalid JSON'),
+    ('version', 'for Checkpoint version, instead of unequal objects 1.0 != 2.0'), ('version-int', 'Expected type str for Checkpoint version'),
+    ('model', 'Expected type dict for Checkpoint model config'), ('tokenizer', 'Tokenizer metadata'),
+    ('merges', 'Tokenizer merges'),
+    ('dim', 'Checkpoint model config.core.dim should be a number, not a boolean'),
+    ('vocab', 'Expected non-nonetype object a for core.vocab \\(Checkpoint model config\\)'),
+    ('block', "Expected valid keys in 'tmt0'.*unknown key 'unknown'"), ('loss', "Expected valid keys in 'ceonly'.*unknown key 'unknown'"),
 ], ids = ['no-tensors', 'json', 'version', 'version-int', 'model', 'tokenizer', 'merges', 'dim', 'vocab', 'block', 'loss'])
-def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monkeypatch, forbid_call, mutation, message):
+def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, forbid_call, mutation, message):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
@@ -242,7 +244,7 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monke
     path.write_bytes(len(raw).to_bytes(8, 'little') + raw)
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     monkeypatch.setattr(mx, 'load', forbid_call)
-    with pytest.raises(ValidationError, match = message): checkpoint.load(path)
+    with pytest.raises(TMTError, match = message): checkpoint.load(path)
 
 def test_checkpoint_vocab_mismatch_precedes_read(saved_checkpoint, monkeypatch, forbid_call):
     import mlx.core as mx
@@ -254,38 +256,62 @@ def test_checkpoint_vocab_mismatch_precedes_read(saved_checkpoint, monkeypatch, 
     mx.save_safetensors(path, tensors, metadata = {'tmt': json.dumps(config)})
 
     monkeypatch.setattr(mx, 'load', forbid_call)
-    with pytest.raises(ValidationError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
+    with pytest.raises(TMTError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
         checkpoint.load(path)
 
-def test_checkpoint_save_rejects_other_config(tmp_path, model_init, model_settings):
+def test_checkpoint_save_rejects_other_config(tmp_path, model_create, model_settings):
     from tmt.runtime import checkpoint
 
-    model = model_init()
+    model = model_create()
     assert model.config == model_settings.replace('core', vocab = 257)
 
     path = tmp_path / 'model.safetensors'
-    with pytest.raises(ValidationError, match = "saved config does not match the model's config"):
+    with pytest.raises(TMTError, match = "saved config does not match the model's config"):
+        checkpoint.save(path, model, model_settings, None)
+    assert not path.exists()
+
+def test_checkpoint_vocab_mismatch_precedes_read(saved_checkpoint, monkeypatch, forbid_call):
+    import mlx.core as mx
+    from tmt.runtime import checkpoint
+
+    path, _, tensors, metadata = saved_checkpoint
+    config = json.loads(metadata['tmt'])
+    config['model']['core']['vocab'] = 258  # one merge's worth, but the checkpoint holds none
+    mx.save_safetensors(path, tensors, metadata = {'tmt': json.dumps(config)})
+
+    monkeypatch.setattr(mx, 'load', forbid_call)
+    with pytest.raises(TMTError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
+        checkpoint.load(path)
+
+def test_checkpoint_save_rejects_other_config(tmp_path, model_create, model_settings):
+    from tmt.runtime import checkpoint
+
+    model = model_create()
+    assert model.config == model_settings.replace('core', vocab = 257)
+
+    path = tmp_path / 'model.safetensors'
+    with pytest.raises(TMTError, match = "saved config does not match the model's config"):
         checkpoint.save(path, model, model_settings, None)
     assert not path.exists()
 
 @pytest.mark.parametrize(('fault', 'message'), [
-    ('missing', 'missing keys.*decoder.decode.weight'),
-    ('extra', 'extra keys.*m.unexpected'),
-    ('shape', 'decoder.decode.weight.*non-matching shape and/or dtype'),
-    ('dtype', 'decoder.decode.weight.*non-matching shape and/or dtype'),
-    ('optimizer-dtype', 'o.decoder.decode.weight.m.*non-matching shape and/or dtype'),
+    ('missing', '(?s)missing keys.*decoder.decode.weight'),
+    ('extra', '(?s)extra keys.*m.unexpected'),
+    ('shape', '(?s)decoder.decode.weight.*Expected matching array shape/dtype'),
+    ('dtype', '(?s)decoder.decode.weight.*Expected matching array shape/dtype'),
+    ('optimizer-dtype', '(?s)o.decoder.decode.weight.m.*Expected matching array shape/dtype'),
     ('truncated', 'invalid checkpoint'),
-    ('trace-rank', 'embedids.*non-matching shape and/or dtype'),
-    ('trace-shape', 'embedrows.*non-matching shape and/or dtype'),
-    ('trace-dtype', 'embedids.*non-matching shape and/or dtype'),
-    ('trace-length', 'ids and rows differ in length'),
-    ('trace-duplicate', 'ids are not unique'),
-    ('trace-range', 'id outside vocabulary'),
+    ('trace-rank', '(?s)embedids.*Expected matching array shape/dtype'),
+    ('trace-shape', '(?s)embedrows.*Expected matching array shape/dtype'),
+    ('trace-dtype', '(?s)embedids.*Expected matching array shape/dtype'),
+    ('trace-length', 'Expected equal objects a == b for TMT0 embedding trace IDs and rows'),
+    ('trace-duplicate', 'Expected matching length 1 for Unique TMT0 embedding trace IDs'),
+    ('trace-range', 'Expected number within bounds.*instead of invalid number'),
 ], ids = [
     'missing', 'extra', 'shape', 'dtype', 'optimizer-dtype', 'truncated',
     'trace-rank', 'trace-shape', 'trace-dtype', 'trace-length', 'trace-duplicate', 'trace-range',
 ])
-def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch, fault, message):
+def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, fault, message):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
@@ -314,7 +340,7 @@ def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch, fault, message):
     if fault not in trace_values:
         def reject_update(*args, **kwargs): pytest.fail('installed invalid tensors')
         monkeypatch.setattr(checkpoint.model.Model, 'update', reject_update)
-    with pytest.raises(ValidationError, match = message): checkpoint.load(path)
+    with pytest.raises(TMTError, match = message): checkpoint.load(path)
 
 @pytest.mark.parametrize(('exists', 'failure'), [
     (False, 'write'), (True, 'write'),
@@ -326,7 +352,7 @@ def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch, fault, message):
     'write-new', 'write-existing', 'interrupt-new', 'interrupt-existing',
     'fsync-new', 'fsync-existing', 'replace-new', 'replace-existing', 'chmod-existing'
 ])
-def test_checkpoint_atomic_failure(saved_checkpoint, monkeypatch, exists, failure):
+def test_checkpoint_atomic_failure(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, exists, failure):
     import stat
     import mlx.core as mx
     from tmt.runtime import checkpoint
@@ -378,7 +404,7 @@ def test_checkpoint_replaces_file(saved_checkpoint, model_snapshot, mode):
     assert list(path.parent.iterdir()) == [path]
 
 @pytest.mark.parametrize('failure', [None, 'constructor', 'read', 'validation', 'interrupt'])
-def test_checkpoint_load_rng(saved_checkpoint, monkeypatch, failure):
+def test_checkpoint_load_rng(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, failure):
     import random
     import mlx.core as mx
     from tmt.runtime import checkpoint
@@ -410,7 +436,7 @@ def test_checkpoint_load_rng(saved_checkpoint, monkeypatch, failure):
     mx.random.state[0][...] = mlx_state
     if failure is None: checkpoint.load(path)
     else:
-        with pytest.raises(KeyboardInterrupt if failure == 'interrupt' else (ValueError if failure == 'constructor' else ValidationError)): checkpoint.load(path)
+        with pytest.raises(KeyboardInterrupt if failure == 'interrupt' else (ValueError if failure == 'constructor' else TMTError)): checkpoint.load(path)
     assert random.getstate() == python_state
     assert mx.array_equal(mx.random.state[0], mlx_state).item()
     assert random.random() == expected_python

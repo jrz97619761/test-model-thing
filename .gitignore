@@ -25,6 +25,9 @@ __pycache__/
 runs/
 data/
 
+# workspace folders
+
+wksp/
 wkspc/
 workspace/
 worksp/

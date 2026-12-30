@@ -8,7 +8,7 @@ import mlx.utils as util
 from tmt.model.blocks import BLOCKS, LOSSES, Entry, Block, Loss, CEOnlyLoss, TMT0Block, FieldNames, Fields, FwdOutput, BwdInput, GradTree, BwdOutput, EncoderGrad
 from tmt.model.model import Model
 from tmt.runtime.checkpoint import validate_config
-from tmt.util.validation import ValidationError
+from tmt.util.base.errors import TMTError
 from tmt.util.configs import VERSION, Config, Core, Hparams, Modules, TMT0Config
 
 from typing import Any
@@ -61,14 +61,14 @@ class NoWeights(Block):
         return FwdOutput(inputs['x'] + mx.tanh(inputs['enc']), {}, {})
 
 @pytest.fixture
-def block_init(monkeypatch, model_init):
+def block_init(monkeypatch: pytest.MonkeyPatch, model_create):
     monkeypatch.setitem(BLOCKS, 'matrixcache', Entry(MatrixCache, ''))
     monkeypatch.setitem(BLOCKS, 'noweights', Entry(NoWeights, ''))
 
     # block is one block name, or a list for a pattern
     def create(block, **overrides):
         pattern = block if isinstance(block, list) else [block]
-        return model_init({'modules.block': pattern, 'core.layers': 2, **overrides})
+        return model_create({'modules.block': pattern, 'core.layers': 2, **overrides})
 
     return create
 
@@ -99,7 +99,7 @@ def test_block_custom_config():
     assert Block(BLOCK_CONFIG).custom is None
     assert TMT0Block(BLOCK_CONFIG).custom == TMT0Config(spread = 4)
 
-    with pytest.raises(ValidationError, match = "block needs a config\\.custom entry of type 'tmt0'"):
+    with pytest.raises(TMTError, match = "block needs a config\\.custom entry of type 'tmt0'"):
         TMT0Block(dataclasses.replace(BLOCK_CONFIG, custom = ()))
 
 @pytest.mark.parametrize('operation', ['commit', 'result', 'restore'])
@@ -108,7 +108,7 @@ def test_block_lazy_validation(operation):
     assert block.schema is None
 
     states = mx.zeros((2, ))
-    with pytest.raises(ValidationError, match = 'non-matching shape and/or dtype'):
+    with pytest.raises(TMTError, match = 'non-matching array shape/dtype'):
         match operation:
             case 'commit': block.commit({'states': states}, {})
             case 'result': block.validate_output(mx.zeros((4, )), mx.zeros((4, )), {'states': states})
@@ -122,7 +122,7 @@ def test_block_lazy_validation(operation):
     assert block.schema is not None
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache', 'noweights'])
-def test_block_training(block, monkeypatch, block_init, model_snapshot):
+def test_block_training(block, monkeypatch: pytest.MonkeyPatch, block_init, model_snapshot):
     model: Model = block_init(block)
     initial: dict[str, Any] = model_snapshot(model)
 
@@ -215,7 +215,7 @@ def test_block_step_reset(block, block_init, model_snapshot):
     assert mx.array_equal(first, again).item()
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache'])
-def test_block_eval_freeze(block, monkeypatch, block_init, model_snapshot):
+def test_block_eval_freeze(block, monkeypatch: pytest.MonkeyPatch, block_init, model_snapshot):
     from tmt.runtime.benchmark import bpb_score
 
     model: Model = block_init(block)
@@ -233,7 +233,7 @@ def test_block_eval_freeze(block, monkeypatch, block_init, model_snapshot):
     assert model_snapshot(model) == before
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache'])
-def test_block_restore_state_rng(block, monkeypatch, block_init, model_snapshot):
+def test_block_restore_state_rng(block, monkeypatch: pytest.MonkeyPatch, block_init, model_snapshot):
     from tmt.runtime.runtime import sample
 
     def next_global(): return mx.random.uniform(shape = (1, )).item()
@@ -355,11 +355,11 @@ def test_block_pattern(pattern, layers, expected, block_init, model_snapshot):
 class CustomLoss(CEOnlyLoss):
     customtype = TMT0Config
 
-def test_loss_custom_config(monkeypatch, model_init):
+def test_loss_custom_config(monkeypatch, model_create):
     monkeypatch.setitem(LOSSES, 'customloss', Entry(CustomLoss, ''))
 
     assert Loss(BLOCK_CONFIG).custom is None
-    assert model_init({'modules.loss': 'customloss'}).loss.custom == TMT0Config(spread = 4)
+    assert model_create({'modules.loss': 'customloss'}).loss.custom == TMT0Config(spread = 4)
 
 @pytest.mark.parametrize('check', [Model, validate_config], ids = ['model', 'checkpoint'])
 @pytest.mark.parametrize(('block', 'loss', 'message'), [
@@ -372,23 +372,23 @@ def test_custom_config_missing(monkeypatch, check, block, loss, message, model_s
 
     # noweights reads no custom entry, so only a later block or the loss can fail
     config = config_override(model_settings, {'modules.block': block, 'modules.loss': loss, 'core.layers': 2})
-    with pytest.raises(ValidationError, match = message): check(dataclasses.replace(config, custom = ()))
+    with pytest.raises(TMTError, match = message): check(dataclasses.replace(config, custom = ()))
 
 @pytest.mark.parametrize(('blocktype', 'message'), [
-    (Unfrozen, 'must be frozen'),
-    (Duplicate, 'duplicate block field')
+    (Unfrozen, 'Frozen block field name'),
+    (Duplicate, 'Unique block fields')
 ], ids = ['unfrozen', 'duplicate'])
-def test_block_invalid_def(monkeypatch, blocktype, message, model_init):
+def test_block_invalid_def(monkeypatch: pytest.MonkeyPatch, blocktype, message, model_create):
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(blocktype, ''))
 
-    with pytest.raises(ValidationError, match = message):
-        model_init({'modules.block': ['invalid']})
+    with pytest.raises(TMTError, match = message):
+        model_create({'modules.block': ['invalid']})
 
 @pytest.mark.parametrize(
     'fault', ['missing', 'shape', 'dtype', 'output'],
     ids = ['missing-state', 'wrong-state-shape', 'wrong-state-dtype', 'wrong-output-shape']
 )
-def test_block_invalid_fwd(monkeypatch, fault, model_init):
+def test_block_invalid_fwd(monkeypatch: pytest.MonkeyPatch, fault, model_create):
     class Invalid(MatrixCache):
         def __call__(self, inputs: Fields, probe: mx.array):
             output, state, saved = super().__call__(inputs, probe)
@@ -402,23 +402,23 @@ def test_block_invalid_fwd(monkeypatch, fault, model_init):
             return FwdOutput(output, state, saved)
 
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(Invalid, ''))
-    model: Model = model_init({'modules.block': ['invalid']})
+    model: Model = model_create({'modules.block': ['invalid']})
 
-    with pytest.raises(ValidationError, match = 'block'): model.step(mx.array(65), frozen = True)
+    with pytest.raises(TMTError, match = 'Block'): model.step(mx.array(65), frozen = True)
 
 @pytest.mark.parametrize(('fault', 'message'), [
     ('missing', 'adjusted gradient'),
     ('shape', 'adjusted gradient'),
     ('dtype', 'adjusted gradient'),
-    ('nonarray', 'array should be of type'),
-    ('encoder', 'sparse encoder gradient rows'),
-    ('encoder-type', 'encoder gradient should be of type'),
+    ('nonarray', 'Expected type'),
+    ('encoder', 'Sparse encoder gradient rows'),
+    ('encoder-type', 'Expected type'),
     ('trace', 'history')
 ], ids = [
     'missing-gradient', 'gradient-shape', 'gradient-dtype',
     'non-array-gradient', 'encoder-gradient', 'encoder-type', 'trace-shape'
 ])
-def test_block_invalid_bwd(monkeypatch, fault, message, forbid_call, model_init):
+def test_block_invalid_bwd(monkeypatch: pytest.MonkeyPatch, fault, message, forbid_call, model_create):
     class Invalid(MatrixCache):
         def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
             enc, traces = None, {}
@@ -435,18 +435,18 @@ def test_block_invalid_bwd(monkeypatch, fault, message, forbid_call, model_init)
             return BwdOutput(grads, traces, enc)
 
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(Invalid, ''))
-    model: Model = model_init({'modules.block': ['invalid'], 'core.layers': 2})
+    model: Model = model_create({'modules.block': ['invalid'], 'core.layers': 2})
     
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
-    with pytest.raises(ValidationError, match = message): model.train_step((65, 66, False))
+    with pytest.raises(TMTError, match = message): model.train_step((65, 66, False))
 
-def test_block_feature_shape(monkeypatch, block_init):
+def test_block_feature_shape(monkeypatch: pytest.MonkeyPatch, block_init):
     from tmt.runtime.benchmark import cola_rollout
 
     model: Model = block_init('matrixcache')
     monkeypatch.setattr(model.blocks[-1], 'features', lambda _: mx.zeros((4, 4)))
 
-    with pytest.raises(ValidationError, match = 'feature'): cola_rollout(model, b'ABC')
+    with pytest.raises(TMTError, match = 'CoLA features shape'): cola_rollout(model, b'ABC')
 
 def test_block_init_step_pure(block_init, model_snapshot):
     def shared(model: Model):
@@ -522,11 +522,11 @@ class DenseTMT0Block(Block):
         grads['decay'] = probegrad * decaytrace
         return BwdOutput(grads, {'decaytrace': decaytrace, 'embedtrace': embedtrace}, EncoderGrad(mx.arange(self.vocab, dtype = mx.int32), probegrad * decay_embedtrace))
 
-def test_tmt0_compact_matches_dense(monkeypatch, model_init):
+def test_tmt0_compact_matches_dense(monkeypatch: pytest.MonkeyPatch, model_create):
     monkeypatch.setitem(BLOCKS, 'tmt0dense', Entry(DenseTMT0Block, ''))
 
-    compact: Model = model_init({'modules.block': ['tmt0'], 'core.layers': 2})
-    dense: Model = model_init({'modules.block': ['tmt0dense'], 'core.layers': 2})
+    compact: Model = model_create({'modules.block': ['tmt0'], 'core.layers': 2})
+    dense: Model = model_create({'modules.block': ['tmt0dense'], 'core.layers': 2})
 
     def check():
         for tree in (lambda m: m.trainable_parameters(), lambda m: m.optimizer.opt.state):
@@ -577,11 +577,11 @@ def bptt_last_loss(model: Model, sequence: list[int]):
     return dict(util.tree_flatten(grads))
 
 @pytest.mark.parametrize('layers', [1, 3], ids = ['one', 'three'])
-def test_tmt0_traces_match_bptt(monkeypatch, model_init, layers):
+def test_tmt0_traces_match_bptt(monkeypatch: pytest.MonkeyPatch, model_create, layers):
     # With learning frozen (rate 0), the trace gradient TMT0 hands the optimizer must equal the
     # full-history BPTT gradient of the same loss. Run on CPU: this checks the maths, not a backend.
     with mx.stream(mx.cpu):
-        model: Model = model_init({
+        model: Model = model_create({
             'modules.block': ['tmt0'], 'modules.loss': 'tmt0', 'core.layers': layers,
             'hparams.opt.lower': 1, 'hparams.opt.upper': 2, 'hparams.opt.rate': 0.0
         })

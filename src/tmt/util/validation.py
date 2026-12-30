@@ -1,116 +1,163 @@
 from __future__ import annotations
 
+from typing import Any, Generator, Literal, TYPE_CHECKING, cast
+from collections.abc import Mapping, Iterable, Callable
+
 import math
-import operator
-from functools import reduce
-from typing import Any, Generator, Annotated, Union, TypeAliasType, NewType, TypeVar, get_origin, get_args, is_typeddict
-from types import UnionType, NoneType
-from collections.abc import Mapping, Iterable
-from os import PathLike
+
 from pathlib import Path
 from contextlib import contextmanager
 
-class ValidationError(Exception): pass
+from tmt.util.base import types, errors, texts
 
-# basic stuff
+if TYPE_CHECKING: import mlx.core as mx
 
-def require(cond: Any, msg: str) -> None:
-    if not cond: raise ValidationError(msg)
+# control flow
 
-def convert(tp) -> type | UnionType | tuple:
-    while isinstance(tp, (TypeAliasType, NewType)):
-        tp = tp.__value__ if isinstance(tp, TypeAliasType) else tp.__supertype__
-
-    if tp is Any: return object
-    if tp is None: return NoneType
-
-    if is_typeddict(tp): return dict
-
-    origin = get_origin(tp)
-
-    if origin is Annotated: return convert(get_args(tp)[0])
-
-    if origin is UnionType or origin is Union:
-        args = tuple(convert(arg) for arg in get_args(tp))
-        return reduce(operator.or_, args)
-
-    if origin is not None: return origin
-    return tp
-
-def format_type(tp) -> str:
-    return str(tp).replace('|', 'or').replace('<class \'', '').replace('\'>', '')
-
-def instance(obj: Any, tp: Any, name: str) -> None:
-    tp = convert(tp)
-    require(isinstance(obj, tp), f'{name} should be of type {format_type(tp)}')
+def require(cond: Any, msg: str, hint: str | None = None) -> None:
+    if not cond: raise errors.TMTError.error(msg, hint = hint)
 
 @contextmanager
-def trycatch(errors: type | tuple[type, ...], msg: str, trace: bool = False) -> Generator[None, None, None]:
+def trycatch(errs: type | tuple[type, ...], msg: str, trace: bool = False) -> Generator[None, None, None]:
     try: yield
 
-    except errors as e:
-        raise ValidationError(f'({format_type(type(e))}) {msg}') from (e if trace else None)
+    except errs as e:
+        raise errors.TMTError.error(texts.VAL_TRYCATCH(e, msg)) from (e if trace else None)
+    
+def expectall(fns: list[Callable[..., None]], msg: str = '', or_gate: bool = False, mute: bool = False, show_trace: bool = True) -> None:
+    '''When ```or_gate``` is false (default), expect all sub-conditions to be true (and gate). Otherwise expect any sub-condition to be true (or gate). Wrap all sub-validations with lambda.'''
+
+    caught = []
+    trace = []
+
+    for fn in fns:
+        try: fn()
+        except errors.TMTError as e:
+            caught.append(e.format_message())
+            if e.__cause__ is not None: trace.append(e.__cause__)
+
+    if or_gate: minerrs = len(fns)
+    else: minerrs = 1 # and gate
+
+    if len(caught) < minerrs: return
+    raise errors.TMTError.error(texts.VAL_EXPECTALL(caught, msg, or_gate, mute)) from ((ExceptionGroup('Nested traceback', trace) if len(trace) > 1 else trace[0]) if ((trace and not mute) and show_trace) else None)
+
+# basic comparisons
+
+def instance(obj: Any, tp: Any, name: str) -> None:
+    tp = types.convert(tp)
+    require(isinstance(obj, tp), texts.VAL_INSTANCE(name, types.convert(type(obj)), tp))
+
+def none(value: Any, name: str, invert: bool = False) -> None:
+    require((value is not None) if invert else (value is None), texts.VAL_NONE(name, value, invert))
+
+def equality(a: Any, b: Any, name: str, invert: bool = False) -> None:
+    if a is None: return none(b, name, invert)
+    if b is None: return none(a, name, invert)
+
+    require((a != b) if invert else (a == b), texts.VAL_EQUALITY(name, a, b, invert))
 
 # numbers
 
-def number(value: Any) -> None:
-    instance(value, int | float, 'number')
+def number(value: Any, name: str = 'Number', floats: bool = True) -> None:
+    tp = (int | float) if floats else (int)
 
-def positive(value: Any, name: str, strict = True) -> None:
-    number(value)
-    require(value > 0 if strict else value >= 0, f'number \'{name}\' should be positive')
+    require(not isinstance(value, bool), texts.VAL_INSTANCE(name, bool, tp))
+    instance(value, tp, name)
 
-def finite(value: Any, name: str) -> None:
-    number(value)
-    require(math.isfinite(value), f'number \'{name}\' should be finite')
+def finite(value: Any, name: str = 'Number') -> None:
+    number(value, name)
+    require(math.isfinite(value), texts.VAL_NUMBER_FINITE(name, value))
 
-def seed(value: Any, name: str = 'seed') -> None:
-    require(not isinstance(value, bool), f'\'{name}\' should be an integer, not a boolean')
-    instance(value, int, name)
-    require(0 <= value < 2 ** 64, f'number \'{name}\' should be between 0 and {2 ** 64 - 1} (aka 2 ** 64 - 1)')
+def bounded(
+    value: Any, mode: Literal['ge', 'le', 'gt', 'lt', 'eq', 'ne'], comp: Any,
+    name: str = 'Number', err: str | None = None
+) -> None:
+    number(value, name)
+    number(comp, 'Bound')
 
-# text
+    cond: bool
+    s: str
 
-def utf8(text: Any, name: str) -> bytes:
-    '''Encode text as UTF-8, rejecting strings that hold lone surrogates.'''
+    match mode:
+        case 'ge': cond, s = value >= comp, f'>= {comp}'
+        case 'le': cond, s = value <= comp, f'<= {comp}'
+        case 'gt': cond, s = value > comp, f'> {comp}'
+        case 'lt': cond, s = value < comp, f'< {comp}'
+        case 'eq': cond, s = value == comp, f'== {comp}'
+        case 'ne': cond, s = value != comp, f'!= {comp}'
+        case _: cond, s = False, 'Invalid'
 
-    instance(text, str, name)
-    with trycatch(UnicodeEncodeError, f'\'{name}\' is not valid UTF-8'): return text.encode('utf-8')
+    require(cond, err if err is not None else texts.VAL_NUMBER_BOUNDED(name, value, s))
+
+def positive(value: Any, name: str = 'Number', strict = True) -> None:
+    bounded(
+        value, 'gt' if strict else 'ge', 0,
+        name, texts.VAL_NUMBER_POSITIVE(name, value, strict)
+    )
+
+def seed(value: Any, name: str = 'Seed') -> None:
+    number(value, name, floats = False)
+    bounded(value, 'ge', 0, name, texts.VAL_NUMBER_SEED(name, value))
+    bounded(value, 'lt', 2 ** 64, name, texts.VAL_NUMBER_SEED(name, value))
 
 # lists and dicts
 
-def tuplify(obj: list[Any] | dict[str, Any] | Any) -> tuple[Any, ...] | dict[str, Any]:
-    if isinstance(obj, list):
-        convert = []
-        for item in obj: convert.append(tuplify(item))
-        return tuple(convert)
+def mapping(value: Any, name: str = 'Mapping') -> None:
+    instance(value, Mapping, name)
 
-    if isinstance(obj, dict):
-        convert = {}
-        for key, value in obj.items(): convert[key] = tuplify(value)
-        return convert
+def iterable(value: Any, name: str = 'Iterable') -> None:
+    instance(value, Iterable, name)
 
-    return obj
+def iterable_nonempty(value: Any, name: str = 'Iterable', invert: bool = False) -> None:
+    iterable(value)
+    require((not value) if invert else value, texts.VAL_ITER_NONEMPTY(name, invert))
 
-def format_iterable(iterable: Iterable[str]) -> str: return f'\'{'\', \''.join(iterable)}\''
-
-def mapping(value: Any) -> None:
-    instance(value, Mapping, 'mapping')
-
-def iterable(value: Any) -> None:
-    instance(value, Iterable, 'iterable')
-
-def iterable_length(actual: Any, expected: Any, name: str) -> None:
+def iterable_length(actual: Any, expected: Any, name: str = 'Iterable') -> None:
     iterable(actual)
     iterable(expected)
 
-    require(len(actual) == len(expected), f'iterable \'{name}\' has non-matching length')
+    require(len(actual) == len(expected), texts.VAL_ITER_LENGTH(name, len(actual), len(expected)))
 
-def key_exists(key: Any, map: Any) -> None:
+def iterable_elements(elements: Any, iter: Any, name: str = 'Element', exclude: bool = False) -> None:
+    iterable(elements)
+    expectall([
+        lambda e = element: require(
+            (e not in iter) if exclude else (e in iter),
+            texts.VAL_ITER_ELEMENT(name, e, elements if exclude else iter, exclude)
+        ) for element in elements
+    ])
+
+def set_comparison(
+    a: Any, mode: Literal['eq', 'ne', 'sub', 'psub', 'sup', 'psup', 'dj'], b: Any,
+    name: str = 'Set', err: str | None = None
+) -> None:
+    instance(a, set, name)
+    instance(b, set, name)
+
+    _a: set = a
+    _b: set = b
+
+    cond: bool
+    s: str
+
+    match mode:
+        case 'eq': cond, s = a == b, f'a == b'
+        case 'ne': cond, s = a != b, f'a != b'
+        case 'sub': cond, s = a <= b, f'a <= b'
+        case 'psub': cond, s = a < b, f'a < b'
+        case 'sup': cond, s = a >= b, f'a >= b'
+        case 'psup': cond, s = a > b, f'a > b'
+        case 'dj': cond, s = _a.isdisjoint(_b), f'a disjoint to b'
+        case _: cond, s = False, 'Invalid'
+
+    require(cond, err if err is not None else texts.VAL_SET_COMPARISON(name, a, b, s))
+
+def key_exists(key: Any, map: Any, name: str = 'Key') -> None:
     mapping(map)
-    instance(key, str, 'key')
+    instance(key, str, name)
 
-    require(key in map, f'unknown key \'{key}\', valid keys: {format_iterable(sorted(map))}')
+    require(key in map, texts.VAL_DICT_KEY(name, key, map))
 
 def key_difference(actual: Any, expected: Any, name: str, missing = True, extra = True, banned: Any = []) -> None:
     mapping(actual)
@@ -119,81 +166,122 @@ def key_difference(actual: Any, expected: Any, name: str, missing = True, extra 
 
     if missing:
         absent = sorted(set(expected) - set(actual))
-        require(not absent, f'mapping \'{name}\' has missing keys: {format_iterable(absent)}')
+        require(not absent, texts.VAL_DICT_DIFF_MISSING(name, absent, expected))
 
-    allowed = sorted(set(actual) - set(banned))
-    require(allowed == sorted(set(actual)), f'mapping \'{name}\' includes some of the following banned keys: {format_iterable(banned)}')
+    if banned:
+        allowed = sorted(set(actual) - set(banned))
+        require(allowed == sorted(set(actual)), texts.VAL_DICT_DIFF_BANNED(name, set(actual) - set(allowed), expected))
 
     if extra:
         unknown = sorted(set(actual) - set(expected))
-        require(not unknown, f'mapping \'{name}\' has extra keys: {format_iterable(unknown)}')
+        require(not unknown, texts.VAL_DICT_DIFF_EXTRA(name, unknown, expected))
 
-def keys(actual: Any, required: Any, optional: Any, name: str, banned: Any = []) -> None:
-    '''Require every required key, and allow only required and optional keys.'''
-
+def key_optional(actual: Any, required: Any, optional: Any, name: str, banned: Any = []) -> None:
     key_difference(actual, required, name, extra = False, banned = banned)
     key_difference(actual, [*required, *optional], name, missing = False)
 
 # mlx arrays
 
-def array(arr: Any) -> None:
+def array(arr: Any, name: str = 'Array') -> None:
     import mlx.core as mx
-    instance(arr, mx.array, 'array')
+    instance(arr, mx.array, name)
 
-def array_shape(arr: Any, shape: tuple[int | None, ...], dtype: Any, name: str) -> None:
+def array_shape(arr: Any, shape: types.ArrayShape, dtype: mx.Dtype, name: str = 'Array') -> None:
     array(arr)
-    require(
-        len(arr.shape) == len(shape)
-        and all(expected is None or actual == expected for actual, expected in zip(arr.shape, shape))
-        and arr.dtype == dtype,
-        f'array \'{name}\' has non-matching shape and/or dtype'
-    )
+    a: mx.array = arr
+
+    expectall([
+        lambda: iterable_length(a.shape, shape, name),
+        lambda: equality(a.dtype, dtype, f'{name} Dtype'),
+        lambda: expectall([
+            lambda: expectall([
+                lambda e = expected: none(e, f'{name} shape parameter'),
+                lambda a = actual, e = expected: equality(a, e, f'{name} shape parameter')
+            ], or_gate = True) for actual, expected in zip(a.shape, shape)
+        ])
+    ], msg = texts.VAL_ARR_SHAPE(name, a.shape, shape, a.dtype, dtype))
 
 def array_match(arr: Any, expected: Any, name: str) -> None:
     array(expected)
-    array_shape(arr, expected.shape, expected.dtype, name)
+    e: mx.array = expected
+    
+    array_shape(arr, e.shape, e.dtype, name)
 
 def arrays_match(actual: Any, expected: Any, name: str) -> None:
     mapping(actual)
     mapping(expected)
 
     key_difference(actual, expected, name)
-    for key in expected: array_match(actual[key], expected[key], f'{name}: {key}')
+    expectall([
+        lambda k = key: array_match(actual[k], expected[k], f'{name} (\'{k}\')')
+        for key in expected
+    ])
 
-# files
+# strings
 
-type FilePath = str | PathLike[str]
+def string(value: Any, name: str = 'String') -> None:
+    instance(value, str, name)
 
-def file_name(file: Any) -> None:
-    instance(file, str, 'file name')
-    require(
-        file and file not in ('.', '..')
-        and not any(char in file for char in ('/', '\\', '\0')),
-        f'\'{file}\' is not a valid file or folder name'
-    )
+def string_filename(filename: Any, name: str = 'Filename') -> None:
+    string(filename, name)
+    expectall([
+        lambda: iterable_nonempty(filename, name),
+        lambda: iterable_elements((filename, ), ('.', '..'), name, exclude = True),
+        lambda: iterable_elements(('/', '\\', '\0'), filename, f'{name} Character', exclude = True)
+    ], msg = texts.VAL_STR_FILENAME(filename))
 
-def file_parent(path: Any) -> None:
-    instance(path, FilePath, 'file path')
+def string_publicvar(value: Any, name: str = 'Name') -> None:
+    string(value, name)
+    val: str = value
 
-    parent = Path(path).parent
-    require(parent.is_dir(), f'parent folder \'{parent}\' of file does not exist')
+    require(not val.startswith('_'), texts.VAL_STR_PUBLICVAR(value, name))
 
-def file_output(output: Any, source: Any) -> None:
-    '''Require an output path whose folder exists and that isn't the source file, which writing would replace.'''
+# paths
 
-    file_parent(output)
+def path(value: Any, name: str = 'Path') -> None:
+    instance(value, types.FilePath, name)
 
-    output = Path(output)
-    require(not (output.exists() and output.samefile(source)), f'output {str(output)!r} is the checkpoint')
+def path_notexists(p: Any) -> None:
+    path(p)
+    require(not Path(p).exists(), texts.VAL_PATH_NOTEXISTS(p))
+
+def path_exists(p: Any) -> None:
+    path(p)
+    require(Path(p).exists(), texts.VAL_PATH_EXISTS(p))
+
+def path_file(p: Any) -> None:
+    path_exists(p)
+    require(Path(p).is_file(), texts.VAL_PATH_NOTFILE(p))
+
+def path_dir(p: Any) -> None:
+    path_exists(p)
+    require(Path(p).is_dir(), texts.VAL_PATH_NOTDIR(p))
+
+def path_nonempty(p: Any) -> None:
+    path_dir(p)
+    require(any(Path(p).iterdir()), texts.VAL_PATH_NONEMPTY(p))
+
+def path_empty(p: Any) -> None:
+    path_dir(p)
+    require(not any(Path(p).iterdir()), texts.VAL_PATH_EMPTY(p))
+
+def path_parent(p: Any) -> None:
+    path(p)
+    require(Path(p).parent.is_dir(), texts.VAL_PATH_PARENT(p))
+
+def path_output(out: Any, src: Any) -> None:
+    path_parent(out)
+    path(src)
+    
+    output = Path(out)
+    require(not (output.exists() and output.samefile(src)), texts.VAL_PATH_OUTPUT(str(out)))
 
 def globs(**patterns: str) -> None:
-    '''Require each data glob to match a non-empty file. A recursive glob also matches its folders, which hold no data.'''
-
     import glob
     import os.path
 
     for role, pattern in patterns.items():
         matched = [path for path in glob.iglob(pattern, recursive = True) if os.path.isfile(path)]
 
-        require(matched, f'no files matched {role} glob {pattern!r}')
-        require(any(os.path.getsize(path) for path in matched), f'{role} glob {pattern!r} matched only empty files')
+        require(matched, texts.VAL_GLOB_NONE(role, pattern))
+        require(any(os.path.getsize(path) for path in matched), texts.VAL_GLOB_EMPTY(role, pattern))

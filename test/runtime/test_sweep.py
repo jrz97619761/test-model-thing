@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from tmt.runtime import checkpoint, runtime
-from tmt.util.validation import ValidationError
-import tmt.util.configs as configs
+from tmt.util.base.errors import TMTError
+from tmt.util import configs
 
 def setup_sweep(tmp_path, model_settings, grid):
     config = tmp_path / 'model.json'
@@ -26,18 +26,18 @@ def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
                          name, seed, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4)
 
 @pytest.mark.parametrize(('grid', 'message'), [
-    ([], 'sweep grid should be of type dict'),
-    ({'seed': []}, "axis 'seed' must be nonempty"),
-    ({'seed': [-1]}, 'sweep grid seed'),
-    ({'seed': [2 ** 64]}, 'sweep grid seed'),
-    ({'seed': [True]}, "'sweep grid seed' should be an integer, not a boolean"),
-    ({'tokenizer': [None]}, "sweep grid key 'tokenizer' is not a model setting"),
-    ({'core': {'dim': [0]}}, "'config\\.core\\.dim' should be positive"),
+    ([], 'Expected type dict for sweep grid'),
+    ({'seed': []}, "sweep grid axis 'seed' must be nonempty"),
+    ({'seed': [-1]}, 'Sweep grid seed'),
+    ({'seed': [2 ** 64]}, 'Sweep grid seed'),
+    ({'seed': [True]}, "Expected type int for Sweep grid seed, instead of type bool"),
+    ({'tokenizer': [None]}, 'sweep grid key \'tokenizer\' is not a model setting'),
+    ({'core': {'dim': [0]}}, "Expected positive number > 0 for config.core.dim"),
     ({'modules': {'block': [['missing']]}}, "unknown key 'missing'"),
     ({'modules': {'block': ['tmt0']}}, "axis 'modules\\.block' should hold lists, one per candidate"),
     ({'modules': {'block': [['tmt0', 'tmt0']]}}, 'config\\.core\\.layers \\(1\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
-    ({'core': {'dim': 4}}, "axis 'core\\.dim' should be of type list"),
-    ({'core': [4]}, "section 'core' should be of type dict"),
+    ({'core': {'dim': 4}}, "Expected type list for sweep grid axis 'core.dim'"),
+    ({'core': [4]}, "Expected type dict for sweep grid section 'core'"),
     ({'core': {'layer': [1]}}, "sweep grid key 'core\\.layer' is not a model setting"),
     ({'dim': [4]}, "sweep grid key 'dim' is not a model setting"),
     ({'custom': [{'type': 'tmt0', 'data': {'spred': [1]}}]}, "sweep grid key 'custom\\.tmt0\\.spred' is not a model setting"),
@@ -50,22 +50,22 @@ def run_sweep(paths, grid, config, output, seed = 11, name = 'run'):
 def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid, message):
     paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         run_sweep(paths, grid_path, config, tmp_path / 'out')
     assert not (tmp_path / 'out').exists()
 
 @pytest.mark.parametrize('name', ['', '.', '..', '../esc', 'a/b', 'a\\b'],
                          ids = ['empty', 'dot', 'dot-dot', 'parent', 'slash', 'backslash'])
-def test_sweep_invalid_name_precedes_file_access(tmp_path, monkeypatch, forbid_call, name):
+def test_sweep_invalid_name_precedes_file_access(tmp_path, monkeypatch: pytest.MonkeyPatch, forbid_call, name):
     monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
-    with pytest.raises(ValidationError, match = 'not a valid file or folder name'):
+    with pytest.raises(TMTError, match = 'Received invalid filename:'):
         run_sweep(['missing'] * 3, 'missing', 'missing', tmp_path / 'sweeps' / 'out', name = name)
     assert not any(tmp_path.iterdir())
 
 @pytest.mark.parametrize('seed', [-1, 2 ** 64])
-def test_sweep_invalid_seed_precedes_file_access(tmp_path, monkeypatch, forbid_call, seed):
+def test_sweep_invalid_seed_precedes_file_access(tmp_path, monkeypatch: pytest.MonkeyPatch, forbid_call, seed):
     monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
-    with pytest.raises(ValidationError):
+    with pytest.raises(TMTError):
         run_sweep(['missing'] * 3, 'missing', 'missing', tmp_path / 'out', seed)
     assert not (tmp_path / 'out').exists()
 
@@ -73,7 +73,7 @@ def test_sweep_invalid_seed_precedes_file_access(tmp_path, monkeypatch, forbid_c
 def test_sweep_missing_held_out_data_precedes_output(tmp_path, model_settings, index):
     paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11]})
     paths[index] = tmp_path / 'missing'
-    with pytest.raises(ValidationError):
+    with pytest.raises(TMTError):
         run_sweep(paths, grid, config, tmp_path / 'out')
     assert not (tmp_path / 'out').exists()
 
@@ -153,10 +153,10 @@ def test_validate_grid_checks_bound_pairs(model_settings, opt, valid):
     grid = {'hparams': {'opt': opt}}
     if valid: runtime.validate_grid(grid, model_settings)
     else:
-        with pytest.raises(ValidationError, match = 'upper should be above'): runtime.validate_grid(grid, model_settings)
+        with pytest.raises(TMTError, match = 'upper should be above'): runtime.validate_grid(grid, model_settings)
 
 @pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
-def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch, error, status):
+def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch: pytest.MonkeyPatch, error, status):
     paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11, 22]})
     output = tmp_path / 'out'
     calls = []
@@ -175,6 +175,6 @@ def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeyp
     rows = (output / 'results.jsonl').read_bytes()
     assert len(rows.splitlines()) == 1
     assert json.loads(rows)['training']['seed'] == 11
-    with pytest.raises(ValidationError, match = 'not empty'):
+    with pytest.raises(TMTError, match = 'Received nonempty directory:'):
         run_sweep(paths, grid, config, output)
     assert (output / 'results.jsonl').read_bytes() == rows

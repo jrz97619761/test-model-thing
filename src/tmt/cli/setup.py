@@ -1,3 +1,4 @@
+from __future__ import annotations
 from pathlib import Path
 
 import functools
@@ -9,11 +10,11 @@ from rich.console import Console
 from rich.markup import escape
 from rich.status import Status
 
-import tmt.util.validation as validation
-import tmt.util.files as files
-import tmt.util.configs as configs
+from tmt.util import validation, files, configs
 
-CONSOLE = Console(stderr = True)
+@functools.cache
+def console() -> Console:
+    return Console(stderr = True)
 
 CONTEXT_SETTINGS = dict(help_option_names = ['-h', '--help'], show_default = True)
 
@@ -71,43 +72,6 @@ def tmt():
     The current model config version is 2.
     '''
     pass
-
-# exception handling
-
-class Interrupted(BaseException):
-    '''Carries a KeyboardInterrupt past click, which would turn it into "Aborted!" and exit 1.'''
-
-invoke = tmt.invoke
-
-@functools.wraps(invoke)
-def invoke_wrapper(ctx):
-    from tmt.util.validation import ValidationError
-
-    try: return invoke(ctx)
-    except click.ClickException: raise
-    except BrokenPipeError: raise  # click exits quietly when stdout's reader is gone
-    except (ValidationError, OSError) as err: raise click.ClickException(str(err)) from err
-    except KeyboardInterrupt as err: raise Interrupted() from err
-
-tmt.invoke = invoke_wrapper
-
-def wrap_interrupt(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        try: fn(*args, **kwargs)
-
-        except KeyboardInterrupt:
-            import sys
-            previous_hook = sys.excepthook
-
-            def interrupted(kind, value, traceback) -> None:
-                if issubclass(kind, KeyboardInterrupt): print('tmt: interrupted', file = sys.stderr)
-                else: previous_hook(kind, value, traceback)
-
-            sys.excepthook = interrupted
-            raise
-
-    return wrapper
 
 # shortcuts
 
@@ -171,11 +135,9 @@ def opt_data(*roles: str):
 
     return decorate
 
-# option checks
+# command validation
 
 def check_training(seed: int, intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int) -> None:
-    '''Check the training options under their CLI names, before any model or folder exists.'''
-
     validation.seed(seed)
     validation.positive(steps, '--steps')
     validation.positive(length, '--length')
@@ -183,8 +145,10 @@ def check_training(seed: int, intervals: configs.Intervals, sample: configs.Samp
     for part, value in zip(('LOG', 'SAVE', 'EVAL', 'SAMPLE'), intervals): validation.positive(value, f'--intervals {part}')
 
     prompt, sample_seed, sample_length = sample
-    validation.require(prompt, '\'--sample PROMPT\' cannot be empty')
-    validation.utf8(prompt, '--sample PROMPT')
+
+    validation.iterable_nonempty(prompt, '--sample PROMPT')
+    files.encode_text(prompt, '--sample PROMPT')
+
     validation.seed(sample_seed, '--sample SEED')
     validation.positive(sample_length, '--sample LENGTH')
 
@@ -195,13 +159,18 @@ def check_eval(length: int, window: tuple[int, ...]) -> None:
 def check_bench(seed: int, epochs: int, split: float) -> None:
     validation.seed(seed)
     validation.positive(epochs, '--epochs')
-    validation.require(0 <= split <= 1, '\'--split\' must be between 0 and 1')
+
+    validation.finite(split, '--split')
+    validation.bounded(split, 'ge', 0, '--split')
+    validation.bounded(split, 'le', 1, '--split')
 
 def check_generate(prompt: str, seed: int, length: int, temp: float) -> None:
     validation.seed(seed)
-    validation.require(prompt, '\'PROMPT\' cannot be empty')
-    validation.utf8(prompt, 'PROMPT')
-    validation.require(length >= 0, '\'--length\' cannot be negative')
+
+    validation.iterable_nonempty(prompt, 'PROMPT')
+    files.encode_text(prompt, 'PROMPT')
+
+    validation.positive(length, '--length', strict = False)
     validation.finite(temp, '--temp')
 
 # cli handling
@@ -214,21 +183,61 @@ def pause_status(status: Status) -> Generator[None, None, None]:
     finally: status.start()
 
 def can_write(path: Path, status: Status) -> bool:
-    '''Ask before replacing an existing path, with the status spinner paused for the prompt.'''
-
     if not path.exists(): return True
-
     from rich.prompt import Confirm
 
     prompt = f'{'Wipe directory' if path.is_dir() else 'Overwrite file'} [bold]{escape(str(path))}[/bold]?'
-    with pause_status(status): return Confirm.ask(prompt, console = CONSOLE, default = False)
+    with pause_status(status): return Confirm.ask(prompt, console = console(), default = False)
 
 def wipe(folder: Path, status: Status) -> None:
-    '''Ask before deleting the files in a folder. A symlinked folder points outside the workspace, so it is left as is.'''
-
-    if folder.is_symlink(): CONSOLE.print(f'[yellow]Symlink {escape(str(folder))} detected, leaving as is.[/yellow]', soft_wrap = True)
+    if folder.is_symlink(): console().print(f'[yellow]Symlink {escape(str(folder))} detected, leaving as is.[/yellow]', soft_wrap = True)
     elif can_write(folder, status): files.wipe(folder)
 
-def print_done(message: str, path: Path) -> None:
-    # a path can hold text that reads as markup, like "[draft]"; soft wrap keeps it on one line in logs
-    CONSOLE.print(f'[green]{message} Path: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)
+def done(message: str, path: Path) -> None:
+    console().print(f'[green]{message}\nPath: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)
+
+# tmt
+
+CLICK_HINT = 'Use --help for more information'
+
+INTERRUPTS = (click.exceptions.Abort, KeyboardInterrupt)
+
+def wrap(fn):
+    from tmt.util.base import errors
+    import sys
+    
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            result = fn(*args, **kwargs)
+            if isinstance(result, int): sys.exit(result)
+
+        except errors.TMTError as e: e.throw()
+
+        except BrokenPipeError: raise
+
+        except click.FileError as e:
+            errors.TMTError.warn(str(e), title = 'Failed to import file!', hint = CLICK_HINT, code = e.exit_code).throw()
+
+        except click.UsageError as e:
+            errors.TMTError.warn(str(e), title = 'Failed to parse command!', hint = CLICK_HINT, code = e.exit_code).throw()
+
+        except click.ClickException as e:
+            errors.TMTError.error(str(e), title = 'Error!', hint = CLICK_HINT, code = e.exit_code).throw()
+
+        except OSError as e:
+            errors.TMTError.error(str(e), title = 'OS Error!', code = 1).throw()
+
+        except INTERRUPTS:
+            excepthook = sys.excepthook
+
+            def interrupted(kind, value, traceback) -> None:
+                if issubclass(kind, INTERRUPTS): click.echo('TMT interrupted.\n', err = True)
+                else: excepthook(kind, value, traceback)
+
+            sys.excepthook = interrupted
+            raise KeyboardInterrupt from None
+
+    return wrapper
+
+tmt.main = wrap(tmt.main)

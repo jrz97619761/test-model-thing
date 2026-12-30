@@ -1,40 +1,86 @@
-import tmt.util.validation as validation
+from __future__ import annotations
+from tmt.util import validation
 
 import json
-from typing import Any, Literal
+import os
+import stat
+import tempfile
+from contextlib import contextmanager
+from typing import Any, Generator, Literal
 from pathlib import Path
+
+from tmt.util.base import texts, types
+
+# complete file writes
+
+@contextmanager
+def atomic_output(
+    path: types.FilePath, *, exclusive: bool = False, mode: int = 0o666, suffix: str = ''
+) -> Generator[Path, None, None]:
+    '''Write a complete file, then publish it after the caller closes its writer.'''
+    ### atomic output contributed by chiragroy2007 ###
+
+    path = Path(path)
+    if not exclusive and path.is_symlink():
+        path = path.resolve()
+
+    # A private directory lets the staging file use normal umask-filtered permissions.
+    with tempfile.TemporaryDirectory(dir = path.parent, prefix = '.tmt-') as directory:
+        temp = Path(directory) / f'output{suffix}'
+        temp.touch(mode = mode, exist_ok = False)
+        yield temp
+
+        with temp.open('r+b') as file:
+            if not exclusive:
+                try: existing_mode = stat.S_IMODE(path.stat().st_mode)
+                except FileNotFoundError: pass
+                else: temp.chmod(existing_mode)
+
+            os.fsync(file.fileno())
+
+        if exclusive:
+            # Creating the destination link fails atomically if any entry already exists.
+            os.link(temp, path)
+        else: temp.replace(path)
+
+def write_bytes(path: types.FilePath, data: bytes) -> int:
+    with atomic_output(path) as temp:
+        size = temp.write_bytes(data)
+    return size
 
 # text
 
-def read_text(path: validation.FilePath) -> str:
+def encode_text(text: str, name: str) -> bytes:
+    with validation.trycatch(UnicodeEncodeError, texts.FILES_INVALID_UTF8(name)): return text.encode('utf-8')
+
+def read_text(path: types.FilePath) -> str:
     with open(path, encoding = 'utf-8') as file:
-        with validation.trycatch(UnicodeDecodeError, f'\'{path}\' is not valid UTF-8 text', True):
+        with validation.trycatch(UnicodeDecodeError, texts.FILES_INVALID_UTF8(path), True):
             return file.read()
 
-def write_text(path: validation.FilePath, text: str, exclusive: bool = False) -> str:
-    with open(path, 'x' if exclusive else 'w', encoding = 'utf-8') as file: file.write(text)
+def write_text(path: types.FilePath, text: str, exclusive: bool = False) -> str:
+    with atomic_output(path, exclusive = exclusive) as temp:
+        temp.write_text(text, encoding = 'utf-8')
     return text
 
 # jsons
 
-def read_json(path: validation.FilePath) -> Any:
+def read_json(path: types.FilePath) -> Any:
     with open(path, encoding = 'utf-8') as file:
-        with validation.trycatch((ValueError, RecursionError), f'invalid json in path \'{path}\'', True):
+        with validation.trycatch((ValueError, RecursionError), texts.FILES_INVALID_JSON(path), True):
             return json.load(file)
 
-def write_json(path: validation.FilePath, obj: Any, exclusive: bool = False) -> Any:
+def write_json(path: types.FilePath, obj: Any, exclusive: bool = False) -> Any:
     write_text(path, json.dumps(obj, indent = 4) + '\n', exclusive)
     return obj
 
-def append_jsonl(path: validation.FilePath, row: Any) -> Any:
-    with open(path, 'a') as file:
-        file.write(json.dumps(row) + '\n')
-
+def append_jsonl(path: types.FilePath, row: Any) -> Any:
+    with open(path, 'a') as file: file.write(json.dumps(row) + '\n')
     return row
 
 # folders
 
-def wipe(path: validation.FilePath, keep_dirs: bool = True) -> None:
+def wipe(path: types.FilePath, keep_dirs: bool = True) -> None:
     path = Path(path)
     if not path.exists(): return
 

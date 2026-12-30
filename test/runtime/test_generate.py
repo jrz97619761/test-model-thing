@@ -1,3 +1,4 @@
+from __future__ import annotations
 import random
 
 import mlx.core as mx
@@ -6,7 +7,8 @@ import pytest
 from tmt.model.tokenizers import BPE
 from tmt.runtime import runtime
 from tmt.util.configs import DEFAULT_CONFIG
-from tmt.util.validation import ValidationError
+from tmt.util.base.errors import TMTError
+
 
 class ScriptedModel:
     def __init__(self, tokens):
@@ -51,26 +53,26 @@ def test_generation_and_sample_limits(length, generate_tokens, sample_tokens, ex
     assert model.calls == len(sample_tokens)
 
 @pytest.mark.parametrize(('prompt', 'steps', 'seed', 'temp', 'message'), [
-    ('', 1, 11, 0.75, 'prompt'),
-    ('\udcff', 1, 11, 0.75, "'prompt' is not valid UTF-8"),
-    ('a', -1, 11, 0.75, 'length'),
-    ('a', 1, -1, 0.75, 'seed'),
-    ('a', 1, 2 ** 64, 0.75, 'seed'),
-    ('a', 1, 11, float('nan'), 'temperature'),
-    ('a', 1, 11, float('inf'), 'temperature'),
-    ('a', 1, 11, -float('inf'), 'temperature'),
+    ('', 1, 11, 0.75, 'Prompt'),
+    ('\udcff', 1, 11, 0.75, "invalid UTF8 text: Prompt"),
+    ('a', -1, 11, 0.75, 'Generation length'),
+    ('a', 1, -1, 0.75, 'Seed'),
+    ('a', 1, 2 ** 64, 0.75, 'Seed'),
+    ('a', 1, 11, float('nan'), 'Temperature'),
+    ('a', 1, 11, float('inf'), 'Temperature'),
+    ('a', 1, 11, -float('inf'), 'Temperature'),
 ], ids = ['prompt', 'prompt-utf8', 'length', 'seed-low', 'seed-high', 'nan', 'inf', 'neg-inf'])
-def test_generate_rejects_invalid_input_before_model_work(prompt, steps, seed, temp, message, monkeypatch, forbid_call):
+def test_generate_rejects_invalid_input_before_model_work(prompt, steps, seed, temp, message, monkeypatch: pytest.MonkeyPatch, forbid_call):
     model = ScriptedModel([])
     monkeypatch.setattr(model, 'reset', forbid_call)
-    with pytest.raises(ValidationError, match = message):
+    with pytest.raises(TMTError, match = message):
         runtime.generate(model, prompt, steps, seed, temp)
 
 @pytest.mark.parametrize('seed', [-1, 2 ** 64], ids = ['low', 'high'])
-def test_sample_validates_seed_before_snapshot(seed, monkeypatch, forbid_call):
+def test_sample_validates_seed_before_snapshot(seed, monkeypatch: pytest.MonkeyPatch, forbid_call):
     model = ScriptedModel([])
     monkeypatch.setattr(model, 'snapshot', forbid_call)
-    with pytest.raises(ValidationError, match = 'sampling seed'):
+    with pytest.raises(TMTError, match = 'sampling seed'):
         runtime.sample(model, 'a', 1, seed)
 
 def test_generate_seed_and_caller_rng(monkeypatch):
@@ -90,8 +92,8 @@ def test_generate_seed_and_caller_rng(monkeypatch):
     assert random.getstate() == python_state
     assert mx.array_equal(mx.random.state[0], mlx_state).item()
 
-def test_effective_temperature_floor(model_init, monkeypatch):
-    model = model_init()
+def test_effective_temperature_floor(model_create, monkeypatch):
+    model = model_create()
     seen = []
 
     def categorical(logits, key = None):
@@ -107,7 +109,7 @@ def test_effective_temperature_floor(model_init, monkeypatch):
     for actual in seen:
         assert actual == pytest.approx(expected)
 
-    model = model_init()
+    model = model_create()
     monkeypatch.setattr(model, 'sample', lambda logits: mx.array(256))
     assert runtime.generate(model, 'a', 1, 11, temp = 0.0) == b''
     assert model.config.hparams.temp == 0.0

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import dataclasses
-import math
 import typing
 
-import tmt.util.validation as validation
+from tmt.util import validation
 
 from typing import Any, ClassVar, NamedTuple, Self
 
@@ -43,7 +42,7 @@ class Section:
         names = [field.name for field in dataclasses.fields(cls)]
 
         validation.instance(data, dict, name)
-        validation.keys(data, [key for key in names if key not in cls.optional], cls.optional, name)
+        validation.key_optional(data, [key for key in names if key not in cls.optional], cls.optional, name)
 
         values = {key: parse_value(hints[key], data[key], f'{name}.{key}') for key in names if key in data}
         section = cls(**values)
@@ -170,7 +169,7 @@ class Config(Section):
     @classmethod
     def parse(cls, data: Any, name: str = 'config') -> Config:
         validation.instance(data, dict, name)
-        validation.keys(data, ['core', 'hparams', 'modules'], ['custom'], name)
+        validation.key_optional(data, ['core', 'hparams', 'modules'], ['custom'], name)
 
         config = cls(
             Core.parse(data['core'], f'{name}.core'),

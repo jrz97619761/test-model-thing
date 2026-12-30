@@ -1,16 +1,22 @@
+from __future__ import annotations
 import json
 import subprocess
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
+import helpers.util as helpers
+
+## versions ##
+
 @pytest.fixture
-def installed(monkeypatch):
+def installed(monkeypatch: pytest.MonkeyPatch) -> helpers.VersionFixture:
     from importlib import metadata as package_metadata
 
-    def install(direct_url):
-        dist = SimpleNamespace(version = '0.1.0', read_text = lambda name: direct_url)
-        monkeypatch.setattr(package_metadata, 'distribution', lambda name: dist)
+    def install(direct_url: str | None) -> None:
+        dist = SimpleNamespace(version = '0.1.0', read_text = lambda _: direct_url)
+        monkeypatch.setattr(package_metadata, 'distribution', lambda _: dist)
 
     return install
 
@@ -18,35 +24,63 @@ def installed(monkeypatch):
     (None, 'unknown'), ('{"vcs_info":{"commit_id":"abc123"}}', 'abc123'),
     ('{"dir_info":{},"url":"file:///nowhere"}', 'unknown'),
 ], ids = ['missing', 'vcs', 'folder'])
-def test_version(monkeypatch, run_cli, tmp_path, installed, forbid_call, direct_url, commit):
+def test_version(
+    monkeypatch: pytest.MonkeyPatch, run_cli: helpers.CLIFixture,
+    mock_workspace: helpers.MockWorkspace,
+    installed: helpers.VersionFixture, forbid_call: helpers.ForbidCall,
+    direct_url: str | None, commit: str
+):
     installed(direct_url)
     monkeypatch.setattr(subprocess, 'run', forbid_call)
-    assert run_cli('--version') == (0, f'tmt 0.1.0, commit {commit}\n', '')
-    assert list(tmp_path.iterdir()) == []
+
+    assert run_cli('--version').check(
+        helpers.CLIResult(0, stdout = f'tmt 0.1.0, commit {commit}\n'),
+        stdout = helpers.CLIResult.equal, stderr = helpers.CLIResult.equal
+    )
+
+    assert list(mock_workspace.iterdir()) == []
 
 @pytest.mark.parametrize(('folder', 'found'), [
     ('repo', True), ('repo/inside', False), ('plain', False),
 ], ids = ['checkout', 'inside', 'plain'])
-def test_version_editable(run_cli, tmp_path_factory, installed, folder, found):
-    root = tmp_path_factory.mktemp('editable')
-    (root / 'repo' / 'inside').mkdir(parents = True)
-    (root / 'repo' / 'inside' / 'file').write_text('x')
-    (root / 'plain').mkdir()
+def test_version_editable(
+    run_cli: helpers.CLIFixture,
+    mock_workspace_factory: helpers.MockWorkspaceFactory,
+    installed: helpers.VersionFixture,
+    folder: str, found: bool
+):
+    root: helpers.MockWorkspace = mock_workspace_factory('editable')
+    root.mkdir('repo/inside')
+    root.write('repo/inside/file', 'x')
+    root.mkdir('plain')
 
-    git = ['git', '-C', str(root / 'repo'), '-c', 'user.name=test', '-c', 'user.email=none', '-c', 'commit.gpgsign=false']
+    git = ['git', '-C', str(root.get('repo')), '-c', 'user.name=test', '-c', 'user.email=none', '-c', 'commit.gpgsign=false']
+    
     for args in (['init', '-q'], ['add', '.'], ['commit', '-q', '-m', 'x']):
         subprocess.run([*git, *args], check = True)
+
     head = subprocess.run([*git, 'rev-parse', 'HEAD'], capture_output = True, text = True, check = True).stdout.strip()
 
-    installed(json.dumps({'dir_info': {'editable': True}, 'url': (root / folder).as_uri()}))
-    assert run_cli('--version') == (0, f'tmt 0.1.0, commit {head if found else "unknown"}\n', '')
+    installed(json.dumps({'dir_info': {'editable': True}, 'url': root.as_uri(folder)}))
 
-def test_version_editable_without_git(monkeypatch, run_cli, tmp_path, installed):
+    assert run_cli('--version').check(
+        helpers.CLIResult(0, f'tmt 0.1.0, commit {head if found else 'unknown'}\n', ''),
+        stdout = helpers.CLIResult.equal, stderr = helpers.CLIResult.equal
+    )
+
+def test_version_editable_no_git(
+    monkeypatch: pytest.MonkeyPatch, run_cli: helpers.CLIFixture,
+    mock_workspace: helpers.MockWorkspace, installed: helpers.VersionFixture
+):
     def missing(*args, **kwargs): raise FileNotFoundError('git')
 
-    installed(json.dumps({'dir_info': {'editable': True}, 'url': tmp_path.as_uri()}))
+    installed(json.dumps({'dir_info': {'editable': True}, 'url': mock_workspace.as_uri()}))
     monkeypatch.setattr(subprocess, 'run', missing)
-    assert run_cli('--version') == (0, 'tmt 0.1.0, commit unknown\n', '')
+
+    assert run_cli('--version').check(
+        helpers.CLIResult(0, 'tmt 0.1.0, commit unknown\n', ''),
+        stdout = helpers.CLIResult.equal, stderr = helpers.CLIResult.equal
+    )
 
 COMMANDS = [
     (), ('init', ), ('tokenizer', ), ('tokenizer', 'convert'), ('train', ), ('train', 'start'), ('train', 'resume'),
@@ -54,16 +88,23 @@ COMMANDS = [
     ('sweep', ),
 ]
 
+## help ##
+
 @pytest.mark.parametrize('flag', ['--help', '-h'])
 @pytest.mark.parametrize('command', COMMANDS, ids = lambda command: ' '.join(command) or 'tmt')
-def test_help_needs_no_setup(run_cli, tmp_path, monkeypatch, forbid_call, command, flag):
+def test_help_no_setup(
+    run_cli: helpers.CLIFixture, mock_workspace: helpers.MockWorkspace,
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    command: helpers.CLIArgs, flag: str
+):
     from tmt.runtime import checkpoint
 
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
-    code, stdout, stderr = run_cli(*command, flag)
-    assert code == 0, stderr
-    assert 'Usage' in stdout
-    assert list(tmp_path.iterdir()) == []
+
+    result = run_cli(*command, flag)
+    assert result.check(helpers.CLIResult(0, 'Usage', ''), stdout = helpers.CLIResult.include, stderr = helpers.CLIResult.ignore)
+
+    assert list(mock_workspace.iterdir()) == []
 
 TRAIN_HELP = '--data GLOB Training document glob [default: data/train/**]'
 EVAL_HELP = '--eval-data GLOB Held-out evaluation document glob [default: data/eval/**]'
@@ -76,13 +117,20 @@ DEV_HELP = '--dev-data GLOB Sweep development document glob [default: data/dev/*
     (('train', 'resume'), (TRAIN_HELP, EVAL_HELP), ('--dev-data', )),
     (('sweep', ), (TRAIN_HELP, EVAL_HELP, DEV_HELP), ()),
 ], ids = ['bench', 'eval', 'start', 'resume', 'sweep'])
-def test_data_help_names_each_input(run_cli, unwrap, command, expected, absent):
-    code, stdout, stderr = run_cli(*command, '--help')
-    assert code == 0, stderr
+def test_help_glob_path_naming(
+    run_cli: helpers.CLIFixture, no_panel: helpers.StringFixture,
+    command: helpers.CLIArgs, expected: helpers.CLIArgs, absent: helpers.CLIArgs
+):
+    result = run_cli(*command, '--help')
+    assert result.zero(), result.stderr
+
     # the help table wraps each column
-    text = unwrap(stdout)
+    text = no_panel(result.stdout)
+
     assert all(line in text for line in expected)
     assert not any(flag in text for flag in absent)
+
+## invalid args ##
 
 @pytest.mark.parametrize('argv', [
     ['train', 'start', 'model.json'], ['train', 'resume', 'model.safetensors'],
@@ -90,25 +138,39 @@ def test_data_help_names_each_input(run_cli, unwrap, command, expected, absent):
     ['generate', 'model.safetensors', 'sample.bin', 'X'],
     ['bench', 'bench', 'model.safetensors', 'result.json'],
 ], ids = ['start', 'resume', 'sweep', 'generate', 'bench'])
-def test_seed_required_before_dispatch(workspace, saved_model, run_cli, monkeypatch, forbid_call, argv):
-    from tmt.runtime import checkpoint
+def test_dispatch_seed_required(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path,
+    run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
+    forbid_call: helpers.ForbidCall,
+    argv: list[str]
+):
+    from tmt.runtime import checkpoint as checkpoint_tmt
 
-    monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
-    before = set(workspace.iterdir())
-    code, stdout, stderr = run_cli(*argv)
-    assert (code, stdout) == (2, '')
-    assert 'SEED' in stderr
-    assert set(workspace.iterdir()) == before
+    monkeypatch.setattr(checkpoint_tmt.model, 'Model', forbid_call)
+    before = set(base_workspace.iterdir())
+
+    result = run_cli(*argv)
+    assert result.check(helpers.CLIResult(2, stderr = 'Missing parameter: seed'), stdout = helpers.CLIResult.equal)
+
+    assert set(base_workspace.iterdir()) == before
 
 @pytest.mark.parametrize('argv', [
     ['unknown'], ['train', 'unknown'], ['--bogus', 'init'], ['init', '--bogus'], ['--', 'init', 'x', 'y'],
 ], ids = ['command', 'subcommand', 'leading-option', 'option', 'extra-argument'])
-def test_usage_errors(run_cli, tmp_path, argv):
-    code, stdout, _ = run_cli(*argv)
-    assert (code, stdout) == (2, '')
-    assert list(tmp_path.iterdir()) == []
+def test_invalid_args(
+    run_cli: helpers.CLIFixture, mock_workspace: helpers.MockWorkspace,
+    argv: list[str]
+):
+    result = run_cli(*argv)
+    assert result.check(helpers.CLIResult(2), stdout = helpers.CLIResult.equal, stderr = helpers.CLIResult.ignore)
 
-def test_command_exit_code(run_cli, monkeypatch):
+    assert list(mock_workspace.iterdir()) == []
+
+## err handling ##
+
+def test_exit_codes(
+    run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
     import rich_click as click
     from tmt.cli import setup
 
@@ -117,9 +179,11 @@ def test_command_exit_code(run_cli, monkeypatch):
     def stop(ctx): ctx.exit(3)
 
     monkeypatch.setitem(setup.tmt.commands, 'stop', stop)
-    assert run_cli('stop') == (3, '', '')
+    assert run_cli('stop').check(helpers.CLIResult(3), stdout = helpers.CLIResult.equal, stderr = helpers.CLIResult.equal)
 
-def test_broken_pipe_exits_quietly(run_cli, monkeypatch):
+def test_broken_pipe_exits_quietly(
+    run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
     import errno
     import rich_click as click
     from tmt.cli import setup
@@ -128,5 +192,6 @@ def test_broken_pipe_exits_quietly(run_cli, monkeypatch):
     def pipe(): raise BrokenPipeError(errno.EPIPE, 'Broken pipe')
 
     monkeypatch.setitem(setup.tmt.commands, 'pipe', pipe)
+    
     # click exits 1 without an error box once the reader of stdout is gone
-    assert run_cli('pipe') == (1, '', '')
+    assert run_cli('pipe').check(helpers.CLIResult(1), stdout = helpers.CLIResult.equal, stderr = helpers.CLIResult.equal)
