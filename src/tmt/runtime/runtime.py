@@ -5,7 +5,7 @@ from tmt.model import model, tokenizers
 from tmt.runtime import benchmark, checkpoint
 
 from tmt.util import validation, files, configs
-from tmt.util.base import types
+from tmt.util.base import types, texts
 
 import mlx.core as mx
 
@@ -172,7 +172,7 @@ class TrainingRun:
         documents = list(self.eval_files.get(self.max_bytes))
         validation.require(
             benchmark.bpb_targets(self.model, documents, [self.model.tokenizer.encode(document) for document in documents]),
-            f'Eval glob {self.eval_files.pattern!r} has no next-token target within the byte budget {self.max_bytes} after tokenization'
+            f'Eval glob {texts.escape(repr(self.eval_files.pattern))} has no next-token target within the byte budget {self.max_bytes} after tokenization'
         )
 
         # directories
@@ -600,7 +600,7 @@ def sweep(
     validation.expectall([
         lambda: validation.path_notexists(output),
         lambda: validation.path_empty(output)
-    ], or_gate = True, msg = f'Sweep output folder \'{output}\' is non-empty, choose a different folder')
+    ], or_gate = True, msg = f'Sweep output folder \'{texts.escape(output)}\' is non-empty, choose a different folder')
 
     output.mkdir(parents = True, exist_ok = True)
     rows = []

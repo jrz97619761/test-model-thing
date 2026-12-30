@@ -20,7 +20,6 @@ def plain_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     from tmt.util.base import errors
 
     monkeypatch.setattr(errors.TMTError, 'show', errors.TMTError.show_plain)
-    monkeypatch.setattr(errors.TMTError, '__str__', errors.TMTError.plain)
 
 @pytest.fixture
 def mock_workspace(tmp_path: Path) -> helpers.MockWorkspace:

@@ -5,7 +5,7 @@ import mlx.nn as nn
 import mlx.optimizers as opt
 
 from tmt.util import validation, configs, files
-from tmt.util.base import types
+from tmt.util.base import types, texts
 
 from tmt.runtime import checkpoint
 from tmt.model import model
@@ -43,7 +43,7 @@ def cola_load(path: types.FilePath) -> CoLAData:
         validation.bounded(len(split), 'eq', 4, 'CoLA row column count')
         _, raw_label, _, sentence = split  # source, label, original label, sentence
 
-        with validation.trycatch(ValueError, f'CoLA row label \'{raw_label}\' could not be converted to integer'):
+        with validation.trycatch(ValueError, f'CoLA row label \'{texts.escape(raw_label)}\' could not be converted to integer'):
             label = int(raw_label)
 
         validation.iterable_elements((label, ), (0, 1), 'CoLA row label')

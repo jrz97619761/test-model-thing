@@ -181,6 +181,10 @@ def test_exit_codes(
     monkeypatch.setitem(setup.tmt.commands, 'stop', stop)
     assert run_cli('stop').check(helpers.CLIResult(3), stdout = helpers.CLIResult.equal, stderr = helpers.CLIResult.equal)
 
+def test_usage_error_prints_brackets(run_cli: helpers.CLIFixture):
+    result = run_cli('train', 'inspect', '[red]dir/x.safetensors')
+    assert result.error("'[red]dir/x.safetensors' does not exist", 2), result.stderr
+
 def test_broken_pipe_exits_quietly(
     run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
 ):

@@ -4,6 +4,7 @@ import dataclasses
 import typing
 
 from tmt.util import validation
+from tmt.util.base import texts
 
 from typing import Any, ClassVar, Iterable, NamedTuple, Self
 
@@ -146,7 +147,7 @@ def parse_custom(data: Any) -> tuple[CustomConfig, ...]:
         validation.instance(entry, dict, name)
         validation.key_difference(entry, ['type', 'data'], name)
         validation.instance(entry['type'], str, f'{name}.type')
-        validation.require(entry['type'] in CUSTOM, f'{name}.type {entry['type']!r} is not a known custom format, known: {', '.join(sorted(CUSTOM))}')
+        validation.require(entry['type'] in CUSTOM, f'{name}.type {texts.escape(repr(entry['type']))} is not a known custom format, known: {', '.join(sorted(CUSTOM))}')
 
         entries.append(CUSTOM[entry['type']].parse(entry['data'], f'config.custom.{entry['type']}'))
 
@@ -248,7 +249,7 @@ def grid_section(node: Any, settings: dict[str, Any], path: SettingPath) -> dict
         subpath = (*path, key)
 
         # a misspelled key would otherwise sweep nothing, and every candidate would match
-        validation.require(key in settings, f'sweep grid key {'.'.join(subpath)!r} is not a model setting')
+        validation.require(key in settings, f'sweep grid key {texts.escape(repr('.'.join(subpath)))} is not a model setting')
 
         if isinstance(settings[key], dict): axes.update(grid_section(value, settings[key], subpath))
         else: axes[subpath] = grid_axis(subpath, value, settings[key])
@@ -269,7 +270,7 @@ def grid_custom(entries: Any, config: Config) -> dict[SettingPath, list[Any]]:
         validation.instance(entry['type'], str, f'{name}.type')
         validation.require(
             entry['type'] in settings,
-            f'{name} type {entry['type']!r} is not in the base config; add it to the base config\'s custom list first'
+            f'{name} type {texts.escape(repr(entry['type']))} is not in the base config; add it to the base config\'s custom list first'
         )
 
         axes.update(grid_section(entry['data'], settings[entry['type']], ('custom', entry['type'])))
@@ -290,7 +291,7 @@ def grid_axes(grid: Any, config: Config) -> dict[SettingPath, list[Any]]:
         if key == 'seed': axes[('seed', )] = grid_axis(('seed', ), value)
         elif key == 'custom': axes.update(grid_custom(value, config))
         else:
-            validation.require(key in settings, f'sweep grid key {key!r} is not a model setting')
+            validation.require(key in settings, f'sweep grid key {texts.escape(repr(key))} is not a model setting')
             axes.update(grid_section(value, settings[key], (key, )))
 
     return axes

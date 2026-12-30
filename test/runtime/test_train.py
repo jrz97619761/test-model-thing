@@ -16,7 +16,7 @@ import helpers.util as helpers
 
 from tmt.runtime import checkpoint, runtime
 from tmt.util.base.errors import TMTError
-from tmt.util import files, configs
+from tmt.util import files, configs, validation
 
 type MakeRun = Callable[..., runtime.TrainingRun]
 
@@ -208,6 +208,15 @@ def test_sampling_and_evaluation_schedule_preserve_training(make_run: MakeRun, m
     resumed.run()
     assert [(r['completed'], r['opt_step']) for r in rows(resumed.manifest_dir / 'samples.jsonl')] == [(2, 2), (1, 4)]
     assert [r['completed'] for r in rows(resumed.manifest_dir / 'eval.jsonl')] == [2, 3, 1]
+
+def test_failed_run_records_plain_error(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    run = make_run()
+    monkeypatch.setattr(run.model, 'train_step', lambda *args, **kwargs: validation.positive(-1, 'Loss'))
+
+    with pytest.raises(TMTError): run.run()
+    assert manifest(run)['run']['error'] == {
+        'type': 'TMTError', 'msg': 'Expected positive number > 0 for Loss, instead of nonpositive number -1'
+    }
 
 @pytest.mark.parametrize(('seed', 'updates', 'intervals', 'sampling'), [
     (-1, 1, (1, 1, 1, 1), ('A', 7, 1)),
