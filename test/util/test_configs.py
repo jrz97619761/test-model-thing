@@ -1,6 +1,10 @@
+from __future__ import annotations
 import dataclasses
 import itertools
 import json
+
+from typing import Any
+from collections.abc import Callable
 
 import pytest
 
@@ -16,7 +20,7 @@ from tmt.util.base.errors import TMTError
     Config(DEFAULT_CONFIG.core, DEFAULT_CONFIG.hparams, DEFAULT_CONFIG.modules),
     DEFAULT_CONFIG.replace('modules', block = ('tmt0', 'tmt0', 'tmt0', 'swa')),
 ], ids = ['default', 'vocab', 'no-custom', 'pattern'])
-def test_config_round_trip(config):
+def test_config_round_trip(config: Config):
     data = json.loads(json.dumps(config.dump()))
     assert Config.parse(data) == config
     assert ('vocab' in data['core']) == (config.core.vocab is not None)
@@ -49,7 +53,7 @@ def test_config_custom_is_optional():
         'config\\.core\\.layers \\(16\\) should be a multiple of the length of config\\.modules\\.block \\(3\\)'
     ),
 ], ids = ['missing', 'extra', 'bool', 'custom-unknown', 'custom-duplicate', 'bounds', 'block-string', 'block-item', 'block-empty', 'block-layers'])
-def test_config_parse_rejects(change, message):
+def test_config_parse_rejects(change: Callable[[dict[str, Any]], Any], message: str):
     data = DEFAULT_CONFIG.dump()
     change(data)
     with pytest.raises(TMTError, match = message): Config.parse(data)
@@ -59,7 +63,7 @@ def test_config_parse_rejects(change, message):
     (('tmt0', 'swa'), 4, ('tmt0', 'swa', 'tmt0', 'swa')),
     (('tmt0', 'tmt0', 'swa'), 3, ('tmt0', 'tmt0', 'swa')),
 ], ids = ['single', 'repeat', 'once'])
-def test_config_stack(block, layers, stack):
+def test_config_stack(block: tuple[str, ...], layers: int, stack: tuple[str, ...]):
     assert DEFAULT_CONFIG.replace('core', layers = layers).replace('modules', block = block).stack == stack
 
 def test_config_find_and_replace():
@@ -92,7 +96,7 @@ def test_grid_axes_default():
         "type 'tmt0' is not in the base config"
     ),
 ], ids = ['unknown-key', 'scalar-axis', 'custom-missing'])
-def test_grid_axes_rejects(grid, config, message):
+def test_grid_axes_rejects(grid: Any, config: Config, message: str):
     with pytest.raises(TMTError, match = message): configs.grid_axes(grid, config)
 
 def test_default_grid_leaves_out_hparams():
@@ -125,7 +129,7 @@ def test_create_grid_covers_configs():
     ([], None, 'configs for a sweep grid'),
     ([DEFAULT_CONFIG], ['cores'], 'sweep grid section'),
 ], ids = ['no-configs', 'unknown-section'])
-def test_create_grid_rejects(chosen, sections, message):
+def test_create_grid_rejects(chosen: list[Config], sections: list[str] | None, message: str):
     with pytest.raises(TMTError, match = message): configs.create_grid(chosen, sections = sections)
 
 def test_override_parses_and_checks():

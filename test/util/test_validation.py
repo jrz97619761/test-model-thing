@@ -14,7 +14,7 @@ def test_utf8():
     ({'a': 1, 'b': 2}, True, False),
     ({}, False, True),
 ], ids = ['allow-extra', 'allow-missing'])
-def test_key_difference_flags(actual, missing, extra):
+def test_key_difference_flags(actual: dict[str, int], missing: bool, extra: bool):
     validation.key_difference(actual, ['a'], 'map', missing = missing, extra = extra)
 
 def test_keys():

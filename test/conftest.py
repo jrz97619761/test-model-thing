@@ -28,7 +28,7 @@ def mock_workspace(tmp_path: Path) -> helpers.MockWorkspace:
 
 @pytest.fixture
 def mock_workspace_factory(tmp_path_factory: pytest.TempPathFactory) -> helpers.MockWorkspaceFactory:
-    def create(name: str):
+    def create(name: str) -> helpers.MockWorkspace:
         return helpers.MockWorkspace(tmp_path_factory.mktemp(name))
 
     return create
@@ -36,31 +36,14 @@ def mock_workspace_factory(tmp_path_factory: pytest.TempPathFactory) -> helpers.
 # model
 
 @pytest.fixture
-def config_override():
-    from tmt.util.configs import override
-
-    # settings are named by dotted path, as in error messages: 'core.dim', 'custom.tmt0.spread'
-    def apply(config, settings):
-        return override(config, {tuple(name.split('.')): value for name, value in settings.items()})
-
-    return apply
-
-@pytest.fixture
-def model_settings(config_override):
-    from tmt.util.configs import DEFAULT_CONFIG
-    return config_override(DEFAULT_CONFIG, {
-        'core.dim': 4, 'core.layers': 1, 'custom.tmt0.spread': 4
-    })
-
-@pytest.fixture
-def model_create(model_settings, config_override) -> helpers.CreateModel:
+def model_create() -> helpers.CreateModel:
     from tmt.runtime.checkpoint import preserve_seed, seed
     from tmt.model.model import Model
 
     def create(overrides: dict[str, Any] = {}, model_seed: int = 11) -> Model:
         with preserve_seed():
             seed(model_seed)
-            return Model((config_override(model_settings, overrides)))
+            return Model(helpers.MockConfig().override(overrides).config)
 
     return create
 
@@ -69,7 +52,7 @@ def model_snapshot() -> helpers.SnapshotModel:
     from mlx.utils import tree_flatten
     from tmt.model.model import Model
 
-    def take(model: Model):
+    def take(model: Model) -> dict[str, Any]:
         return {name: value.tolist() for name, value in tree_flatten({
             'parameters': model.trainable_parameters(),
             'optimizer': model.optimizer.opt.state,
@@ -79,7 +62,7 @@ def model_snapshot() -> helpers.SnapshotModel:
     return take
 
 @pytest.fixture
-def assert_snapshots_match():
+def assert_snapshots_match() -> helpers.AssertSnapshots:
     ### assert snapshots match contributed by willowwf ###
     import mlx.core as mx
 
@@ -90,11 +73,11 @@ def assert_snapshots_match():
     # 1e-6 of that scale. On Metal, snapshots must match bit for bit.
     metal = mx.default_device() == mx.gpu and mx.metal.is_available()
 
-    def flat(value):
+    def flat(value: Any) -> list[Any]:
         if isinstance(value, list): return [item for part in value for item in flat(part)]
         return [value]
 
-    def check(actual, expected):
+    def check(actual: dict[str, Any], expected: dict[str, Any]) -> None:
         if metal:
             assert actual == expected
             return

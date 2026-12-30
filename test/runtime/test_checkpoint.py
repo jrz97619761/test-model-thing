@@ -2,20 +2,29 @@ from __future__ import annotations
 import pytest
 
 from pathlib import Path
+from typing import Any, TYPE_CHECKING
 import json
 
+import helpers.util as helpers
+
 from tmt.runtime.checkpoint import load_config, validate_config
-from tmt.util.configs import DEFAULT_CONFIG, Opt, TMT0Config
+from tmt.util.configs import Opt, TMT0Config
 from tmt.util.base.errors import TMTError
-from tmt.util.base.types import tuplify
 
-def write_config(path: Path, data) -> Path:
-    path.write_text(data if isinstance(data, str) else json.dumps(data))
-    return path
+if TYPE_CHECKING:
+    import mlx.core as mx
+    from tmt.model.model import Model
 
-def test_config_save_load(tmp_path):
-    path = write_config(tmp_path / 'model.json', validate_config(DEFAULT_CONFIG).dump())
-    assert load_config(path) == DEFAULT_CONFIG
+type SavedCheckpoint = tuple[Path, Model, dict[str, mx.array], dict[str, str]]
+
+def write_config(workspace: helpers.MockWorkspace, data: Any) -> Path:
+    workspace.write(workspace.config, data if isinstance(data, str) else json.dumps(data))
+    return workspace.get(workspace.config)
+
+def test_config_save_load(mock_workspace: helpers.MockWorkspace):
+    config = helpers.MockConfig().config
+    path = write_config(mock_workspace, validate_config(config).dump())
+    assert load_config(path) == config
 
 @pytest.mark.parametrize(('contents', 'message'), [
     ('{', 'invalid JSON data'),
@@ -37,9 +46,9 @@ def test_config_save_load(tmp_path):
     'custom-entry', 'custom-string', 'custom-null', 'custom-no-data', 'custom-unknown', 'custom-duplicate',
     'custom-missing-tmt0', 'extra-top'
 ])
-def test_config_reject_invalid(tmp_path, contents, message):
-    if isinstance(contents, dict): contents = {**DEFAULT_CONFIG.dump(), **contents}
-    path = write_config(tmp_path / 'model.json', contents)
+def test_config_reject_invalid(mock_workspace: helpers.MockWorkspace, contents: str | dict[str, Any], message: str):
+    if isinstance(contents, dict): contents = {**helpers.MockConfig().config.dump(), **contents}
+    path = write_config(mock_workspace, contents)
 
     with pytest.raises(TMTError, match = message):
         load_config(path)
@@ -50,9 +59,9 @@ def test_config_reject_invalid(tmp_path, contents, message):
     (16, ['tmt0'], 'Expected type tuple for config.modules.block'),
     (0, ('tmt0', ), 'Expected positive number > 0 for config.core.layers'),
 ], ids = ['remainder', 'empty', 'list', 'layers-zero'])
-def test_validate_config_rejects_code_built(layers, block, message):
+def test_validate_config_rejects_code_built(layers: int, block: tuple[str, ...] | list[str], message: str):
     # replace skips parse, so validate_config must check the sections itself
-    config = DEFAULT_CONFIG.replace('core', layers = layers).replace('modules', block = block)
+    config = helpers.MockConfig().config.replace('core', layers = layers).replace('modules', block = block)
     with pytest.raises(TMTError, match = message): validate_config(config)
 
 @pytest.mark.parametrize(('section', 'key', 'value', 'message'), [
@@ -90,34 +99,38 @@ def test_validate_config_rejects_code_built(layers, block, message):
     'rate-nan', 'rate-inf', 'rate-negative-inf', 'equal-bounds',
     'extra-modules', 'extra-core', 'extra-opt', 'custom-dim'
 ])
-def test_config_rejects_grouped_fields(tmp_path, section, key, value, message):
-    data = DEFAULT_CONFIG.dump()
+def test_config_rejects_grouped_fields(
+    mock_workspace: helpers.MockWorkspace,
+    section: str, key: str, value: Any, message: str
+):
+    # two layers, so a pattern of two blocks gets as far as the block names
+    data = helpers.MockConfig().override({'core.layers': 2}).config.dump()
     sections = {
         'core': data['core'], 'modules': data['modules'], 'hparams': data['hparams'],
         'opt': data['hparams']['opt'], 'tmt0': data['custom'][0]['data']
     }
     sections[section][key] = value
-    path = write_config(tmp_path / 'model.json', data)
+    path = write_config(mock_workspace, data)
 
     with pytest.raises(TMTError, match = message):
         load_config(path)
 
-def test_config_accepts_zero_rate_and_temperature(tmp_path):
-    data = DEFAULT_CONFIG.dump()
+def test_config_accepts_zero_rate_and_temperature(mock_workspace: helpers.MockWorkspace):
+    data = helpers.MockConfig().config.dump()
     data['hparams']['temp'] = 0.0
     data['hparams']['opt'] = {'lower': 0, 'upper': 1, 'rate': 0.0}
 
-    config = load_config(write_config(tmp_path / 'model.json', data))
+    config = load_config(write_config(mock_workspace, data))
     assert config.hparams.temp == 0.0
     assert config.hparams.opt == Opt(rate = 0.0, upper = 1, lower = 0)
 
 @pytest.mark.parametrize('value', [0, 1], ids = ['zero', 'one'])
-def test_config_whole_number_float_settings_load_as_float(tmp_path, value):
-    data = DEFAULT_CONFIG.dump()
+def test_config_whole_number_float_settings_load_as_float(mock_workspace: helpers.MockWorkspace, value: Any):
+    data = helpers.MockConfig().config.dump()
     data['hparams']['temp'] = value
     data['hparams']['opt']['rate'] = value
 
-    config = load_config(write_config(tmp_path / 'model.json', data))
+    config = load_config(write_config(mock_workspace, data))
     assert type(config.hparams.temp) is float and config.hparams.temp == value
     assert type(config.hparams.opt.rate) is float and config.hparams.opt.rate == value
     # integer settings stay integers
@@ -125,7 +138,10 @@ def test_config_whole_number_float_settings_load_as_float(tmp_path, value):
     assert type(config.find(TMT0Config).spread) is int
 
 @pytest.mark.parametrize('value', [-1, 2 ** 64, 1.5, '11', True])
-def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch: pytest.MonkeyPatch, forbid_call):
+def test_seed_rejects_invalid_before_rng_changes(
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    value: Any
+):
     import random
     import mlx.core as mx
     from tmt.runtime.checkpoint import seed
@@ -135,7 +151,10 @@ def test_seed_rejects_invalid_before_rng_changes(value, monkeypatch: pytest.Monk
     with pytest.raises(TMTError, match = 'Seed'):
         seed(value)
 
-def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, assert_snapshots_match, monkeypatch):
+def test_bpe_checkpoint_round_trip(
+    mock_workspace: helpers.MockWorkspace, model_snapshot: helpers.SnapshotModel,
+    assert_snapshots_match: helpers.AssertSnapshots, monkeypatch: pytest.MonkeyPatch
+):
     import json
     import mlx.core as mx
     from mlx.utils import tree_flatten
@@ -145,7 +164,7 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, ass
     merges = [[97, 98]]
     with preserve_seed():
         seed(11)
-        model = Model(model_settings, merges)
+        model = Model(helpers.MockConfig().config, merges)
 
     assert model.encoder.embed.weight.shape == (258, 4)
     assert model.decoder.decode.weight.shape == (258, 4)
@@ -154,7 +173,7 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, ass
     gradients = []
     apply = model.optimizer.apply
 
-    def capture(model, grads):
+    def capture(model: Model, grads: dict[str, Any]):
         gradients.append(dict(tree_flatten(grads))['encoder.embed.weight'][257].tolist())
         apply(model, grads)
 
@@ -166,7 +185,7 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, ass
     assert mx.any(model.blocks[0].dense_embedtrace()[257] != 0).item()
     model.train_step((257, 256, True))
 
-    path = tmp_path / 'bpe.safetensors'
+    path = mock_workspace.get('bpe.safetensors')
     save(path, model, model.config, model.tokenizer.mergelist())
     _, metadata = mx.load(path, return_metadata = True)
     assert json.loads(metadata['tmt'])['tokenizer']['merges'] == merges
@@ -182,12 +201,12 @@ def test_bpe_checkpoint_round_trip(tmp_path, model_settings, model_snapshot, ass
     assert loaded.optimizer.opt.state['step'].item() == 3
 
 @pytest.fixture
-def saved_checkpoint(tmp_path, model_create):
+def saved_checkpoint(mock_workspace: helpers.MockWorkspace, model_create: helpers.CreateModel) -> SavedCheckpoint:
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
     model = model_create()
-    path = tmp_path / 'model.safetensors'
+    path = mock_workspace.get(mock_workspace.checkpoint)
     checkpoint.save(path, model, model.config, model.tokenizer.mergelist())
     tensors = dict(mx.load(path))
     metadata = {'tmt': checkpoint.dump_headers(model.config, model.tokenizer.mergelist())}
@@ -202,12 +221,15 @@ def saved_checkpoint(tmp_path, model_create):
     ((2).to_bytes(8, 'little') + b'{}', 'Checkpoint header object'),
     ((7).to_bytes(8, 'little') + b'{"x":1}', 'Checkpoint metadata'),
 ], ids = ['empty', 'zero-length', 'truncated', 'json', 'list', 'empty-object', 'metadata'])
-def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch: pytest.MonkeyPatch, forbid_call, payload, message):
+def test_checkpoint_bad_envelope_precedes_model_and_read(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    payload: bytes, message: str
+):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
-    path = tmp_path / 'bad.safetensors'
-    path.write_bytes(payload)
+    path = mock_workspace.get('bad.safetensors')
+    mock_workspace.write('bad.safetensors', payload)
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     monkeypatch.setattr(mx, 'load', forbid_call)
     with pytest.raises(TMTError, match = message):
@@ -222,7 +244,10 @@ def test_checkpoint_bad_envelope_precedes_model_and_read(tmp_path, monkeypatch: 
     ('vocab', 'Expected non-nonetype object a for core.vocab \\(Checkpoint model config\\)'),
     ('block', "Expected valid keys in 'tmt0'.*unknown key 'unknown'"), ('loss', "Expected valid keys in 'ceonly'.*unknown key 'unknown'"),
 ], ids = ['no-tensors', 'json', 'version', 'version-int', 'model', 'tokenizer', 'merges', 'dim', 'vocab', 'block', 'loss'])
-def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, forbid_call, mutation, message):
+def test_checkpoint_bad_metadata_precedes_model_and_read(
+    saved_checkpoint: SavedCheckpoint, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    mutation: str, message: str
+):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
@@ -246,7 +271,9 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(saved_checkpoint, monke
     monkeypatch.setattr(mx, 'load', forbid_call)
     with pytest.raises(TMTError, match = message): checkpoint.load(path)
 
-def test_checkpoint_vocab_mismatch_precedes_read(saved_checkpoint, monkeypatch, forbid_call):
+def test_checkpoint_vocab_mismatch_precedes_read(
+    saved_checkpoint: SavedCheckpoint, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
+):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
@@ -259,39 +286,18 @@ def test_checkpoint_vocab_mismatch_precedes_read(saved_checkpoint, monkeypatch, 
     with pytest.raises(TMTError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
         checkpoint.load(path)
 
-def test_checkpoint_save_rejects_other_config(tmp_path, model_create, model_settings):
+def test_checkpoint_save_rejects_other_config(
+    mock_workspace: helpers.MockWorkspace, model_create: helpers.CreateModel
+):
     from tmt.runtime import checkpoint
 
+    settings = helpers.MockConfig().config
     model = model_create()
-    assert model.config == model_settings.replace('core', vocab = 257)
+    assert model.config == settings.replace('core', vocab = 257)
 
-    path = tmp_path / 'model.safetensors'
+    path = mock_workspace.get(mock_workspace.checkpoint)
     with pytest.raises(TMTError, match = "saved config does not match the model's config"):
-        checkpoint.save(path, model, model_settings, None)
-    assert not path.exists()
-
-def test_checkpoint_vocab_mismatch_precedes_read(saved_checkpoint, monkeypatch, forbid_call):
-    import mlx.core as mx
-    from tmt.runtime import checkpoint
-
-    path, _, tensors, metadata = saved_checkpoint
-    config = json.loads(metadata['tmt'])
-    config['model']['core']['vocab'] = 258  # one merge's worth, but the checkpoint holds none
-    mx.save_safetensors(path, tensors, metadata = {'tmt': json.dumps(config)})
-
-    monkeypatch.setattr(mx, 'load', forbid_call)
-    with pytest.raises(TMTError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
-        checkpoint.load(path)
-
-def test_checkpoint_save_rejects_other_config(tmp_path, model_create, model_settings):
-    from tmt.runtime import checkpoint
-
-    model = model_create()
-    assert model.config == model_settings.replace('core', vocab = 257)
-
-    path = tmp_path / 'model.safetensors'
-    with pytest.raises(TMTError, match = "saved config does not match the model's config"):
-        checkpoint.save(path, model, model_settings, None)
+        checkpoint.save(path, model, settings, None)
     assert not path.exists()
 
 @pytest.mark.parametrize(('fault', 'message'), [
@@ -311,7 +317,10 @@ def test_checkpoint_save_rejects_other_config(tmp_path, model_create, model_sett
     'missing', 'extra', 'shape', 'dtype', 'optimizer-dtype', 'truncated',
     'trace-rank', 'trace-shape', 'trace-dtype', 'trace-length', 'trace-duplicate', 'trace-range',
 ])
-def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, fault, message):
+def test_checkpoint_bad_tensors(
+    saved_checkpoint: SavedCheckpoint, monkeypatch: pytest.MonkeyPatch,
+    fault: str, message: str
+):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
@@ -352,7 +361,10 @@ def test_checkpoint_bad_tensors(saved_checkpoint, monkeypatch: pytest.MonkeyPatc
     'write-new', 'write-existing', 'interrupt-new', 'interrupt-existing',
     'fsync-new', 'fsync-existing', 'replace-new', 'replace-existing', 'chmod-existing'
 ])
-def test_checkpoint_atomic_failure(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, exists, failure):
+def test_checkpoint_atomic_failure(
+    saved_checkpoint: SavedCheckpoint, monkeypatch: pytest.MonkeyPatch,
+    exists: bool, failure: str
+):
     import stat
     import mlx.core as mx
     from tmt.runtime import checkpoint
@@ -387,7 +399,7 @@ def test_checkpoint_atomic_failure(saved_checkpoint, monkeypatch: pytest.MonkeyP
         assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 @pytest.mark.parametrize('mode', [0o200, 0o600, 0o640, 0o644, 0o660])
-def test_checkpoint_replaces_file(saved_checkpoint, model_snapshot, mode):
+def test_checkpoint_replaces_file(saved_checkpoint: SavedCheckpoint, model_snapshot: helpers.SnapshotModel, mode: int):
     import stat
     from tmt.runtime import checkpoint
 
@@ -404,7 +416,7 @@ def test_checkpoint_replaces_file(saved_checkpoint, model_snapshot, mode):
     assert list(path.parent.iterdir()) == [path]
 
 @pytest.mark.parametrize('failure', [None, 'constructor', 'read', 'validation', 'interrupt'])
-def test_checkpoint_load_rng(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, failure):
+def test_checkpoint_load_rng(saved_checkpoint: SavedCheckpoint, monkeypatch: pytest.MonkeyPatch, failure: str | None):
     import random
     import mlx.core as mx
     from tmt.runtime import checkpoint
@@ -444,7 +456,7 @@ def test_checkpoint_load_rng(saved_checkpoint, monkeypatch: pytest.MonkeyPatch, 
     pending_expected = mx.random.uniform(shape = (3,), key = mx.random.split(mx.random.key(913))[1])
     assert mx.array_equal(pending, pending_expected).item()
 
-def test_checkpoint_load_compiled_rng(saved_checkpoint):
+def test_checkpoint_load_compiled_rng(saved_checkpoint: SavedCheckpoint):
     import mlx.core as mx
     from tmt.runtime import checkpoint
 
