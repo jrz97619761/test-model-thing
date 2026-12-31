@@ -472,6 +472,31 @@ def test_loss_report_values(
         assert row['updates_per_sec'] == count / 2
         previous = end
 
+def test_train_progress(make_run: MakeRun):
+    def steps(events: list[progress.Progress]) -> list[tuple[str | None, int, int]]:
+        # each scored target repeats the phase
+        rows = [(event.phase, event.count.done, event.opt_step) for event in events if event.count]
+        return [row for index, row in enumerate(rows) if index == 0 or row != rows[index - 1]]
+
+    events = []
+    make_run(updates = 3, intervals = (2, 2, 2, 2), callback = events.append).run()
+
+    assert events[0] == progress.Progress('loading')
+    assert steps(events) == [
+        (None, 0, 0), (None, 1, 1),
+        ('evaluating', 2, 2), ('sampling', 2, 2), ('saving', 2, 2), (None, 2, 2),
+        (None, 3, 3), ('evaluating', 3, 3), ('saving', 3, 3)
+    ]
+
+    assert all(event.count.total == 3 for event in events if event.count)
+    assert [event.part.done for event in events if event.part] == [1, 2, 3] * 2
+    assert [event.loss is None for event in events if event.count][:2] == [True, False]
+
+    # a resumed run counts its own steps, apart from the optimizer's
+    events.clear()
+    make_run(updates = 1, resume = True, callback = events.append).run()
+    assert steps(events) == [(None, 0, 3), (None, 1, 4), ('evaluating', 1, 4), ('saving', 1, 4)]
+
 def test_non_finite_loss_warns_once(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     events = []
     run = make_run(updates = 3, intervals = (1, 100, 100, 100), callback = events.append)
