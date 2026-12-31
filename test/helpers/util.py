@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import NamedTuple, Any, NoReturn, TYPE_CHECKING, Generator
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -173,6 +173,7 @@ class MockConfig:
 
 type ForbidCall = Callable[..., NoReturn]
 type CreateModel = Callable[..., Model]
+type StubScores = Callable[[Iterable[float]], None]
 type SnapshotModel = Callable[[Model], dict[str, Any]]
 type AssertSnapshots = Callable[[dict[str, Any], dict[str, Any]], None]
 

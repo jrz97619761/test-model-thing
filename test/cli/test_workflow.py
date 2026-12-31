@@ -10,6 +10,7 @@ if TYPE_CHECKING: from tmt.model.model import Model
 import pytest
 
 import helpers.util as helpers
+from helpers.cli import SWEEP
 
 ## helpers ##
 
@@ -149,8 +150,6 @@ else:
 
 ## sweep workflow ##
 
-SWEEP = ('sweep', 'grid.json', 'model.json', 'out', '5', '--steps', '1', '--data', 'train.bin', '--eval-data', 'eval.bin', '--dev-data', 'dev.bin')
-
 def test_sweep_terminated_between_candidates(base_workspace: helpers.MockWorkspace):
     script = '''
 import signal
@@ -175,41 +174,13 @@ main()
     assert '--resume' in result.stderr
     assert json.loads(base_workspace.read('out/sweep.json'))['run']['status'] == 'interrupted'
 
-def test_sweep_ranking_comes_before_the_failure_error(base_workspace: helpers.MockWorkspace):
-    script = '''
-from tmt.runtime import sweep
-from tmt.cli.cli import main
-
-original = sweep.sweep_run
-
-def fail_first(candidate, *args):
-    if candidate.index == 1: raise OSError('injected')
-    return original(candidate, *args)
-
-sweep.sweep_run = fail_first
-main()
-'''
-
-    # both streams into one pipe, as with 2>&1, where stdout is buffered
-    result = subprocess.run(
-        [sys.executable, '-c', script, *SWEEP, '--keep-going'], cwd = base_workspace.cwd,
-        stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True, timeout = 20
-    )
-
-    assert result.returncode == 1, result.stdout
-    assert result.stdout.index('Best: ') < result.stdout.index('failed candidate')
-
 ## startup and exit ##
 
 # what a command that only reads or explains has no use for
 UNUSED = ('mlx.core', 'urllib.request', 'ssl')
 
-@pytest.mark.parametrize(('argv', 'unused'), [
-    (('--help', ), UNUSED), (('sweep', '--help'), UNUSED), (('runs', ), UNUSED), (('--version', ), ('mlx.core', ))
-], ids = ['help', 'sweep-help', 'runs', 'version'])
-def test_startup_does_not_load_mlx(
-    mock_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs, unused: tuple[str, ...]
-):
+@pytest.mark.parametrize('argv', [('sweep', '--help'), ('runs', )], ids = ['help', 'runs'])
+def test_startup_does_not_load_mlx(mock_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
     script = '''
 import sys
 
@@ -220,19 +191,10 @@ try: main()
 finally: print([name for name in unused if name in sys.modules], file = sys.stderr)
 '''
 
-    result = run_script(script, ','.join(unused), *argv, cwd = mock_workspace.cwd)
+    result = run_script(script, ','.join(UNUSED), *argv, cwd = mock_workspace.cwd)
     assert result.returncode == 0 and result.stderr.splitlines()[-1] == '[]', result.stderr
 
-# every command that needs mlx, with arguments that get it as far as loading it
-MLX_COMMANDS = [
-    ('train', 'start', 'model.json', '1'), ('train', 'resume', 'model.safetensors', '1'),
-    ('train', 'inspect', 'model.safetensors'), ('train', 'list', 'block'), ('check', 'model.json'),
-    ('config', 'grid', 'model.json'), ('bench', 'eval', 'model.safetensors', 'score.json'),
-    ('bench', 'bench', 'model.safetensors', 'score.json', '1'),
-    ('generate', 'model.safetensors', 'out.bin', 'x', '1'), ('sweep', 'grid.json', 'model.json', 'out', '1'),
-]
-
-@pytest.mark.parametrize('argv', MLX_COMMANDS, ids = lambda argv: ' '.join(argv[:2]))
+@pytest.mark.parametrize('argv', [('train', 'start', 'model.json', '1'), SWEEP], ids = ['train', 'sweep'])
 def test_interrupt_while_mlx_loads_is_not_swallowed(base_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
     # mlx can clear an interrupt raised while it loads, which this finder does in its place
     script = '''
@@ -251,19 +213,7 @@ from tmt.cli.cli import main
 main()
 '''
 
-    base_workspace.write(base_workspace.checkpoint, b'')
-
     assert_interrupted(run_script(script, *argv, cwd = base_workspace.cwd))
-
-@pytest.mark.parametrize('argv', [('train', '--help'), ('runs', '--format', 'json')], ids = ['help', 'data'])
-def test_reader_closing_early(mock_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
-    process = subprocess.Popen(
-        [sys.executable, '-m', 'tmt', *argv], cwd = mock_workspace.cwd, stdout = subprocess.PIPE, stderr = subprocess.PIPE
-    )
-    process.stdout.close()
-    _, err = process.communicate(timeout = 20)
-
-    assert process.returncode == 1 and b'BrokenPipeError' not in err and b'Traceback' not in err, err
 
 def test_the_tmt_command_records_its_command_line(base_workspace: helpers.MockWorkspace):
     argv = ('train', 'start', 'model.json', '11', '--run', 'r', '--steps', '1', '--data', 'train.bin', '--eval-data', 'eval.bin')

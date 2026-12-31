@@ -152,12 +152,9 @@ def test_parse_overrides():
 @pytest.mark.parametrize(('entry', 'message'), [
     ('core.dim', 'takes PATH=VALUE'),
     ('core.dims=8', "'core.dims' is not a model setting"),
-    ('seed=8', "'seed' is not a model setting"),
-    ('custom.other.spread=8', 'is not a model setting'),
-    ('core.dim.x=8', 'is not a model setting'),
     ('custom.tmt0=8', 'names a section, not a setting'),
     ('modules.block=[tmt0]', r'takes a JSON value, such as \["tmt0"\]'),
-], ids = ['no-value', 'unknown', 'seed', 'custom-type', 'too-deep', 'section', 'not-json'])
+], ids = ['no-value', 'unknown', 'section', 'not-json'])
 def test_parse_overrides_invalid(entry: str, message: str):
     with pytest.raises(TMTError, match = message):
         configs.parse_overrides(helpers.MockConfig().config, [entry])

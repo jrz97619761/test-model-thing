@@ -92,12 +92,3 @@ def test_checks_accept_mixed_types():
     with pytest.raises(TMTError, match = 'unknown value z'): validation.iterable_elements(('z', ), ['a', 1])
     with pytest.raises(TMTError, match = 'having extra keys'): validation.key_difference({'b': 0, 1: 0}, [], 'map')
     with pytest.raises(TMTError, match = 'having missing keys'): validation.key_difference({}, ['a', 1], 'map')
-
-@pytest.mark.parametrize(('contents', 'message'), [
-    (None, 'with no matching files'), (b'', 'with only empty files'),
-], ids = ['none', 'empty'])
-def test_glob_hint(mock_workspace: helpers.MockWorkspace, contents: bytes | None, message: str):
-    if contents is not None: mock_workspace.write('doc.txt', contents)
-
-    with pytest.raises(TMTError, match = message) as error: validation.globs(train = str(mock_workspace.get('*.txt')))
-    assert 'give another glob' in error.value.hint

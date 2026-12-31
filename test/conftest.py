@@ -1,6 +1,7 @@
 from __future__ import annotations
 import pytest
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,16 @@ def model_create() -> helpers.CreateModel:
             return Model(helpers.MockConfig().override(overrides).config)
 
     return create
+
+@pytest.fixture
+def stub_scores(monkeypatch: pytest.MonkeyPatch) -> helpers.StubScores:
+    from tmt.runtime import benchmark
+
+    def stub(scores: Iterable[float]) -> None:
+        upcoming = iter(scores)
+        monkeypatch.setattr(benchmark, 'bpb_score', lambda *args, **kwargs: {'full': {'bpb': next(upcoming)}})
+
+    return stub
 
 @pytest.fixture
 def model_snapshot() -> helpers.SnapshotModel:

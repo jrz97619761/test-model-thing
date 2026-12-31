@@ -292,7 +292,7 @@ def source(path: types.FilePath, loaded: model.Model, data: list[str], **setting
     '''What a benchmark result was measured on, and with.'''
     return {
         'checkpoint': str(Path(path).resolve()),
-        'opt_step': int(loaded.optimizer.opt.state['step'].item()),
+        'opt_step': loaded.opt_step,
         **settings,
         'environment': environment.record(model.classes(loaded.config), data)
     }

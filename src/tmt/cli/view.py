@@ -166,7 +166,7 @@ def record(run: report.Run, compared: report.Comparison, baseline: bool, curve: 
     }
 
     if curve: data['history'] = run.history
-    if sample and run.sample: data['sample'] = run.sample.path.read_bytes().decode('utf-8', errors = 'replace')
+    if sample and run.sample: data['sample'] = run.sample.text()
 
     return files.nullify(data)
 
@@ -180,8 +180,7 @@ def details(runs: list[report.Run], curve: bool, sample: bool) -> None:
 
         if sample and run.sample:
             click.echo(f'  sample at opt step {run.sample.opt_step}:')
-            text = run.sample.path.read_bytes().decode('utf-8', errors = 'replace')
-            for line in texts.printable(text).split('\n'): click.echo(f'    {line}')
+            for line in texts.printable(run.sample.text()).split('\n'): click.echo(f'    {line}')
 
 def show(
     runs: list[report.Run], layout: str, base: report.Run | None = None,

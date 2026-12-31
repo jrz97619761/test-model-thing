@@ -206,6 +206,7 @@ class ByteFiles:
         self.pattern = str(pattern)
 
     def get(self, size: int = -1) -> Iterator[bytes]:
+        validation.number(size, 'Byte budget', floats = False)
         remaining = size
 
         for path in self.paths:
@@ -249,3 +250,10 @@ class DummyByteFiles:
         self.pattern = pattern
         
     def filenames(self) -> list[str]: return []
+
+def data_record(data: ByteFiles | DummyByteFiles, max_bytes: int | None = None) -> dict[str, Any]:
+    '''What a run or a sweep records of a data set. A budget of -1 is recorded, None is not.'''
+    record = {'glob': data.pattern, 'files': data.filenames()}
+    if max_bytes is not None: record['max_bytes'] = max_bytes
+
+    return record

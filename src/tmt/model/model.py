@@ -138,6 +138,9 @@ class Model(nn.Module):
 
     # utility
 
+    @property
+    def opt_step(self) -> int: return int(self.optimizer.opt.state['step'].item())
+
     def count(self) -> int:
         return sum(value.size for _, value in util.tree_flatten(self.trainable_parameters()))
 

@@ -11,6 +11,7 @@ from tmt.runtime import records, report  # neither loads mlx
 
 from pathlib import Path
 
+import json
 import sys
 
 # commands
@@ -194,7 +195,6 @@ def train_inspect(checkpoint: Path):
     with the eval bpb and opt step it was kept at.
     '''
 
-    import json
     with interrupts.held():
         import tmt.runtime.runtime as runtime
 
@@ -240,7 +240,6 @@ def check_config(
     behave. Exits 1 if anything fails.
     '''
 
-    import json
     with interrupts.held():
         import tmt.runtime.check as check
         import tmt.runtime.checkpoint as checkpoint_tmt
@@ -281,7 +280,6 @@ def config_grid(paths: tuple[Path, ...], seeds: tuple[int, ...]):
     candidates than configs. hparams are included only when the configs differ in them.
     '''
 
-    import json
     with interrupts.held():
         import tmt.runtime.checkpoint as checkpoint_tmt
 
@@ -426,7 +424,7 @@ def runs(
     found = report.collect(paths, setup.warning)
 
     notes = [note for path in dict.fromkeys(paths) if (note := report.kept_best_note(path))]
-    for note in notes: setup.console().print(texts.escape(texts.one_line(note)), soft_wrap = True, highlight = False)
+    for note in notes: setup.note(texts.one_line(note))
 
     if baseline is not None: base = next(run for run in found if run.folder.resolve() == folders[0].resolve())
     found = report.ordered(found, sort, base)

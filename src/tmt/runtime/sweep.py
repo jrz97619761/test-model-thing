@@ -81,7 +81,8 @@ class SweepPlan(NamedTuple):
     @property
     def pending(self) -> list[SweepCandidate]:
         '''The candidates left to train.'''
-        return [candidate for candidate in self.candidates if candidate.index not in self.done and not candidate.error]
+        done = self.done
+        return [candidate for candidate in self.candidates if candidate.index not in done and not candidate.error]
 
     @property
     def steps_to_train(self) -> int: return len(self.pending) * self.settings.updates
@@ -124,20 +125,9 @@ def sweep_record(plan: SweepPlan) -> dict[str, Any]:
         'model': checkpoint.validate_config(plan.config).dump(),
         'grid': plan.grid,
         'data': {
-            'train': {
-                'glob': plan.data.pattern,
-                'files': plan.data.filenames()
-            },
-            'eval': {
-                'glob': plan.eval_data.pattern,
-                'files': plan.eval_data.filenames(),
-                'max_bytes': settings.max_bytes
-            },
-            'dev': {
-                'glob': plan.dev_data.pattern,
-                'files': plan.dev_data.filenames(),
-                'max_bytes': settings.max_bytes
-            }
+            'train': checkpoint.data_record(plan.data),
+            'eval': checkpoint.data_record(plan.eval_data, settings.max_bytes),
+            'dev': checkpoint.data_record(plan.dev_data, settings.max_bytes)
         },
         'training': {
             'seed': settings.seed,
@@ -160,7 +150,7 @@ def recorded_sweep_settings(output: types.FilePath) -> dict[str, Any]:
     if not (output / 'sweep.json').is_file(): return {}  # the resume itself reports the missing file
 
     recorded = read_recorded(output)
-    with validation.from_file(output / 'sweep.json'): return runtime.recorded_reporting(recorded, 'sweep.json')
+    with validation.from_file(output / 'sweep.json'): return records.recorded_reporting(recorded, 'sweep.json')
 
 def sweep_differences(recorded: dict[str, Any], expected: dict[str, Any]) -> list[str]:
     differing = []
@@ -180,16 +170,13 @@ def sweep_differences(recorded: dict[str, Any], expected: dict[str, Any]) -> lis
     budget = recorded['data']['eval'].get('max_bytes')
     if budget != expected['data']['eval']['max_bytes']: differing.append(f'--length (was {budget})')
 
-    old, new = recorded['environment'], expected['environment']
-
+    # without the budget, which is compared above under its own flag
     for role, flag in (('train', '--data'), ('eval', '--eval-data'), ('dev', '--dev-data')):
-        was, now = (
-            environment.data_identity(record['data'][role]['files'], made['data'])
-            for record, made in ((recorded, old), (expected, new))
-        )
+        was, now = (records.recorded_identity(record, role, budget = False) for record in (recorded, expected))
         if was != now: differing.append(f'{flag} files')
 
-    differing += [f'the code of {name}' for name, value in new['sources'].items() if old['sources'].get(name) != value]
+    was, now = (record['environment']['sources'] for record in (recorded, expected))
+    differing += [f'the code of {name}' for name, value in now.items() if was.get(name) != value]
 
     return differing
 
@@ -239,6 +226,36 @@ def number_as_recorded(candidates: list[SweepCandidate], rows: list[dict[str, An
 
 # planning
 
+def warn_unused(settings: SweepSettings, axes: configs.GridAxes, callback: progress.Callback) -> None:
+    if ('seed', ) in axes:
+        callback(progress.Progress(warning = f'SEED {settings.seed} is unused, the grid lists seeds {axes[('seed', )]}'))
+
+    for setting in dict.fromkeys(entry.partition('=')[0] for entry in settings.overrides):
+        if tuple(setting.split('.')) in axes:
+            callback(progress.Progress(warning = f'--set {setting} has no effect, the grid lists that setting'))
+
+def grid_candidates(settings: SweepSettings, config: configs.Config, axes: configs.GridAxes) -> list[SweepCandidate]:
+    paths = list(axes)
+    combinations = list(itertools.product(*(axes[path] for path in paths)))
+    varied = [index for index, path in enumerate(paths) if len(axes[path]) > 1 and path != ('seed', )]
+
+    return [
+        sweep_candidate(index, settings.seed, paths, values, config)._replace(
+            label = ', '.join(f'{'.'.join(paths[i])}={json.dumps(values[i])}' for i in varied)
+        )
+        for index, values in enumerate(combinations, 1)
+    ]
+
+def resume_plan(plan: SweepPlan) -> SweepPlan:
+    '''The plan with the results its folder already holds, and its candidates numbered as they were.'''
+    rows = finished_rows(plan.output, sweep_record(plan))
+    candidates, finished = number_as_recorded(plan.candidates, rows)
+
+    for row in finished:  # the folder may have moved since these were written
+        row['run']['checkpoint'] = str(candidate_path(plan.output, plan.settings.name, row['run']['index']).resolve())
+
+    return plan._replace(candidates = candidates, finished = finished)
+
 def preflight_candidate(
     candidate: SweepCandidate, merges: tokenizers.Merges | None, held: list[list[bytes]], callback: progress.Callback
 ) -> SweepCandidate:
@@ -254,6 +271,19 @@ def preflight_candidate(
 
     return candidate
 
+def preflight_plan(plan: SweepPlan, callback: progress.Callback) -> SweepPlan:
+    settings, done = plan.settings, plan.done
+    held = [list(data.get(settings.max_bytes)) for data in (plan.eval_data, plan.dev_data)]
+    checked = []
+
+    for count, candidate in enumerate(plan.candidates):
+        callback(progress.Progress('preflight', progress.Count('candidate', count, len(plan.candidates))))
+
+        if candidate.index not in done: candidate = preflight_candidate(candidate, settings.merges, held, callback)
+        checked.append(candidate)
+
+    return plan._replace(candidates = checked)
+
 def plan_sweep(settings: SweepSettings, callback: progress.Callback = progress.ignore, resume: bool = False) -> SweepPlan:
     validation.string_filename(settings.name)
     runtime.TrainingRun.validate(
@@ -264,7 +294,6 @@ def plan_sweep(settings: SweepSettings, callback: progress.Callback = progress.i
     validation.not_checkpoint(settings.grid_path, 'a grid JSON such as grid.json')
     grid = files.read_json(settings.grid_path)
     axes = validate_grid(grid, config)
-    paths = list(axes)
 
     train_files = checkpoint.ByteFiles(settings.data)
     eval_files = checkpoint.ByteFiles(settings.eval_data).validate(settings.max_bytes, 'eval')
@@ -278,46 +307,17 @@ def plan_sweep(settings: SweepSettings, callback: progress.Callback = progress.i
             lambda: validation.path_empty(output)
         ], or_gate = True, msg = f'Sweep output folder \'{texts.escape(output)}\' is non-empty, choose a different folder or --resume it')
 
-    if ('seed', ) in axes:
-        callback(progress.Progress(warning = f'SEED {settings.seed} is unused, the grid lists seeds {axes[('seed', )]}'))
-
-    for setting in dict.fromkeys(entry.partition('=')[0] for entry in settings.overrides):
-        if tuple(setting.split('.')) in axes:
-            callback(progress.Progress(warning = f'--set {setting} has no effect, the grid lists that setting'))
-
-    combinations = list(itertools.product(*(axes[path] for path in paths)))
-    varied = [index for index, path in enumerate(paths) if len(axes[path]) > 1 and path != ('seed', )]
-
-    candidates = [
-        sweep_candidate(index, settings.seed, paths, values, config)._replace(
-            label = ', '.join(f'{'.'.join(paths[i])}={json.dumps(values[i])}' for i in varied)
-        )
-        for index, values in enumerate(combinations, 1)
-    ]
+    warn_unused(settings, axes, callback)
+    candidates = grid_candidates(settings, config, axes)
 
     used = {key: cls for candidate in candidates for key, cls in model.classes(candidate.config).items()}
     made_with = environment.record(used, [path for each in (train_files, eval_files, dev_files) for path in each.filenames()])
 
     plan = SweepPlan(settings, config, grid, candidates, [], made_with, train_files, eval_files, dev_files, output)
 
-    if resume:
-        rows = finished_rows(output, sweep_record(plan))
-        numbered = number_as_recorded(candidates, rows)
-        plan = plan._replace(candidates = numbered.candidates, finished = numbered.finished)
+    if resume: plan = resume_plan(plan)
 
-        for row in plan.finished:  # the folder may have moved since these were written
-            row['run']['checkpoint'] = str(candidate_path(output, settings.name, row['run']['index']).resolve())
-
-    held = [list(files_.get(settings.max_bytes)) for files_ in (eval_files, dev_files)]
-    checked = []
-
-    for count, candidate in enumerate(plan.candidates):
-        callback(progress.Progress('preflight', progress.Count('candidate', count, len(plan.candidates))))
-
-        if candidate.index not in plan.done: candidate = preflight_candidate(candidate, settings.merges, held, callback)
-        checked.append(candidate)
-
-    return plan._replace(candidates = checked)
+    return preflight_plan(plan, callback)
 
 # running
 
@@ -373,7 +373,7 @@ def sweep_best(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
 def record_failure(output: Path, candidate: SweepCandidate, kind: str, message: str) -> None:
     files.append_jsonl(output / 'failures.jsonl', {
         'index': candidate.index, 'settings': candidate.label, 'seed': candidate.seed,
-        'error': {'type': kind, 'msg': message}
+        'error': records.error_record(kind, message)
     })
 
 def sweep(
@@ -420,14 +420,12 @@ def sweep(
             'run': {
                 'start': start,
                 'status': status,
-                'error': {
-                    'type': error_type,
-                    'msg': error_msg
-                } if error_type else None
+                'error': records.error_record(error_type, error_msg)
             }
         })
 
     write_record()
+    done = plan.done
 
     if plan.pending:
         limited = 'at most ' if settings.time_limit is not None else ''  # a time limit can end a candidate early
@@ -437,7 +435,7 @@ def sweep(
     try:
         for candidate in plan.candidates:
             current = candidate.index
-            if current in plan.done: continue
+            if current in done: continue
 
             position = progress.Count('candidate', current, len(plan.candidates))
 

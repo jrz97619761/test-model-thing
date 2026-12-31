@@ -34,6 +34,12 @@ def test_byte_files_budget_needs_a_byte_pair(mock_workspace: helpers.MockWorkspa
     with pytest.raises(TMTError) as error: files.validate(1, 'eval')
     assert f'Byte documents (eval glob {pattern!r}, byte budget 1)' in str(error.value)
 
+@pytest.mark.parametrize('budget', [None, 4.5])
+def test_byte_files_budget_is_a_whole_number(mock_workspace: helpers.MockWorkspace, budget: float | None):
+    mock_workspace.write('doc', b'abcd')
+    with pytest.raises(TMTError, match = 'for Byte budget'):
+        ByteFiles(str(mock_workspace.get('doc'))).validate(budget)
+
 def test_byte_files_empty_selection_and_unmatched(mock_workspace: helpers.MockWorkspace):
     mock_workspace.write('empty', b'')
     mock_workspace.mkdir('directory')

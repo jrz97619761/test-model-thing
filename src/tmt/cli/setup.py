@@ -179,7 +179,7 @@ def report_settings_source(checkpoint: Path, source: Path | None) -> None:
     if source == checkpoint: return
 
     used = 'the defaults' if source is None else f'the data and reporting settings of {source}, without --keep-best'
-    console().print(escape(f'No manifest for {checkpoint}, using {used}'), soft_wrap = True, highlight = False)
+    note(f'No manifest for {checkpoint}, using {used}')
 
 # command validation
 
@@ -228,7 +228,7 @@ def check_output(output: Path, checkpoint: Path | None = None, data: Iterable[st
     # a moved or copied workspace holds the same data under paths the record does not name
     if hashes and output.stat().st_size:
         validation.require(
-            environment.data_hashes([output])[str(output)]['sha256'] not in hashes,
+            environment.content_hash(output) not in hashes,
             lambda: f'OUTPUT {texts.escape(output)} holds the same bytes as a data file of the checkpoint, so it is left as it is'
         )
 

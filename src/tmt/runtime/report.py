@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from tmt.runtime import records
 
-from tmt.util import validation, files, configs, environment
+from tmt.util import validation, files, configs
 from tmt.util.base import types, errors, texts
 
 import dataclasses
@@ -29,6 +29,8 @@ class Origin(NamedTuple):
 class Sample(NamedTuple):
     opt_step: int
     path: Path
+
+    def text(self) -> str: return self.path.read_bytes().decode('utf-8', errors = 'replace')
 
 @dataclasses.dataclass
 class Run:
@@ -141,7 +143,7 @@ def find(paths: Iterable[types.FilePath]) -> list[Path]:
 
 def kept_best_note(path: Path) -> str | None:
     '''Where to look for a kept best, which is listed as no run of its own.'''
-    if not path.is_file() or (records.manifest_dir(path) / 'manifest.json').is_file(): return None
+    if not path.is_file() or records.manifest_path(path).is_file(): return None
     if (owner := records.kept_by(path)) is None: return None
 
     try: best = records.kept_record(owner)
@@ -157,8 +159,7 @@ def sweep_scores(sweep: Path, warn: Callable[[str], None]) -> dict[tuple[str, st
     try:
         if (record := records.read_sweep(sweep)) is None: return {}  # no hashes, so the dev data is unknown
 
-        dev = record['data']['dev']
-        on = environment.data_identity(dev['files'], record['environment']['data'], dev['max_bytes'])
+        on = records.recorded_identity(record, 'dev')
         results = records.read_results(sweep)
 
     except DAMAGE:
@@ -199,11 +200,7 @@ def kept_score(run: Run, manifest: dict[str, Any]) -> Score | None:
     try:
         if (kept := records.kept_record(run.checkpoint)) is None: return run.best
 
-        if run.eval: on = run.eval.on
-        else:
-            data = manifest['data']['eval']
-            on = environment.data_identity(data['files'], manifest['environment']['data'], data['max_bytes'])
-
+        on = run.eval.on if run.eval else records.recorded_identity(manifest, 'eval')
         score = number(kept['bpb'])
         if kept.get('data') != on or (run.best and run.best.bpb <= score): return run.best
 
@@ -263,17 +260,17 @@ def load(folder: Path) -> Run:
 
 def collect(paths: Iterable[types.FilePath], warn: Callable[[str], None] = lambda _: None) -> list[Run]:
     runs = [load(folder) for folder in find(paths)]
-    shared = Counter(run.folder.parent.parent for run in runs)
+    shared = Counter(run.checkpoint.parent for run in runs)
 
     # each sweep is read once, however many of its candidates are listed
     sweeps = {sweep: sweep_scores(sweep, warn) for sweep in dict.fromkeys(run.checkpoint.parent.parent for run in runs)}
 
     for run in runs:
-        folder = run.folder.parent.parent
+        folder = run.checkpoint.parent
         run.name = os.path.relpath(run.checkpoint if shared[folder] > 1 else folder).removesuffix('.safetensors')
 
         # a candidate trained since its sweep has other weights than the ones its dev score was measured on
-        found = sweeps[run.checkpoint.parent.parent].get((run.checkpoint.parent.name, run.checkpoint.name))
+        found = sweeps[folder.parent].get((folder.name, run.checkpoint.name))
         if found and found.opt_step == run.step: run.dev = found.dev
 
     return runs
@@ -323,50 +320,51 @@ def weighted(runs: list[Run]) -> list[Run]:
     each = [(folder, run) for run in runs for folder in run.members or (run.folder, )]
     return [run for _, run in sorted(each, key = lambda pair: pair[0])]
 
+def repeat_key(run: Run) -> str | Path:
+    '''What runs that differ only in seed have in common.'''
+    if run.origin is None: return run.folder  # a run of unknown origin is not known to repeat any other
+
+    settings = sorted((name, value) for name, value in run.settings.items() if name != 'seed')
+    return repr((settings, run.origin, run.status, run.eval.on, run.dev and run.dev.on))
+
+def merged(group: list[Run]) -> Run:
+    '''One row for runs that differ only in seed, holding the mean and spread of their scores over seeds.'''
+    first = group[0]
+    seeds: dict[Any, list[Run]] = {}
+    for run in group: seeds.setdefault(run.settings.get('seed'), []).append(run)
+
+    # repeats of one seed are averaged first, so that running it twice does not count it twice
+    def over_seeds(score: Callable[[Run], float]) -> list[float]:
+        return [statistics.fmean(map(score, repeats)) for repeats in seeds.values()]
+
+    values = {'bpb': over_seeds(lambda run: run.eval.bpb), 'best': over_seeds(lambda run: run.best.bpb)}
+    if first.dev: values['dev'] = over_seeds(lambda run: run.dev.bpb)
+
+    means = {name: statistics.fmean(each) for name, each in values.items()}
+    speeds = [run.speed for run in group if run.speed]
+    steps = [run.step for run in group]  # these differ under a time limit
+
+    return dataclasses.replace(
+        first,
+        name = first.name if len(group) == 1 else f'{first.name} +{len(group) - 1}',
+        step = first.step if len(set(steps)) == 1 else round(statistics.fmean(steps)),
+        speed = statistics.median(speeds) if speeds else None,
+        eval = Score(means['bpb'], first.eval.on), best = Score(means['best'], first.best.on),
+        dev = first.dev and Score(means['dev'], first.dev.on),
+        settings = {name: value for name, value in first.settings.items() if name != 'seed'},
+        members = tuple(run.folder for run in group), seeds = len(seeds),
+        spread = {name: statistics.stdev(each) for name, each in values.items() if len(each) > 1 and all(map(math.isfinite, each))}
+    )
+
 def by_seed(runs: list[Run]) -> list[Run]:
-    '''One row for each set of runs that differ only in seed, holding the mean and spread of their scores over seeds.'''
+    '''One row for each set of runs that differ only in seed.'''
     groups: dict[str | Path, list[Run]] = {}
 
     for run in runs:
-        if run.eval is None: continue
-        key: str | Path = run.folder  # a run of unknown origin is not known to repeat any other
+        if run.eval is not None: groups.setdefault(repeat_key(run), []).append(run)
 
-        if run.origin is not None:
-            settings = sorted((name, value) for name, value in run.settings.items() if name != 'seed')
-            key = repr((settings, run.origin, run.status, run.eval.on, run.dev and run.dev.on))
-
-        groups.setdefault(key, []).append(run)
-
-    rows = []
-    for group in groups.values():
-        first = group[0]
-        seeds: dict[Any, list[Run]] = {}
-        for run in group: seeds.setdefault(run.settings.get('seed'), []).append(run)
-
-        # repeats of one seed are averaged first, so that running it twice does not count it twice
-        def over_seeds(score: Callable[[Run], float]) -> list[float]:
-            return [statistics.fmean(map(score, repeats)) for repeats in seeds.values()]
-
-        values = {'bpb': over_seeds(lambda run: run.eval.bpb), 'best': over_seeds(lambda run: run.best.bpb)}
-        if first.dev: values['dev'] = over_seeds(lambda run: run.dev.bpb)
-
-        means = {name: statistics.fmean(each) for name, each in values.items()}
-        speeds = [run.speed for run in group if run.speed]
-        steps = [run.step for run in group]  # these differ under a time limit
-
-        rows.append(dataclasses.replace(
-            first,
-            name = first.name if len(group) == 1 else f'{first.name} +{len(group) - 1}',
-            step = first.step if len(set(steps)) == 1 else round(statistics.fmean(steps)),
-            speed = statistics.median(speeds) if speeds else None,
-            eval = Score(means['bpb'], first.eval.on), best = Score(means['best'], first.best.on),
-            dev = first.dev and Score(means['dev'], first.dev.on),
-            settings = {name: value for name, value in first.settings.items() if name != 'seed'},
-            members = tuple(run.folder for run in group), seeds = len(seeds),
-            spread = {name: statistics.stdev(each) for name, each in values.items() if len(each) > 1 and all(map(math.isfinite, each))}
-        ))
-
-    return rows + [run for run in runs if run.eval is None]  # nothing to average, but still a run
+    # a run without an eval score has nothing to average, but is still a run
+    return [merged(group) for group in groups.values()] + [run for run in runs if run.eval is None]
 
 # settings
 

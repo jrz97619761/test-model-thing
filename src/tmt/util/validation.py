@@ -173,6 +173,13 @@ def key_exists(key: Any, map: Any, name: str = 'Key') -> None:
 
     require(key in map, lambda: texts.VAL_DICT_KEY(name, key, map))
 
+def member(map: Any, key: str, tp: Any, name: str) -> Any:
+    '''The value at a key of a record, which has to be there with the given type. `name` is its full name.'''
+    value = map.get(key)
+    instance(value, tp, name)
+
+    return value
+
 def key_difference(actual: Any, expected: Any, name: str, missing = True, extra = True, banned: Any = []) -> None:
     mapping(actual)
     iterable(expected)

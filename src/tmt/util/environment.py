@@ -110,6 +110,8 @@ def data_hashes(paths: Iterable[types.FilePath]) -> dict[str, dict[str, Any]]:
 
     return hashes
 
+def content_hash(path: types.FilePath) -> str: return data_hashes([path])[str(path)]['sha256']
+
 # data identity
 
 def data_identity(paths: list[str], hashes: dict[str, Any], max_bytes: int | None = None) -> str:

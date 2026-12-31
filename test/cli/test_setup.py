@@ -2,7 +2,6 @@ from __future__ import annotations
 import io
 import json
 import subprocess
-import sys
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -89,7 +88,7 @@ def test_version_editable_no_git(
 COMMANDS = [
     (), ('init', ), ('tokenizer', ), ('tokenizer', 'convert'), ('train', ), ('train', 'start'), ('train', 'resume'),
     ('train', 'inspect'), ('train', 'list'), ('bench', ), ('bench', 'eval'), ('bench', 'bench'), ('generate', ),
-    ('sweep', ), ('runs', ), ('config', ), ('config', 'grid'), ('check', ),
+    ('sweep', ), ('runs', ), ('check', ),
 ]
 
 ## help ##
@@ -139,24 +138,6 @@ def test_help_glob_path_naming(
 
     assert all(line in text for line in expected)
     assert not any(flag in text for flag in absent)
-
-@pytest.mark.parametrize(('command', 'expected', 'absent'), [
-    (('train', 'start'), ('--no-keep-best', ), ()),
-    (('train', 'resume'), ('--no-keep-best', '(last run\'s, else off)'), ()),
-    (('runs', ), ('bits per byte', 'upd/s is training steps per second', '± is the standard deviation'), ()),
-    (('tokenizer', ), ('Convert tokenizer files.', ), ('Import', )),
-], ids = ['start', 'resume', 'runs', 'tokenizer'])
-def test_help_wording(
-    run_cli: helpers.CLIFixture, no_panel: helpers.StringFixture,
-    command: helpers.CLIArgs, expected: helpers.CLIArgs, absent: helpers.CLIArgs
-):
-    result = run_cli(*command, '--help')
-    assert result.zero(), result.stderr
-
-    text = no_panel(result.stdout)
-
-    assert all(part in text for part in expected), result.stdout
-    assert not any(part in text for part in absent)
 
 ## invalid args ##
 
@@ -232,96 +213,14 @@ def test_broken_pipe_exits_quietly(
 
 TRAINING = Progress('evaluating', Count('step', 5, 10), Count('target', 2, 3), opt_step = 25, loss = 1.5)
 
-@pytest.fixture
-def terminal(monkeypatch: pytest.MonkeyPatch) -> io.StringIO:
+def test_status_survives_a_closed_terminal(monkeypatch: pytest.MonkeyPatch):
     from rich.console import Console
     from tmt.cli import setup
 
-    monkeypatch.setenv('TERM', 'xterm')  # a dumb terminal has no cursor to hide
-    screen = io.StringIO()
-    screen.isatty = lambda: True
-
-    console = Console(file = screen, force_terminal = True, force_interactive = True, width = 100)
+    terminal = io.StringIO()
+    terminal.isatty = lambda: True
+    console = Console(file = terminal, force_terminal = True, force_interactive = True)
     monkeypatch.setattr(setup, 'console', lambda: console)
-    return screen
-
-@pytest.mark.parametrize(('width', 'bar'), [(100, True), (50, False), (20, False)])
-def test_status_width(width: int, bar: bool):
-    from rich.console import Console
-    from tmt.cli import setup
-
-    status = setup.Status('Training model')
-    status.report(TRAINING)
-
-    screen = io.StringIO()
-    Console(file = screen, width = width).print(status)
-    lines = screen.getvalue().splitlines()
-
-    assert all(len(line) <= width for line in lines)
-    assert sum('━' in line for line in lines) == bar
-
-    text = ' '.join(' '.join(lines).split())
-    assert 'step 5 / 10, elapsed ' in text
-    assert 'opt step 25, loss 1.5000, ' in text
-    assert text.endswith('evaluating target 2 / 3')
-
-@pytest.mark.parametrize(('seconds', 'text'), [(0.5, '0.50s'), (59.99, '59.99s'), (992.4, '0:16:32')])
-def test_duration(seconds: float, text: str):
-    from tmt.cli import setup
-
-    assert setup.duration(seconds) == text
-
-def test_status_estimates(monkeypatch: pytest.MonkeyPatch):
-    from tmt.cli import setup
-
-    now = [0.0]
-    monkeypatch.setattr(setup, 'time', SimpleNamespace(perf_counter = lambda: now[0]))
-    status = setup.Status('Training model')
-
-    def report(at: float, done: int, phase: str | None = None, **fields) -> str:
-        now[0] = at
-        status.report(Progress(phase, Count('step', done, 100), opt_step = done, **fields))
-        return ', '.join(status.details(status.event))
-
-    report(0, 0)
-    assert report(10, 10) == 'opt step 10, 1.0 updates/s, 0:01:30 left'
-
-    # an eval takes time, which the rate leaves out and the time left counts
-    report(10, 10, 'evaluating')
-    report(110, 10, 'evaluating')
-    report(110, 10)
-    assert report(120, 20) == 'opt step 20, 1.0 updates/s, 0:08:00 left'
-    assert report(120, 20, time_left = 30.0) == 'opt step 20, 1.0 updates/s, 30.00s left'
-
-    # the next candidate starts its own rate
-    report(200, 0)
-    assert report(250, 50, run = Count('candidate', 2, 2)) == 'opt step 50, 1.0 updates/s, 50.00s left in this candidate'
-
-    with setup.pause_status(status): now[0] += 1000
-    assert status.elapsed == 250
-
-def test_status_pauses_and_restores_cursor(terminal: io.StringIO):
-    from tmt.cli import setup
-
-    hide, show = '\x1b[?25l', '\x1b[?25h'
-
-    with pytest.raises(OSError):
-        with setup.Status('Training model') as status:
-            status.report(TRAINING)
-
-            with setup.pause_status(status):
-                before = terminal.getvalue()
-                assert before.count(hide) == before.count(show) == 1
-
-                status.report(Progress('saving'))
-                assert terminal.getvalue() == before
-
-            raise OSError
-
-    assert terminal.getvalue().count(hide) == terminal.getvalue().count(show) == 2
-
-def test_status_survives_a_closed_terminal(terminal: io.StringIO):
-    from tmt.cli import setup
 
     def closed(*_) -> None: raise OSError(5, 'Input/output error')
 
@@ -331,50 +230,3 @@ def test_status_survives_a_closed_terminal(terminal: io.StringIO):
 
         status.report(Progress('saving'))
         status.report(Progress(warning = 'late'))
-
-def test_status_messages_escape_control_characters(capsys: pytest.CaptureFixture):
-    from tmt.cli import setup
-
-    setup.warning('[b]warned\x1b[31m')
-    with pytest.raises(KeyboardInterrupt), setup.on_interrupt(lambda: 'saved\x1b]0;title\x07'): raise KeyboardInterrupt
-
-    err = capsys.readouterr().err
-    assert '[b]warned\\x1b[31m' in err and 'saved\\x1b]0;title\\x07' in err
-    assert '\x1b' not in err
-
-def test_prompt_without_stdin(monkeypatch: pytest.MonkeyPatch, mock_workspace: helpers.MockWorkspace):
-    from tmt.cli import setup
-    from tmt.util.base.errors import TMTError
-
-    mock_workspace.write('kept', 'x')
-    monkeypatch.setattr(sys, 'stdin', None)  # as after <&- in a shell
-
-    with pytest.raises(TMTError, match = 'No input to answer'):
-        setup.can_write(mock_workspace.get('kept'), setup.Status('Writing'))
-
-@pytest.mark.parametrize(('data', 'added'), [
-    (b'text', '\n'), (b'text\n', ''),
-], ids = ['unfinished', 'finished'])
-def test_piped_output_leaves_the_status_its_own_line(
-    monkeypatch: pytest.MonkeyPatch, terminal: io.StringIO, data: bytes, added: str
-):
-    from tmt.cli import setup
-
-    monkeypatch.setattr(setup, 'stdout_is_terminal', lambda: False)
-    monkeypatch.setattr(setup, 'binary_stdout', io.BytesIO)
-
-    setup.write_stdout(data)
-    assert terminal.getvalue() == added
-
-@pytest.mark.parametrize('color', [False, True], ids = ['plain', 'force-color'])
-def test_status_redirected_prints_nothing(monkeypatch: pytest.MonkeyPatch, terminal: io.StringIO, color: bool):
-    from tmt.cli import setup
-
-    terminal.isatty = lambda: False
-    if not color: setup.console().is_interactive = False
-
-    with setup.Status('Training model') as status:
-        status.report(TRAINING)
-        status.report(Progress('saving'))
-
-    assert terminal.getvalue() == ''

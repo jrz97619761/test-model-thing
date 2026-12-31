@@ -3,6 +3,11 @@ from __future__ import annotations
 from tmt.model import model, tokenizers
 
 from tmt.runtime import benchmark, check, checkpoint, records
+from tmt.runtime.lineage import Inherited, Lineage, extend_lineage, inherited
+
+# not used here, but part of what this module offers
+from tmt.runtime.lineage import lineage_to
+from tmt.runtime.records import manifest_settings, recorded_reporting, recorded_settings
 
 from tmt.util import validation, files, configs, progress, environment, interrupts
 from tmt.util.base import types, texts, errors
@@ -15,7 +20,6 @@ from typing import Any, NamedTuple
 import math
 import time
 import sys
-import typing
 
 # util
 
@@ -89,97 +93,6 @@ def generate(
 
     return bytes(generated)
 
-# manifests
-
-def recorded_reporting(record: dict[str, Any], name: str) -> dict[str, Any]:
-    settings = {}
-
-    for option, key, cls in (('intervals', 'intervals', configs.Intervals), ('sample', 'sampling', configs.Sampling)):
-        if (values := record.get(key)) is None: continue
-
-        validation.instance(values, dict, f'{name}.{key}')
-        validation.key_difference(values, cls._fields, f'{name}.{key}')
-        for field, tp in typing.get_type_hints(cls).items(): validation.instance(values[field], tp, f'{name}.{key}.{field}')
-        settings[option] = cls(**values)
-
-    return settings
-
-def recorded_settings(path: types.FilePath) -> dict[str, Any]:
-    '''The data and reporting settings of the checkpoint's last run, named as train resume names them.'''
-    if (source := records.settings_source(path)) is None: return {}
-
-    with validation.from_file(records.manifest_dir(source) / 'manifest.json'):
-        return manifest_settings(records.read_manifest(source), keep_best = source == Path(path))
-
-def manifest_settings(manifest: dict[str, Any], keep_best: bool) -> dict[str, Any]:
-    settings = {}
-    if keep_best and manifest['training'].get('keep_best'): settings['keep_best'] = True
-
-    if (data := manifest.get('data')) is not None:
-        validation.instance(data, dict, 'manifest.data')
-        for name, role in (('data', 'train'), ('eval_data', 'eval')):
-            validation.instance(data.get(role), dict, f'manifest.data.{role}')
-            validation.instance(data[role].get('glob'), str, f'manifest.data.{role}.glob')
-            settings[name] = data[role]['glob']
-
-        budget = data['eval'].get('max_bytes')
-        validation.number(budget, 'manifest.data.eval.max_bytes', floats = False)
-        if budget > 0: settings['length'] = budget  # a library run can read whole files, which no --length says
-
-    return {**settings, **recorded_reporting(manifest, 'manifest')}
-
-# lineage: the stretches of training behind a checkpoint, oldest first, each with its data identity, its code
-# sources and the opt step it reached. One that ran to the end of a time limit also holds what was asked of it.
-
-type Lineage = list[dict[str, Any]]
-
-def lineage_to(lineage: Lineage, opt_step: int) -> Lineage | None:
-    '''The training that led to a checkpoint at opt_step, or None when the record stops short of it.'''
-    kept, reached = [], 0
-
-    for segment in lineage:
-        if reached >= opt_step: break
-
-        # taken part way, as a kept best can be, so what was asked of the segment does not describe it
-        if segment['end'] > opt_step: segment = {'data': segment['data'], 'sources': segment['sources'], 'end': opt_step}
-
-        kept.append(segment)
-        reached = segment['end']
-
-    return kept if reached == opt_step else None
-
-def extend_lineage(
-    lineage: Lineage, data: str, sources: dict[str, str], end: int, asked: dict[str, Any] | None = None
-) -> Lineage:
-    '''Adds the training that reached `end`. It stays a segment of its own, even on the same data and code as
-    the one before it, since a resume starts the data again.'''
-    if end == (lineage[-1]['end'] if lineage else 0): return lineage
-
-    segment = {'data': data, 'sources': sources, 'end': end}
-    if asked: segment['asked'] = asked
-
-    return [*lineage, segment]
-
-class Inherited(NamedTuple):
-    '''What a resume carries forward from the last manifest, None where that does not say.'''
-    init_seed: int | None = None
-    lineage: Lineage | None = None
-
-def inherited(path: types.FilePath, opt_step: int) -> Inherited:
-    if (source := records.settings_source(path)) is None: return Inherited()
-
-    # a damaged manifest must not stop a resume that takes nothing else from it
-    try:
-        training = records.read_manifest(source)['training']
-        seed, lineage = training.get('init_seed'), training.get('lineage')
-
-        validation.seed(seed)
-        if lineage is not None: lineage = lineage_to(lineage, opt_step)
-
-    except (errors.TMTError, KeyError, TypeError): return Inherited()
-
-    return Inherited(seed, lineage)
-
 # training run
 
 class Abandoned(Exception):
@@ -219,15 +132,8 @@ def run_manifest(
         'tokenizer': tokenizer,  # a hash of the merges, or None for bytes
         'environment': made_with,
         'data': {
-            'train': {
-                'glob': train_files.pattern,
-                'files': train_files.filenames()
-            },
-            'eval': {
-                'glob': eval_files.pattern,
-                'files': eval_files.filenames(),
-                'max_bytes': max_bytes
-            }
+            'train': checkpoint.data_record(train_files),
+            'eval': checkpoint.data_record(eval_files, max_bytes)
         },
         'training': {
             'seed': seed,
@@ -250,10 +156,7 @@ def run_manifest(
             'start': start,
             'checkpoint': checkpoint_path,
             'status': status,
-            'error': {
-                'type': error_type,
-                'msg': error_msg
-            } if error_type else None
+            'error': records.error_record(error_type, error_msg)
         }
     }
 
@@ -354,7 +257,7 @@ class TrainingRun:
         self.warned = False
 
     @property
-    def opt_step(self) -> int: return int(self.model.optimizer.opt.state['step'].item())
+    def opt_step(self) -> int: return self.model.opt_step
 
     @staticmethod
     def validate(
@@ -499,13 +402,13 @@ class TrainingRun:
         checkpoint.save(self.best_path, self.model, self.config, self.model.tokenizer.mergelist())
 
         # a manifest under the best's own name describes weights that are gone now
-        stale = records.manifest_dir(self.best_path) / 'manifest.json'
+        stale = records.manifest_path(self.best_path)
         if stale.is_file(): stale.rename(stale.with_name(f'manifest_old_{self.stamp.file}.json'))
 
         self.best = files.write_json(self.manifest_dir / 'best.json', {
             'bpb': score, 'opt_step': self.opt_step,
             'files': self.eval_files.filenames(), 'max_bytes': self.max_bytes, 'data': self.eval_identity,
-            'sha256': environment.data_hashes([self.best_path])[str(self.best_path)]['sha256']
+            'sha256': environment.content_hash(self.best_path)
         })
 
     def save(self) -> None:
@@ -606,6 +509,23 @@ class TrainingRun:
         self.check_interrupt()
         validation.bounded(self.completed, 'ne', start, err = 'Failed to locate valid training targets')
 
+    def prepare_logs(self) -> None:
+        '''Starts empty logs, or on a resume drops the rows the checkpoint does not hold.'''
+        dropped = 0
+
+        for name in ('loss.jsonl', 'samples.jsonl', 'eval.jsonl'):
+            log = self.manifest_dir / name
+            if self.resume:
+                dropped += drop_unsaved(log, self.initial_opt_step, self.stamp.file)
+                with log.open('a'): pass
+            else:
+                files.write_text(log, '')
+
+        if dropped: self.callback(progress.Progress(warning =
+            f'Set aside {dropped} log row(s) past opt step {self.initial_opt_step}, which the checkpoint does not hold. '
+            f'The logs as they were are the *_old_{self.stamp.file}.jsonl files in {self.manifest_dir}'
+        ))
+
     def run(self) -> model.Model:
         def interrupt(*_): self.interrupted = True
 
@@ -620,20 +540,7 @@ class TrainingRun:
             if self.resume and (current := self.manifest_dir / 'manifest.json').exists():
                 files.write_bytes(self.manifest_dir / f'manifest_old_{self.stamp.file}.json', current.read_bytes())
 
-            dropped = 0
-
-            for name in ('loss.jsonl', 'samples.jsonl', 'eval.jsonl'):
-                log = self.manifest_dir / name
-                if self.resume:
-                    dropped += drop_unsaved(log, self.initial_opt_step, self.stamp.file)
-                    with log.open('a'): pass
-                else:
-                    files.write_text(log, '')
-
-            if dropped: self.callback(progress.Progress(warning =
-                f'Set aside {dropped} log row(s) past opt step {self.initial_opt_step}, which the checkpoint does not hold. '
-                f'The logs as they were are the *_old_{self.stamp.file}.jsonl files in {self.manifest_dir}'
-            ))
+            self.prepare_logs()
 
             # a record left by an earlier run of this name would let a resume replace that run's best
             if not self.resume: (self.manifest_dir / 'best.json').unlink(missing_ok = True)
@@ -685,13 +592,13 @@ def inspect(path: types.FilePath) -> dict[str, Any]:
     model, config = checkpoint.load(path)
 
     summary = {
-        'opt_step': int(model.optimizer.opt.state['step'].item()),
+        'opt_step': model.opt_step,
         'param_count': model.count(),
         'config': checkpoint.validate_config(config).dump(),
         'run': None
     }
 
-    with validation.from_file(records.manifest_dir(path) / 'manifest.json'): data = records.read_manifest(path)
+    with validation.from_file(records.manifest_path(path)): data = records.read_manifest(path)
 
     if data is not None:
         summary['run'] = {

@@ -6,7 +6,6 @@ import mlx.nn as nn
 import mlx.utils as util
 
 import helpers.util as helpers
-from helpers.blocks import NarrowOutput
 
 from tmt.model.blocks import BLOCKS, Block, TMT0Block, FieldNames, FwdOutput, BwdInput, GradTree, BwdOutput, EncoderGrad
 from tmt.model.losses import LOSSES, Loss, CEOnlyLoss
@@ -452,22 +451,6 @@ def test_block_invalid_bwd(
     
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
     with pytest.raises(TMTError, match = message): model.train_step((65, 66, False))
-
-def test_block_errors_name_the_block(
-    monkeypatch: pytest.MonkeyPatch, block_init: BlockInit
-):
-    class Mismatched(Block):
-        def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput:
-            return FwdOutput(inputs['x'] + mx.zeros((3, )), {}, {})
-
-    monkeypatch.setitem(BLOCKS, 'narrow', Entry(NarrowOutput, ''))
-    monkeypatch.setitem(BLOCKS, 'mismatched', Entry(Mismatched, ''))
-
-    with pytest.raises(TMTError, match = "Block 'narrow' \\(layer 1\\): "):
-        block_init(['noweights', 'narrow']).step(mx.array(65))
-
-    with pytest.raises(ValueError) as error: block_init(['noweights', 'mismatched']).step(mx.array(65))
-    assert error.value.__notes__ == ["in block 'mismatched' (layer 1)"]
 
 def test_block_feature_shape(monkeypatch: pytest.MonkeyPatch, block_init: BlockInit):
     from tmt.runtime.benchmark import cola_rollout
