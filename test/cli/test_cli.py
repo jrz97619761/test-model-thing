@@ -965,3 +965,21 @@ def test_check_finds_broken_blocks(
     assert result.code == 1, result.stderr
     assert any(line.startswith('FAIL') and message in line for line in result.stdout.splitlines()), result.stdout
     assert set(base_workspace.iternames()) == {'model.json', 'grid.json', 'train.bin', 'eval.bin', 'dev.bin'}
+
+def test_sweep_dry_run(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setitem(BLOCKS, 'broken', Entry(WrongShape, ''))
+    base_workspace.write('grid.json', json.dumps({'modules': {'block': [['tmt0'], ['broken']]}, 'seed': [11]}))
+
+    result = run_cli(
+        'sweep', 'grid.json', 'model.json', 'out', '5', '--dry-run',
+        '--data', 'train.bin', '--eval-data', 'eval.bin', '--dev-data', 'dev.bin'
+    )
+    assert result.code == 1, result.stderr
+    assert 'SEED 5 is unused' in result.stderr
+
+    rows = result.stdout.splitlines()
+    assert rows[1].rstrip().endswith('ok') and "FAIL: Block 'broken' (layer 0)" in rows[2]
+    assert rows[-1] == '1 of 2 candidates failed. Nothing was trained.'
+    assert not base_workspace.exists('out')

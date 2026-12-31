@@ -174,3 +174,14 @@ def check_result(result: dict, loaded: str) -> None:
         if len(low) < len(similarity): parts.append(f'{'others' if low else 'all'} 1.00')
 
         print(f'info  trace vs full BPTT (cosine): {', '.join(parts)}')
+
+def sweep_plan(plan) -> None:
+    '''The candidates a sweep would train, and whether each passed its preflight.'''
+    rows = [
+        [str(candidate.index), label, str(candidate.seed), '-' if count is None else f'{count:,}', f'FAIL: {error}' if error else 'ok']
+        for candidate, label, count, error in zip(plan.candidates, plan.labels, plan.params, plan.errors)
+    ]
+    table(['#', 'settings', 'seed', 'params', 'preflight'], [[texts.printable(value) for value in row] for row in rows])
+
+    if plan.failed: print(f'{len(plan.failed)} of {len(plan.candidates)} candidates failed. Nothing was trained.')
+    else: print(f'{len(plan.candidates)} candidates passed. Nothing was trained.')

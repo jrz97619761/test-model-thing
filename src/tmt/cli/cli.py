@@ -413,15 +413,20 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 @click.option('--name', type = str, default = 'model', help = 'Base model checkpoint name')
 @setup.opt_set()
 @setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path, used by every candidate')
+@click.option('--dry-run', is_flag = True, help = 'List and check the candidates without training them')
+@click.pass_context
 def sweep(
-    grid: Path, config: Path, output: Path, seed: int,
+    ctx: click.Context, grid: Path, config: Path, output: Path, seed: int,
     data: str, eval_data: str, dev_data: str,
     intervals: configs.Intervals, sample: configs.Sampling,
-    length: int, steps: int, name: str, overrides: tuple[str, ...], bpe: Path | None
+    length: int, steps: int, name: str, overrides: tuple[str, ...], bpe: Path | None, dry_run: bool
 ):
     '''Sweep through, train, and compare models of various configurations.
 
     --set changes the base config. The grid's own values still apply on top of it.
+
+    Every candidate is built and trained for two steps first, so a broken one stops the sweep before
+    it starts.
     '''
 
     import tmt.runtime.runtime as runtime
@@ -430,6 +435,20 @@ def sweep(
 
     setup.check_training(seed, intervals, sample, length, steps)
     validation.globs(train = data, eval = eval_data, dev = dev_data)
+
+    if dry_run:
+        with setup.Status('Checking grid') as status:
+            plan = runtime.plan_sweep(
+                data, eval_data, dev_data,
+                grid, config, output,
+                name, seed, steps,
+                intervals, sample, length, callback = status.report,
+                overrides = overrides, merges = setup.load_bpe(bpe)
+            )
+
+        view.sweep_plan(plan)
+        if plan.failed: ctx.exit(1)
+        return
 
     with setup.Status('Sweeping through grid') as status:
         best = runtime.sweep(

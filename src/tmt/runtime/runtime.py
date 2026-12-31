@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from tmt.model import model, tokenizers
 
-from tmt.runtime import benchmark, checkpoint
+from tmt.runtime import benchmark, check, checkpoint
 
 from tmt.util import validation, files, configs, progress
 from tmt.util.base import types, texts
@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterable, NamedTuple
 
 import itertools
+import json
 import math
 import time
 import threading
@@ -647,14 +648,33 @@ def sweep_best(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     scored = [row for row in rows if math.isfinite(row['eval']['full']['bpb'])]
     return min(scored, key = lambda row: row['eval']['full']['bpb'], default = None)
 
-def sweep(
+class SweepPlan(NamedTuple):
+    '''Everything a sweep works out, and checks, before it writes anything.'''
+    config: configs.Config
+    grid: configs.Grid
+
+    candidates: list[SweepCandidate]
+    labels: list[str]           # each candidate's swept settings
+    params: list[int | None]
+    errors: list[str | None]    # why a candidate failed its preflight
+
+    data: checkpoint.ByteFiles
+    eval_data: checkpoint.ByteFiles
+    dev_data: checkpoint.ByteFiles
+    output: Path
+
+    @property
+    def failed(self) -> list[tuple[int, str, str]]:
+        return [(c.index, label, error) for c, label, error in zip(self.candidates, self.labels, self.errors) if error]
+
+def plan_sweep(
     data: types.FilePath, eval_data: types.FilePath, dev_data: types.FilePath,
     grid_path: types.FilePath, config_path: types.FilePath, output_path: types.FilePath,
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1, callback: progress.Callback = progress.ignore,
     overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None
-) -> dict[str, Any] | None:
+) -> SweepPlan:
     validation.string_filename(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
     config = checkpoint.load_config(config_path, overrides)
@@ -662,7 +682,6 @@ def sweep(
     grid = files.read_json(grid_path)
     axes = validate_grid(grid, config)
     paths = list(axes)
-    candidates = math.prod(len(values) for values in axes.values())
 
     train_files = checkpoint.ByteFiles(data)
     eval_files = checkpoint.ByteFiles(eval_data).validate(max_bytes, 'eval')
@@ -673,6 +692,54 @@ def sweep(
         lambda: validation.path_notexists(output),
         lambda: validation.path_empty(output)
     ], or_gate = True, msg = f'Sweep output folder \'{texts.escape(output)}\' is non-empty, choose a different folder')
+
+    if ('seed', ) in axes:
+        callback(progress.Progress(warning = f'SEED {seed} is unused, the grid lists seeds {axes[('seed', )]}'))
+
+    combinations = list(itertools.product(*(axes[path] for path in paths)))
+    candidates = [sweep_candidate(index, seed, paths, values, config) for index, values in enumerate(combinations, 1)]
+
+    varied = [index for index, path in enumerate(paths) if len(axes[path]) > 1] or range(len(paths))
+    labels = [', '.join(f'{'.'.join(paths[i])}={json.dumps(values[i])}' for i in varied) for values in combinations]
+
+    held = [list(files_.get(max_bytes)) for files_ in (eval_files, dev_files)]
+    params: list[int | None] = []
+    errors: list[str | None] = []
+
+    for done, candidate in enumerate(candidates):
+        callback(progress.Progress('preflight', progress.Count('candidate', done, len(candidates))))
+
+        try:
+            params.append(check.preflight(candidate.config, merges, candidate.seed, held))
+            errors.append(None)
+
+        except Exception as error:
+            params.append(None)
+            errors.append(check.describe(error))
+
+    return SweepPlan(config, grid, candidates, labels, params, errors, train_files, eval_files, dev_files, output)
+
+def sweep(
+    data: types.FilePath, eval_data: types.FilePath, dev_data: types.FilePath,
+    grid_path: types.FilePath, config_path: types.FilePath, output_path: types.FilePath,
+
+    name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
+    max_bytes: int = -1, callback: progress.Callback = progress.ignore,
+    overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None
+) -> dict[str, Any] | None:
+    plan = plan_sweep(
+        data, eval_data, dev_data, grid_path, config_path, output_path,
+        name, seed, updates, intervals, sampling, max_bytes, callback, overrides, merges
+    )
+
+    listed = ''.join(f'\n\n    {index} ({label}): {error}' for index, label, error in plan.failed)
+    validation.require(not plan.failed, lambda: texts.escape(
+        f'Sweep preflight failed for {len(plan.failed)} of {len(plan.candidates)} candidates, nothing was trained:{listed}'
+    ))
+
+    config, grid, output = plan.config, plan.grid, plan.output
+    train_files, eval_files, dev_files = plan.data, plan.eval_data, plan.dev_data
+    candidates = len(plan.candidates)
 
     output.mkdir(parents = True, exist_ok = True)
     rows = []
@@ -691,11 +758,8 @@ def sweep(
     ))
 
     try:
-        for index, values in enumerate(
-            itertools.product(*(axes[path] for path in paths)), 1
-        ):
-            current = index
-            candidate = sweep_candidate(index, seed, paths, values, config)
+        for candidate in plan.candidates:
+            current = index = candidate.index
 
             run = sweep_run(
                 candidate, output, name,

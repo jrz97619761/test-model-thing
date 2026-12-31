@@ -10,8 +10,10 @@ import pytest
 
 import helpers.util as helpers
 
+from tmt.model.blocks import BLOCKS, TMT0Block, FwdOutput
 from tmt.runtime import checkpoint, runtime
 from tmt.util.base import types
+from tmt.util.base.types import Entry
 from tmt.util.base.errors import TMTError
 from tmt.util import configs, progress
 
@@ -211,6 +213,9 @@ def test_sweep_progress(mock_workspace: helpers.MockWorkspace):
     quiet = run_sweep(paths, grid, config, mock_workspace.get('quiet'))
     assert best['eval'] == quiet['eval']
 
+    assert [event.count.done for event in events if event.phase == 'preflight'] == [0, 1, 2, 3]
+    events = [event for event in events if event.run]
+
     for index in range(1, 5):
         candidate = [event for event in events if event.run == progress.Count('run', index, 4)]
 
@@ -244,7 +249,7 @@ def test_sweep_winner_skips_non_finite(
     best = run_sweep(paths, grid, config, output, callback = events.append)
 
     assert (best and best['run']['index']) == winner
-    assert [event.run.done for event in events if event.warning] == [i for i, score in enumerate(scores, 1) if not math.isfinite(score)]
+    assert [event.run.done for event in events if event.warning and event.run] == [i for i, score in enumerate(scores, 1) if not math.isfinite(score)]
 
 def test_sweep_with_bpe(mock_workspace: helpers.MockWorkspace):
     paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig().seeds([11]))
@@ -259,3 +264,23 @@ def test_sweep_with_bpe(mock_workspace: helpers.MockWorkspace):
     loaded, settings = checkpoint.load(best['run']['checkpoint'])
     assert loaded.tokenizer.mergelist() == merges
     assert settings.core.vocab == loaded.tokenizer.size
+
+def test_sweep_preflight_stops_before_training(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
+):
+    class Narrow(TMT0Block):
+        def __call__(self, inputs, probe):
+            x, states, saved = super().__call__(inputs, probe)
+            return FwdOutput(x[:2], states, saved)
+
+    monkeypatch.setitem(BLOCKS, 'narrow', Entry(Narrow, ''))
+    monkeypatch.setattr(runtime, 'sweep_run', forbid_call)
+
+    grid = {'modules': {'block': [['tmt0'], ['narrow']]}}
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
+
+    with pytest.raises(TMTError, match = 'preflight failed for 1 of 2') as error:
+        run_sweep(paths, grid, config, mock_workspace.get('out'))
+
+    assert """2 (modules.block=["narrow"]): Block 'narrow' (layer 0)""" in error.value.plain()
+    assert not mock_workspace.exists('out')

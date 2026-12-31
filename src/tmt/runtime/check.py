@@ -6,7 +6,7 @@ import mlx.utils as util
 
 from tmt.model import blocks, losses, model, tokenizers
 
-from tmt.runtime import checkpoint
+from tmt.runtime import benchmark, checkpoint
 
 from tmt.util import validation, configs, progress
 from tmt.util.base import errors, texts
@@ -206,9 +206,18 @@ def describe(error: Exception) -> str:
 
     return ' '.join(texts.unwrap(' '.join([text, *getattr(error, '__notes__', [])])).split())
 
-def preflight(config: configs.Config, merges: tokenizers.Merges | None, seed: int) -> int:
-    '''Builds a sweep candidate and trains two steps, then returns its parameter count.'''
+def preflight(
+    config: configs.Config, merges: tokenizers.Merges | None, seed: int, held: list[list[bytes]] = []
+) -> int:
+    '''Builds a sweep candidate, trains two steps and returns its parameter count.
+
+    Each held-out set also has to keep a target to score once the candidate's tokenizer has read it.'''
+
     m = build(config, merges, seed)
+    for documents in held:
+        encoded = [m.tokenizer.encode(document) for document in documents]
+        validation.require(benchmark.bpb_targets(m, documents, encoded), 'Held-out data has no next-token target after tokenization')
+
     train(m, list(m.tokenizer.encode(SEQUENCE))[:3])
 
     return m.count()
