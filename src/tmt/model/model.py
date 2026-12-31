@@ -5,6 +5,8 @@ import mlx.nn as nn
 import mlx.optimizers as opt
 import mlx.utils as util
 
+import math
+
 from tmt.model import blocks, losses, tokenizers
 
 from tmt.util import validation, configs
@@ -52,18 +54,29 @@ class Decoder(nn.Module):
 class Optimizer:
     def __init__(self, config: configs.Config) -> None:
         self.config = config
-
+        
         self.opt = opt.AdamW(learning_rate = self.lr)
         self.compiled = None
 
     def lr(self, step: mx.array) -> mx.array:
-        lower, upper, rate = self.config.hparams.opt.lower, self.config.hparams.opt.upper, self.config.hparams.opt.rate
+        schedule = self.config.hparams.opt
 
         progress = mx.clip(
-            (step.astype(mx.float32) + 1.0 - float(lower)) / float(upper - lower),
+            (step.astype(mx.float32) + 1.0 - float(schedule.lower))
+            / float(schedule.upper - schedule.lower),
             0.0, 1.0
         )
-        return rate * (1.0 - 0.9 * progress)
+
+        if schedule.warmup is None: return schedule.rate * (1.0 - 0.9 * progress)
+
+        peak = float(schedule.rate)
+        warmup = float(schedule.warmup)
+
+        decayed = peak * (0.1 + 0.45 * (1.0 + mx.cos(math.pi * progress)))
+        if warmup <= 0.0: return decayed
+
+        steps = step.astype(mx.float32) + 1.0
+        return mx.where(steps <= warmup, peak * steps / warmup, decayed)
 
     def apply(self, model: Model, grads: blocks.GradTree) -> None:
         if self.compiled is None:

@@ -118,7 +118,7 @@ def test_config_rejects_grouped_fields(
 def test_config_accepts_zero_rate_and_temperature(mock_workspace: helpers.MockWorkspace):
     data = helpers.MockConfig().config.dump()
     data['hparams']['temp'] = 0.0
-    data['hparams']['opt'] = {'lower': 0, 'upper': 1, 'rate': 0.0}
+    data['hparams']['opt'] = {'lower': 0, 'upper': 1, 'rate': 0.0, 'warmup': None}
 
     config = load_config(write_config(mock_workspace, data))
     assert config.hparams.temp == 0.0

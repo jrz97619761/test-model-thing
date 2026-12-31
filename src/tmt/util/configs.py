@@ -91,15 +91,24 @@ class Core(Section):
 
 @dataclasses.dataclass(frozen = True)
 class Opt(Section):
-    rate: float = 0.0005
-    upper: int = 120000
     lower: int = 40000
+    upper: int = 120000
+    rate: float = 0.0005
+    warmup: int | None = None
 
     def check(self) -> None:
-        for key in ('rate', 'upper', 'lower'): validation.positive(getattr(self, key), f'config.hparams.opt.{key}', strict = False)
+        for key in (
+            'rate', 'upper', 'lower', 'warmup'
+        ) if self.warmup is not None else (
+            'rate', 'upper', 'lower'
+        ): validation.positive(getattr(self, key), f'config.hparams.opt.{key}', strict = False)
 
         validation.finite(self.rate, 'config.hparams.opt.rate')
         validation.require(self.upper > self.lower, 'config.hparams.opt.upper should be above config.hparams.opt.lower')
+
+        if self.warmup is not None:
+            validation.number(self.warmup, 'config.hparams.opt.warmup', floats = False)
+            validation.bounded(self.warmup, 'lt', self.upper, 'config.hparams.opt.warmup')
 
 @dataclasses.dataclass(frozen = True)
 class Hparams(Section):

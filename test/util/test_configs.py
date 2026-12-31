@@ -28,7 +28,7 @@ def test_config_round_trip(config: Config):
 def test_config_dump_shape():
     assert DEFAULT_CONFIG.dump() == {
         'core': {'dim': 512, 'layers': 16},
-        'hparams': {'opt': {'rate': 0.0005, 'upper': 120000, 'lower': 40000}, 'temp': 0.75},
+        'hparams': {'opt': {'rate': 0.0005, 'upper': 120000, 'lower': 40000, 'warmup': None}, 'temp': 0.75},
         'modules': {'block': ['tmt0'], 'loss': 'tmt0'},
         'custom': [{'type': 'tmt0', 'data': {'spread': 32}}]
     }
@@ -115,7 +115,7 @@ def test_create_grid_covers_configs():
     grid = configs.create_grid([bare, pattern, spread, DEFAULT_CONFIG])
     assert grid == {
         'core': {'dim': [512], 'layers': [16]},
-        'hparams': {'opt': {'rate': [0.0005], 'upper': [120000], 'lower': [40000]}, 'temp': [0.75, 0.5]},
+        'hparams': {'opt': {'rate': [0.0005], 'upper': [120000], 'lower': [40000], 'warmup': [None]}, 'temp': [0.75, 0.5]},
         'modules': {'block': [['tmt0'], ['tmt0', 'swa']], 'loss': ['tmt0']},
         'custom': [{'type': 'tmt0', 'data': {'spread': [32, 8]}}]
     }
