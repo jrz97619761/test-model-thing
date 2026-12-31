@@ -3,10 +3,11 @@ from pathlib import Path
 
 import functools
 import shlex
+import sys
 import time
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import Any, Generator, Iterator
+from typing import Any, BinaryIO, Generator, Iterator
 
 import rich_click as click
 from click.core import ParameterSource
@@ -301,8 +302,20 @@ def wipe(folder: Path, status: Status) -> None:
     if folder.is_symlink(): console().print(f'[yellow]Symlink {escape(str(folder))} detected, leaving as is.[/yellow]', soft_wrap = True)
     elif can_write(folder, status): files.wipe(folder)
 
-def done(message: str, path: Path, status: Status) -> None:
-    console().print(f'[green]{message} in {status.elapsed:.2f}s.\nPath: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)
+def done(message: str, path: Path | None, status: Status) -> None:
+    where = '' if path is None else f'\nPath: [bold]{escape(str(path.resolve()))}[/bold]'
+    console().print(f'[green]{message} in {status.elapsed:.2f}s.{where}[/green]', soft_wrap = True)
+
+def stdout_is_terminal() -> bool: return sys.stdout.isatty()
+def binary_stdout() -> BinaryIO: return sys.stdout.buffer
+
+def write_stdout(data: bytes) -> None:
+    '''Raw bytes into a pipe. On a terminal, control characters are escaped so model output cannot drive it.'''
+    if stdout_is_terminal(): click.echo(texts.printable(data.decode('utf-8', errors = 'replace')))
+    else:
+        stream = binary_stdout()
+        stream.write(data)
+        stream.flush()
 
 # tmt
 

@@ -1014,3 +1014,25 @@ def test_manifest_records_what_made_it(
     flags = {row.split('|')[1].strip(): row.split('|')[column].strip() for row in rows if row.startswith('| runs/')}
 
     assert flags == {'runs/a': '-', 'runs/b': '-', 'runs/c': 'tmt0'}
+
+@pytest.mark.parametrize(('terminal', 'expected'), [
+    (False, b'a\x1b[2J\n\xff'), (True, 'a\\x1b[2J\n\ufffd\n'.encode()),
+], ids = ['piped', 'terminal'])
+def test_generate_to_stdout(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path, run_cli: helpers.CLIFixture,
+    record_call_helper: helpers.RecordCallHelper, monkeypatch: pytest.MonkeyPatch,
+    terminal: bool, expected: bytes
+):
+    from tmt.cli import setup
+
+    record_call_helper(runtime, 'generate', b'a\x1b[2J\n\xff')
+    monkeypatch.setattr(setup, 'stdout_is_terminal', lambda: terminal)
+    written = []
+
+    monkeypatch.setattr(setup, 'binary_stdout', lambda: SimpleNamespace(write = written.append, flush = lambda: None))
+
+    result = run_cli('generate', str(checkpoint), '-', 'prompt', '11')
+    assert result.zero(), result.stderr
+    assert (result.stdout.encode() if terminal else b''.join(written)) == expected
+
+    assert not base_workspace.exists('-') and 'Path:' not in result.stderr

@@ -374,7 +374,7 @@ def runs(
 
 @click.command()
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
-@setup.arg_path(folder = False, writable = True)('output', help = 'Output text path')
+@setup.arg_path(folder = False, writable = True)('output', help = 'Output text path, or - for stdout')
 @click.argument('prompt', help = 'Generation prompt')
 @setup.arg_seed()
 @click.option('--length', type = int, default = 512, help = 'Generation length')
@@ -389,7 +389,9 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
     import tmt.runtime.checkpoint as checkpoint_tmt
 
     setup.check_generate(prompt, seed, length, temp)
-    validation.path_output(output, checkpoint)
+
+    to_stdout = str(output) == '-'
+    if not to_stdout: validation.path_output(output, checkpoint)
 
     with setup.Status('Generating output') as status:
         status.report(progress.Progress('loading'))
@@ -398,9 +400,12 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
             prompt, length, seed, temp, callback = status.report
         )
 
-        files.write_bytes(output, generated)
+        if not to_stdout: files.write_bytes(output, generated)
 
-    setup.done('Generation complete', output, status)
+    # after the status display has stopped, which would otherwise capture stdout
+    if to_stdout: setup.write_stdout(generated)
+
+    setup.done('Generation complete', None if to_stdout else output, status)
 
 @click.command()
 @setup.arg_path(folder = False, exists = True)('grid', help = 'Grid JSON path')
