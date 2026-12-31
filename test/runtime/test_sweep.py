@@ -282,5 +282,62 @@ def test_sweep_preflight_stops_before_training(
     with pytest.raises(TMTError, match = 'preflight failed for 1 of 2') as error:
         run_sweep(paths, grid, config, mock_workspace.get('out'))
 
-    assert """2 (modules.block=["narrow"]): Block 'narrow' (layer 0)""" in error.value.plain()
+    assert """2 (modules.block=["narrow"], seed=11): Block 'narrow' (layer 0)""" in error.value.plain()
     assert not mock_workspace.exists('out')
+
+def test_sweep_keep_going_and_resume(mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch):
+    mock = helpers.MockConfig(grid = {'seed': [11, 22, 33]})
+    paths, grid, config = setup_sweep(mock_workspace, mock)
+    output = mock_workspace.get('out')
+
+    def sweep(**options):
+        return runtime.sweep(
+            *map(str, paths), grid, config, output,
+            'run', 11, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4, **options
+        )
+
+    original = runtime.sweep_run
+    trained = []
+
+    def run(candidate, *args):
+        trained.append(candidate.index)
+        if candidate.index == 2: raise OSError('injected failure')
+        return original(candidate, *args)
+
+    def table(name: str) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in (output / name).read_text().splitlines()]
+
+    monkeypatch.setattr(runtime, 'sweep_run', run)
+    sweep(keep_going = True)
+
+    assert trained == [1, 2, 3]
+    assert [row['run']['index'] for row in table('results.jsonl')] == [1, 3]
+    assert table('failures.jsonl') == [{'index': 2, 'settings': '', 'seed': 22, 'error': {'type': 'OSError', 'msg': 'injected failure'}}]
+    assert json.loads((output / 'sweep.json').read_text())['run']['status'] == 'failed'
+
+    # a half-written line is dropped, and only the candidate without a result trains again
+    with (output / 'results.jsonl').open('a') as file: file.write('{"run":')
+    monkeypatch.setattr(runtime, 'sweep_run', original)
+
+    events = []
+    best = sweep(resume = True, callback = events.append)
+
+    assert [row['run']['index'] for row in table('results.jsonl')] == [1, 3, 2]
+    assert {event.run.done for event in events if event.run} == {2}
+    assert best == min(table('results.jsonl'), key = lambda row: row['eval']['full']['bpb'])
+    assert not (output / 'failures.jsonl').exists()
+
+    record = json.loads((output / 'sweep.json').read_text())
+    assert record['run']['status'] == 'complete' and record['progress']['completed'] == 3
+
+def test_sweep_resume_refuses_other_settings(mock_workspace: helpers.MockWorkspace):
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig().seeds([11]))
+    output = mock_workspace.get('out')
+    run_sweep(paths, grid, config, output)
+
+    with pytest.raises(TMTError, match = 'these differ: model'):
+        runtime.sweep(
+            *map(str, paths), grid, config, output,
+            'run', 11, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4,
+            overrides = ['core.dim=8'], resume = True
+        )

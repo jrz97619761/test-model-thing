@@ -12,6 +12,7 @@ import mlx.core as mx
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
 
+import hashlib
 import itertools
 import json
 import math
@@ -529,9 +530,12 @@ def sweep_manifest(
     train_files: checkpoint.ByteFiles, eval_files: checkpoint.ByteFiles, dev_files: checkpoint.ByteFiles,
 
     seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
-    completed: int, current: int, start: str, status: str, error_type: str, error_msg: str
+    completed: int, current: int, start: str, status: str, error_type: str, error_msg: str,
+    name: str, tokenizer: str | None
 ) -> dict[str, Any]:
     return {
+        'name': name,
+        'tokenizer': tokenizer,  # a hash of the merges, or None for bytes
         'model': checkpoint.validate_config(config).dump(),
         'grid': grid,
         'data': {
@@ -645,8 +649,33 @@ def sweep_result(
 
 def sweep_best(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     '''The row with the lowest dev bpb. A NaN score cannot win.'''
-    scored = [row for row in rows if math.isfinite(row['eval']['full']['bpb'])]
+    # rows read back from results.jsonl hold NaN as None
+    scored = [row for row in rows if isinstance(score := row['eval']['full']['bpb'], float) and math.isfinite(score)]
     return min(scored, key = lambda row: row['eval']['full']['bpb'], default = None)
+
+def tokenizer_hash(merges: tokenizers.Merges | None) -> str | None:
+    return None if merges is None else hashlib.sha256(json.dumps(merges).encode()).hexdigest()
+
+def finished_rows(output: Path, expected: dict[str, Any]) -> list[dict[str, Any]]:
+    '''The candidates a sweep folder already holds, once its settings are known to match this sweep's.'''
+    validation.path_file(output / 'sweep.json')
+    recorded = files.read_json(output / 'sweep.json')
+    validation.instance(recorded, dict, 'sweep.json')
+
+    expected = json.loads(json.dumps(expected))  # compare as written
+    differing = [key for key in ('name', 'model', 'grid', 'data', 'training', 'tokenizer') if recorded.get(key) != expected[key]]
+    validation.require(
+        not differing,
+        lambda: f'--resume needs the settings of the sweep in {texts.escape(output)}, but these differ: {', '.join(differing)}'
+    )
+
+    rows = files.read_jsonl(output / 'results.jsonl')
+    validation.require(
+        all(isinstance(row.get('run'), dict) and 'index' in row['run'] and 'eval' in row for row in rows),
+        f'results.jsonl in {texts.escape(output)} has rows that are not sweep results'
+    )
+
+    return rows
 
 class SweepPlan(NamedTuple):
     '''Everything a sweep works out, and checks, before it writes anything.'''
@@ -657,11 +686,15 @@ class SweepPlan(NamedTuple):
     labels: list[str]           # each candidate's swept settings
     params: list[int | None]
     errors: list[str | None]    # why a candidate failed its preflight
+    finished: list[dict[str, Any]]  # results a resumed sweep already has
 
     data: checkpoint.ByteFiles
     eval_data: checkpoint.ByteFiles
     dev_data: checkpoint.ByteFiles
     output: Path
+
+    @property
+    def done(self) -> set[int]: return {row['run']['index'] for row in self.finished}
 
     @property
     def failed(self) -> list[tuple[int, str, str]]:
@@ -673,7 +706,7 @@ def plan_sweep(
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1, callback: progress.Callback = progress.ignore,
-    overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None
+    overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None, resume: bool = False
 ) -> SweepPlan:
     validation.string_filename(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
@@ -688,10 +721,20 @@ def plan_sweep(
     dev_files = checkpoint.ByteFiles(dev_data).validate(max_bytes, 'dev')
 
     output = Path(output_path)
-    validation.expectall([
-        lambda: validation.path_notexists(output),
-        lambda: validation.path_empty(output)
-    ], or_gate = True, msg = f'Sweep output folder \'{texts.escape(output)}\' is non-empty, choose a different folder')
+    finished = []
+
+    if resume:
+        finished = finished_rows(output, sweep_manifest(
+            config, grid,
+            train_files, eval_files, dev_files,
+            seed, updates, intervals, sampling, max_bytes,
+            0, 0, '', '', '', '', name, tokenizer_hash(merges)
+        ))
+    else:
+        validation.expectall([
+            lambda: validation.path_notexists(output),
+            lambda: validation.path_empty(output)
+        ], or_gate = True, msg = f'Sweep output folder \'{texts.escape(output)}\' is non-empty, choose a different folder or --resume it')
 
     if ('seed', ) in axes:
         callback(progress.Progress(warning = f'SEED {seed} is unused, the grid lists seeds {axes[('seed', )]}'))
@@ -699,15 +742,22 @@ def plan_sweep(
     combinations = list(itertools.product(*(axes[path] for path in paths)))
     candidates = [sweep_candidate(index, seed, paths, values, config) for index, values in enumerate(combinations, 1)]
 
-    varied = [index for index, path in enumerate(paths) if len(axes[path]) > 1] or range(len(paths))
+    varied = [index for index, path in enumerate(paths) if len(axes[path]) > 1 and path != ('seed', )]
     labels = [', '.join(f'{'.'.join(paths[i])}={json.dumps(values[i])}' for i in varied) for values in combinations]
 
     held = [list(files_.get(max_bytes)) for files_ in (eval_files, dev_files)]
     params: list[int | None] = []
     errors: list[str | None] = []
 
+    done_indexes = {row['run']['index'] for row in finished}
+
     for done, candidate in enumerate(candidates):
         callback(progress.Progress('preflight', progress.Count('candidate', done, len(candidates))))
+
+        if candidate.index in done_indexes:
+            params.append(None)
+            errors.append(None)
+            continue
 
         try:
             params.append(check.preflight(candidate.config, merges, candidate.seed, held))
@@ -717,7 +767,9 @@ def plan_sweep(
             params.append(None)
             errors.append(check.describe(error))
 
-    return SweepPlan(config, grid, candidates, labels, params, errors, train_files, eval_files, dev_files, output)
+    return SweepPlan(config, grid, candidates, labels, params, errors, finished, train_files, eval_files, dev_files, output)
+
+def describe_candidate(label: str, seed: int) -> str: return ', '.join(filter(None, (label, f'seed={seed}')))
 
 def sweep(
     data: types.FilePath, eval_data: types.FilePath, dev_data: types.FilePath,
@@ -725,68 +777,106 @@ def sweep(
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1, callback: progress.Callback = progress.ignore,
-    overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None
+    overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None,
+    keep_going: bool = False, resume: bool = False
 ) -> dict[str, Any] | None:
+    '''Trains every candidate and returns the row with the best dev score.
+
+    With keep_going, a failed candidate is listed in failures.jsonl and the sweep moves on. With resume,
+    candidates that already have a result are skipped and the rest are trained from the start.'''
+
     plan = plan_sweep(
         data, eval_data, dev_data, grid_path, config_path, output_path,
-        name, seed, updates, intervals, sampling, max_bytes, callback, overrides, merges
+        name, seed, updates, intervals, sampling, max_bytes, callback, overrides, merges, resume
     )
 
-    listed = ''.join(f'\n\n    {index} ({label}): {error}' for index, label, error in plan.failed)
-    validation.require(not plan.failed, lambda: texts.escape(
-        f'Sweep preflight failed for {len(plan.failed)} of {len(plan.candidates)} candidates, nothing was trained:{listed}'
-    ))
+    if not keep_going:
+        listed = ''.join(
+            f'\n\n    {index} ({describe_candidate(label, plan.candidates[index - 1].seed)}): {error}'
+            for index, label, error in plan.failed
+        )
+        validation.require(not plan.failed, lambda: texts.escape(
+            f'Sweep preflight failed for {len(plan.failed)} of {len(plan.candidates)} candidates, nothing was trained:{listed}'
+        ))
 
     config, grid, output = plan.config, plan.grid, plan.output
     train_files, eval_files, dev_files = plan.data, plan.eval_data, plan.dev_data
     candidates = len(plan.candidates)
 
     output.mkdir(parents = True, exist_ok = True)
-    rows = []
+    (output / 'failures.jsonl').unlink(missing_ok = True)
 
-    completed = current = 0
+    rows = list(plan.finished)
+    done = plan.done
+    if resume:  # drops any line a stopped sweep left half written
+        files.write_text(output / 'results.jsonl', ''.join(json.dumps(files.nullify(row)) + '\n' for row in rows))
+
+    completed, current, failures = len(rows), 0, 0
 
     start = files.stamp('iso')
     status = 'running'
     error_type = error_msg = ''
 
-    files.write_json(output / 'sweep.json', sweep_manifest(
-        config, grid,
-        train_files, eval_files, dev_files,
-        seed, updates, intervals, sampling, max_bytes,
-        completed, current, start, status, error_type, error_msg
-    ))
+    def write_record() -> None:
+        files.write_json(output / 'sweep.json', sweep_manifest(
+            config, grid,
+            train_files, eval_files, dev_files,
+            seed, updates, intervals, sampling, max_bytes,
+            completed, current, start, status, error_type, error_msg,
+            name, tokenizer_hash(merges)
+        ))
+
+    def record_failure(candidate: SweepCandidate, label: str, kind: str, message: str) -> None:
+        nonlocal failures
+        failures += 1
+
+        files.append_jsonl(output / 'failures.jsonl', {
+            'index': candidate.index, 'settings': label, 'seed': candidate.seed,
+            'error': {'type': kind, 'msg': message}
+        })
+
+    write_record()
 
     try:
-        for candidate in plan.candidates:
+        for candidate, label, broken in zip(plan.candidates, plan.labels, plan.errors):
             current = index = candidate.index
+            if index in done: continue
 
-            run = sweep_run(
-                candidate, output, name,
-                train_files, eval_files, dev_files,
-                updates, intervals, sampling, max_bytes,
-                progress.tag(callback, run = progress.Count('run', index, candidates)), merges
-            )
+            position = progress.Count('run', index, candidates)
+            described = describe_candidate(label, candidate.seed)
+
+            if broken:  # only reached with keep_going
+                callback(progress.Progress(warning = f'{described} failed its preflight: {broken}', run = position))
+                record_failure(candidate, label, 'preflight', broken)
+                continue
+
+            try:
+                run = sweep_run(
+                    candidate, output, name,
+                    train_files, eval_files, dev_files,
+                    updates, intervals, sampling, max_bytes,
+                    progress.tag(callback, run = position), merges
+                )
+
+            except Exception as error:
+                reason = f': {check.describe(error)}' if keep_going else ''
+                callback(progress.Progress(warning = f'{described} failed{reason}', run = position))
+                if not keep_going: raise
+
+                record_failure(candidate, label, type(error).__name__, str(error))
+                continue
 
             row = sweep_result(candidate, run, train_files, dev_files, updates, max_bytes)
             files.append_jsonl(output / 'results.jsonl', row)
             rows.append(row)
 
             if not math.isfinite(score := row['eval']['full']['bpb']):
-                callback(progress.Progress(
-                    warning = f'dev bpb is {score}, so this candidate cannot win',
-                    run = progress.Count('run', index, candidates)
-                ))
+                callback(progress.Progress(warning = f'dev bpb is {score}, so this candidate cannot win', run = position))
 
             completed += 1
-            files.write_json(output / 'sweep.json', sweep_manifest(
-                config, grid,
-                train_files, eval_files, dev_files,
-                seed, updates, intervals, sampling, max_bytes,
-                completed, current, start, status, error_type, error_msg
-            ))
+            write_record()
 
-        status = 'complete'
+        status = 'failed' if failures else 'complete'
 
     except KeyboardInterrupt:
         status = 'interrupted'
@@ -800,12 +890,6 @@ def sweep(
 
         raise
 
-    finally:
-        files.write_json(output / 'sweep.json', sweep_manifest(
-            config, grid,
-            train_files, eval_files, dev_files,
-            seed, updates, intervals, sampling, max_bytes,
-            completed, current, start, status, error_type, error_msg
-        ))
+    finally: write_record()
 
     return sweep_best(rows)

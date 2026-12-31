@@ -46,10 +46,12 @@ def test_sweep_manifest():
     record = sweep_manifest(
         MOCK.config, MOCK.grid, train_files, eval_files, dev_files,
         11, 0, INTERVALS, SAMPLING, 1024,
-        0, 0, 'Start Time', 'running', '', ''
+        0, 0, 'Start Time', 'running', '', '', 'model', None
     )
 
     assert record == {
+        'name': 'model',
+        'tokenizer': None,
         'model': MOCK.config.dump(),
         'grid': MOCK.grid,
         'data': {

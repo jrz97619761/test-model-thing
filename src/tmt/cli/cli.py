@@ -414,12 +414,15 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 @setup.opt_set()
 @setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path, used by every candidate')
 @click.option('--dry-run', is_flag = True, help = 'List and check the candidates without training them')
+@click.option('--keep-going', is_flag = True, help = 'Continue past a failed candidate')
+@click.option('--resume', is_flag = True, help = 'Finish the sweep in OUTPUT, training the candidates it has no result for')
 @click.pass_context
 def sweep(
     ctx: click.Context, grid: Path, config: Path, output: Path, seed: int,
     data: str, eval_data: str, dev_data: str,
     intervals: configs.Intervals, sample: configs.Sampling,
-    length: int, steps: int, name: str, overrides: tuple[str, ...], bpe: Path | None, dry_run: bool
+    length: int, steps: int, name: str, overrides: tuple[str, ...], bpe: Path | None,
+    dry_run: bool, keep_going: bool, resume: bool
 ):
     '''Sweep through, train, and compare models of various configurations.
 
@@ -427,6 +430,9 @@ def sweep(
 
     Every candidate is built and trained for two steps first, so a broken one stops the sweep before
     it starts.
+
+    With --keep-going, failed candidates are listed in failures.jsonl and the command exits 1 at the end.
+    --resume needs the same grid, config, seed, steps, data and tokenizer as the sweep it finishes.
     '''
 
     import tmt.runtime.runtime as runtime
@@ -443,7 +449,7 @@ def sweep(
                 grid, config, output,
                 name, seed, steps,
                 intervals, sample, length, callback = status.report,
-                overrides = overrides, merges = setup.load_bpe(bpe)
+                overrides = overrides, merges = setup.load_bpe(bpe), resume = resume
             )
 
         view.sweep_plan(plan)
@@ -456,12 +462,16 @@ def sweep(
             grid, config, output,
             name, seed, steps,
             intervals, sample, length, callback = status.report,
-            overrides = overrides, merges = setup.load_bpe(bpe)
+            overrides = overrides, merges = setup.load_bpe(bpe), keep_going = keep_going, resume = resume
         )
 
     setup.done('Sweep complete', output, status)
 
     if output.is_dir(): view.sweep_summary(report.collect([output]), best and best['run']['checkpoint'])
+
+    if failures := files.read_jsonl(output / 'failures.jsonl'):
+        from tmt.util.base import errors
+        raise errors.TMTError.error(f'Sweep finished with {len(failures)} failed candidate(s). Retry them with --resume.')
 
 # registration
 

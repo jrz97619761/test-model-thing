@@ -177,8 +177,12 @@ def check_result(result: dict, loaded: str) -> None:
 
 def sweep_plan(plan) -> None:
     '''The candidates a sweep would train, and whether each passed its preflight.'''
+    def outcome(index: int, error: str | None) -> str:
+        if index in plan.done: return 'done'
+        return f'FAIL: {error}' if error else 'ok'
+
     rows = [
-        [str(candidate.index), label, str(candidate.seed), '-' if count is None else f'{count:,}', f'FAIL: {error}' if error else 'ok']
+        [str(candidate.index), label, str(candidate.seed), '-' if count is None else f'{count:,}', outcome(candidate.index, error)]
         for candidate, label, count, error in zip(plan.candidates, plan.labels, plan.params, plan.errors)
     ]
     table(['#', 'settings', 'seed', 'params', 'preflight'], [[texts.printable(value) for value in row] for row in rows])
