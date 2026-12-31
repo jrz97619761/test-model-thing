@@ -4,20 +4,21 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as opt
 
-import tmt.util.validation as validation
-import tmt.runtime.checkpoint as checkpoint
-import tmt.model.model as model
-import tmt.model.blocks as blocks
+from tmt.util import validation, configs, files
+from tmt.util.base import types
+
+from tmt.runtime import checkpoint
+from tmt.model import model
 
 import math
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, NamedTuple, Sequence
 
 # CoLA
 
 type CoLAData = list[tuple[bytes, int]]
 
 class CoLAHead(nn.Module):
-    def __init__(self, config: blocks.Config) -> None:
+    def __init__(self, config: configs.Config) -> None:
         super().__init__()
         self.head = nn.Linear(config['dim'], 2)
         self.opt = opt.AdamW(learning_rate = 1e-3)
@@ -31,23 +32,26 @@ class CoLAHead(nn.Module):
         loss = nn.losses.cross_entropy(choice[None, :], mx.array([label])).mean()
         return loss, choice
 
-def cola_load(path: validation.FilePath) -> CoLAData:
+def cola_load(path: types.FilePath) -> CoLAData:
     data = []
 
-    with open(path, encoding = 'utf-8') as file:
-        for row, line in enumerate(file, start = 1):
-            if not line.strip(): continue
-            split = line.rstrip('\r\n').split('\t')
+    # reading in text mode turns \r\n and \r into \n, so splitting on \n keeps the file's own rows
+    for row, line in enumerate(files.read_text(path).split('\n'), start = 1):
+        if not line.strip(): continue
+        split = line.split('\t')
 
-            validation.require(len(split) == 4, f'CoLA row {row} has {len(split)} columns, expected 4')
-            with validation.trycatch(ValueError, f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1'):
-                label = int(split[1])
-            validation.require(label in (0, 1), f'CoLA row {row} has invalid label {split[1]!r}, expected 0 or 1')
-            validation.require(split[3].strip(), f'CoLA row {row} has empty sentence')
+        validation.bounded(len(split), 'eq', 4, 'CoLA row column count')
+        _, raw_label, _, sentence = split  # source, label, original label, sentence
 
-            data.append((split[3].encode('utf-8'), label))
+        with validation.trycatch(ValueError, f'CoLA row label \'{raw_label}\' could not be converted to integer'):
+            label = int(raw_label)
 
-    validation.require(len(data) >= 2, 'CoLA data must contain at least two valid 4-column rows')
+        validation.iterable_elements((label, ), (0, 1), 'CoLA row label')
+        validation.iterable_nonempty(sentence.strip(), 'CoLA row sentence')
+
+        data.append((files.encode_text(sentence, f'CoLA row {row} sentence'), label))
+
+    validation.bounded(len(data), 'ge', 2, 'CoLA data 4-column row count')
     return data
 
 def cola_mcc(tp: int, tn: int, fp: int, fn: int) -> float:
@@ -63,10 +67,7 @@ def cola_rollout(model: model.Model, sentence: bytes) -> mx.array:
     features = model.blocks[-1].features(x)
     validation.instance(features, mx.array, 'CoLA features')
 
-    validation.require(
-        tuple(features.shape) == (model.config['dim'], ),
-        f'CoLA features should have shape {(model.config['dim'], )}, got {tuple(features.shape)}'
-    )
+    validation.equality(tuple(features.shape), (model.config['dim'], ), 'CoLA features shape')
 
     model.evaluate()
     mx.eval(features)
@@ -112,7 +113,11 @@ BPB_SENTENCES: tuple[bytes, ...] = (
 
 BPB_WINDOWS: tuple[int, ...] = (1, 8, 32, 128)
 
-type BPBTarget = tuple[bytes, int, int, int]
+class BPBTarget(NamedTuple):
+    document: bytes
+    token: int  # the token to predict
+    start: int  # where the token's bytes start in the document
+    size: int   # how many bytes the token covers
 
 def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Sequence[int]]) -> list[BPBTarget]:
     targets = []
@@ -121,28 +126,31 @@ def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Se
         start = 0
         for index, token in enumerate(tokens):
             size = len(model.tokenizer.decode(token))
-            if index: targets.append((document, token, start, size))
+            if index: targets.append(BPBTarget(document, token, start, size))
 
             start += size
 
     return targets
 
 def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int, ...] = ()) -> dict[str, Any]:
-    validation.require(all(window > 0 for window in windows), 'bit-per-byte eval window <= 0')
+    validation.expectall([
+        lambda w = window: validation.positive(w, 'BPB eval window')
+        for window in windows
+    ])
 
     encoded = [model.tokenizer.encode(document) for document in documents]
     targets = bpb_targets(model, documents, encoded)
-    validation.require(targets, 'bit-per-byte eval requires at least 1 byte pair')
+    validation.iterable_nonempty(targets, 'BPB eval byte pair targets')
 
     common_start = max(windows, default = None)
     common = [
-        common_start is not None and target[2] >= common_start
+        common_start is not None and target.start >= common_start
         for target in targets
     ]
     common_targets = sum(common)
 
-    scored_bytes = sum(target[3] for target in targets)
-    common_bytes = sum(target[3] for target, chosen in zip(targets, common) if chosen)
+    scored_bytes = sum(target.size for target in targets)
+    common_bytes = sum(target.size for target, chosen in zip(targets, common) if chosen)
 
     snapshot = model.snapshot()
 
@@ -180,10 +188,10 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 
             for target in targets:
                 model.reset()
-                context = target[0][max(0, target[2] - window) : target[2]]
+                context = target.document[max(0, target.start - window) : target.start]
 
                 for current in model.tokenizer.encode(context): logits = eval(current)
-                losses.append(nll(logits, target[1]))
+                losses.append(nll(logits, target.token))
 
             by_window.append(losses)
         
@@ -222,12 +230,13 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 # benchmark
 
 def benchmark(
-        model: model.Model, cola: validation.FilePath,
+        model: model.Model, cola: types.FilePath,
         seed: int, epochs: int = 1, split: float = 0.5
     ):
     validation.seed(seed)
-    validation.require(0 <= split <= 1, 'split must be between 0 and 1')
-    validation.positive(epochs, 'epochs')
+    validation.positive(split, 'Split', strict = False)
+    validation.bounded(split, 'le', 1, 'Split')
+    validation.positive(epochs, 'Epochs')
 
     model.freeze()
     bpb = bpb_score(model, BPB_SENTENCES, BPB_WINDOWS)

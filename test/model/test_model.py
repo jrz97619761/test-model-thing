@@ -9,8 +9,8 @@ import random
 from tmt.model.model import Model
 from tmt.model.blocks import LOSSES, Loss
 
-def test_model_recurrence(model_init):
-    model: Model = model_init({'block': 'tmt0'})
+def test_model_recurrence(model_create):
+    model: Model = model_create({'block': 'tmt0'})
     model.reset()
 
     layer = model.blocks[0]
@@ -20,16 +20,16 @@ def test_model_recurrence(model_init):
     decay = mx.sigmoid(layer.decay)
 
     expected_state = mx.array(encoded)
-    (_, first_states, _), _ = model.step(byte, frozen = True)
-    assert mx.allclose(first_states[0]['states'], expected_state, atol = 1e-06).item()
+    first, _ = model.step(byte, frozen = True)
+    assert mx.allclose(first.states[0]['states'], expected_state, atol = 1e-06).item()
 
     expected_state = decay * expected_state + encoded
-    (_, second_states, _), _ = model.step(byte, frozen = True)
-    assert mx.allclose(second_states[0]['states'], expected_state, atol = 1e-06).item()
+    second, _ = model.step(byte, frozen = True)
+    assert mx.allclose(second.states[0]['states'], expected_state, atol = 1e-06).item()
 
-def test_model_loss(model_init):
-    model: Model = model_init()
-    lossfn: Loss = LOSSES[model.config['loss']](model.config, model.aux)
+def test_model_loss(model_create):
+    model: Model = model_create()
+    lossfn: Loss = LOSSES[model.config['loss']].cls(model.config, model.aux)
 
     x = mx.array([0.0, 0.5, 1.0, 1.5])
     output = mx.arange(257) * 0.001
@@ -53,8 +53,8 @@ def test_model_loss(model_init):
     for name, value in loss_components.items():
         assert float(model_components[name].item()) == pytest.approx(float(value.item()), rel = 0, abs = 1e-5), name
 
-def test_model_stop_token(model_init):
-    model: Model = model_init({'loss': 'ceonly'})
+def test_model_stop_token(model_create):
+    model: Model = model_create({'loss': 'ceonly'})
     logits, stop = model.decoder(mx.zeros((model.config['dim'], )))
 
     assert logits.shape == (257, )
@@ -74,8 +74,8 @@ def test_model_stop_token(model_init):
     }, {})
     assert float(loss.item()) == pytest.approx(expected)
 
-def test_model_train_step(monkeypatch, model_init):
-    model: Model = model_init()
+def test_model_train_step(monkeypatch: pytest.MonkeyPatch, model_create):
+    model: Model = model_create()
 
     def trigger(*args, **kwargs): pytest.fail('model.sample called')
     monkeypatch.setattr(model, 'sample', trigger)
@@ -92,8 +92,8 @@ def test_model_train_step(monkeypatch, model_init):
         assert math.isfinite(float(loss.item()))
         assert int(model.optimizer.opt.state['step'].item()) == step
 
-def test_optimizer_traces_once(monkeypatch, model_init):
-    model: Model = model_init()
+def test_optimizer_traces_once(monkeypatch: pytest.MonkeyPatch, model_create):
+    model: Model = model_create()
     optimizer = model.optimizer.opt
 
     calls = []

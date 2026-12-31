@@ -5,9 +5,9 @@ import mlx.nn as nn
 import mlx.utils as util
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
-import tmt.util.validation as validation
+from tmt.util import validation, configs
 
 # types
 
@@ -17,21 +17,38 @@ type GradTree = dict[str, GradValue]
 type FieldNames = tuple[str, ...]
 type Fields = dict[str, mx.array | None]
 
-type FwdOutput = tuple[mx.array, Fields, Fields]
-type BwdOutput = tuple[GradTree, Fields, Fields]
+class FwdOutput(NamedTuple):
+    x: mx.array
+    states: Fields
+    aux: Fields
 
-type ConfigValue = int | float | bool | tuple[ConfigValue, ...]
-type Config = dict[str, ConfigValue]
+class BwdInput(NamedTuple):
+    '''What grads() gets for one block: the step's input token, and the states and aux that block's forward returned.'''
+
+    token: mx.array
+    states: Fields
+    aux: Fields
+
+class BwdOutput(NamedTuple):
+    grads: GradTree
+    traces: Fields
+    aux: Fields
 
 type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
+
+class Entry(NamedTuple):
+    cls: Any
+    desc: str
 
 # base classes
 
 class Block(nn.Module):
-    def __init__(self, config: Config, aux: Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         super().__init__()
+
         self.config = config
         self.aux = aux
+
         self.schema = None
 
     # implementable
@@ -49,10 +66,10 @@ class Block(nn.Module):
 
     def features(self, x: mx.array) -> mx.array: return x
 
-    def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput: return inputs['x'], {}, {}
+    def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput: return FwdOutput(inputs['x'], {}, {})
 
-    def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        return grads, {}, {}
+    def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        return BwdOutput(grads, {}, {})
 
     def validate_runtime(self, fields: Fields) -> None: return None
 
@@ -95,17 +112,17 @@ class Block(nn.Module):
     # validation
 
     def create_schema(self) -> BlockSchema:
-        validation.instance(self.statefields, tuple, 'block state fields')
-        validation.instance(self.tracefields, tuple, 'block trace fields')
+        validation.instance(self.statefields, tuple, 'Block state fields')
+        validation.instance(self.tracefields, tuple, 'Block trace fields')
 
         for name in self.fields():
-            validation.instance(name, str, 'block field name')
-            validation.require(not name.startswith('_'), f'block field \'{name!r}\' should be public')
+            validation.instance(name, str, 'Block field name')
+            validation.string_publicvar(name, 'Block field name')
 
-        validation.require(len(set(self.fields())) == len(self.fields()), 'duplicate block fields should not exist')
+        validation.iterable_length(self.fields(), set(self.fields()), 'Unique block fields')
 
-        validation.instance(self.dynamicfields, tuple, 'block dynamic fields')
-        validation.require(set(self.dynamicfields) <= set(self.tracefields), 'dynamic fields must be trace fields')
+        validation.instance(self.dynamicfields, tuple, 'Block dynamic fields')
+        validation.set_comparison(set(self.dynamicfields), 'sub', set(self.tracefields), 'Dynamic and Trace fields')
 
         self.schema = {}
         trainable = dict(util.tree_flatten(self.trainable_parameters()))
@@ -113,12 +130,12 @@ class Block(nn.Module):
         for name in self.fields():
             value = getattr(self, name, None)
 
-            validation.instance(value, mx.array, f'block field \'{name!r}\'')
-            validation.require(name not in trainable, f'block field \'{name!r}\' must be frozen')
+            validation.array(value, f'Block field name \'{name}\'')
+            validation.iterable_elements((name, ), trainable, 'Frozen block field name', exclude = True)
 
             shape = value.shape
             if name in self.dynamicfields:
-                validation.require(len(shape) >= 1, f'dynamic block field \'{name!r}\' needs at least one axis')
+                validation.bounded(len(shape), 'ge', 1, 'Dynamic block field axis count')
                 shape = (None, *shape[1:])
             self.schema[name] = (shape, value.dtype)
 
@@ -127,21 +144,21 @@ class Block(nn.Module):
     def validate(self, names: FieldNames, fields: Fields, strict: bool = True):
         if not strict and not fields: return
 
-        validation.require(set(names) == set(fields), f'block field names do not match block fields. names: {set(names)}, fields: {set(fields)}')
+        validation.set_comparison(set(names), 'eq', set(fields), 'Block field names and values')
         if self.schema is None: self.create_schema()
 
         for name, value in fields.items():
             shape, dtype = self.schema[name]
-            validation.array_shape(value, shape, dtype, f'block field: {name}')
+            validation.array_shape(value, shape, dtype, f'Block field name \'{name}\'')
 
     def validate_output(self, x: mx.array, enc: mx.array, states: Fields):
-        validation.array_match(x, enc, 'model block output x')
+        validation.array_match(x, enc, 'Block output x')
         self.validate(self.statefields, states)
 
 class Loss:
     nll: str | None = None  # name of the metric that holds next-token cross-entropy in nats, or None
 
-    def __init__(self, config: Config, aux: Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         self.config = config
         self.aux = aux
 
@@ -150,7 +167,7 @@ class Loss:
 # implementations
 
 class TMT0Block(Block):
-    def __init__(self, config: Config, aux: Config) -> None:
+    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
         super().__init__(config, aux)
 
         # decay
@@ -192,11 +209,11 @@ class TMT0Block(Block):
         state = (decay * self.states) + inputs['enc'] + probe
         pred = inputs['x'] + self.silu(self.weights(self.norm(state)))
 
-        return pred, {'states': state}, {'decay': decay}
+        return FwdOutput(pred, {'states': state}, {'decay': decay})
 
-    def grads(self, output: FwdOutput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        token = int(output[0].item())   # output[0] is the input token array built from a Python int: no GPU wait
-        decay = output[2]['decay']
+    def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
+        token = int(inputs.token.item())   # the token array is built from a Python int: no GPU wait
+        decay = inputs.aux['decay']
 
         decayed = self.embedrows * decay
         enc_rows = probegrad * decayed
@@ -213,7 +230,7 @@ class TMT0Block(Block):
         grads['decay'] = probegrad * decaytrace
 
         self._pending = token
-        return (
+        return BwdOutput(
             grads,
             {'decaytrace': decaytrace, 'embedids': ids, 'embedrows': rows},
             {'encoder_ids': self.embedids, 'encoder_rows': enc_rows}
@@ -226,10 +243,8 @@ class TMT0Block(Block):
             token, self._pending = self._pending, None
             if token is not None and token not in self._slots: self._slots[token] = len(self._slots)
 
-            validation.require(
-                len(self._slots) == self.embedids.shape[0] == self.embedrows.shape[0],
-                'tmt0 embedding trace rows and token slots are out of sync'
-            )
+            validation.equality(len(self._slots), self.embedids.shape[0], 'TMT0 embedding trace IDs and token slots')
+            validation.equality(len(self._slots), self.embedrows.shape[0], 'TMT0 embedding trace rows and token slots')
 
     def reset(self) -> None:
         super().reset()
@@ -238,11 +253,16 @@ class TMT0Block(Block):
 
     def validate_runtime(self, fields: Fields) -> None:
         ids, rows = fields['embedids'], fields['embedrows']
-        validation.require(ids.shape[0] == rows.shape[0], 'tmt0 embedding trace ids and rows differ in length')
+        validation.equality(ids.shape[0], rows.shape[0], 'TMT0 embedding trace IDs and rows')
 
         values = ids.tolist()
-        validation.require(len(set(values)) == len(values), 'tmt0 embedding trace ids are not unique')
-        validation.require(all(0 <= value < self.aux['vocab'] for value in values), 'tmt0 embedding trace id outside vocabulary')
+        validation.iterable_length(values, set(values), 'Unique TMT0 embedding trace IDs')
+        validation.expectall([
+            lambda: validation.expectall([
+                lambda v = value: validation.bounded(v, 'ge', 0, 'TMT0 embedding trace ID'),
+                lambda v = value: validation.bounded(v, 'lt', self.aux['vocab'], 'TMT0 embedding trace ID')
+            ]) for value in values
+        ])
 
     def restore(self, fields: Fields) -> None:
         self.validate(self.fields(), fields)
@@ -259,7 +279,7 @@ class TMT0Block(Block):
 class CEOnlyLoss(Loss):
     nll = 'ce'
 
-    def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
+    def __init__(self, config: configs.Config, aux: configs.Config): super().__init__(config, aux)
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array:
         output, target = fields['output'], fields['target']
@@ -272,7 +292,7 @@ class CEOnlyLoss(Loss):
 class TMT0Loss(Loss):
     nll = 'crossentropy'
 
-    def __init__(self, config: Config, aux: Config): super().__init__(config, aux)
+    def __init__(self, config: configs.Config, aux: configs.Config): super().__init__(config, aux)
 
     def loss(self, fields: Fields, metrics: Fields) -> mx.array:
         x, output, target, target_emb = fields['x'], fields['output'], fields['target'], fields['target_emb']
@@ -289,11 +309,11 @@ class TMT0Loss(Loss):
 
 # register
 
-BLOCKS: dict[str, Any] = {
-    'tmt0': TMT0Block
+BLOCKS: dict[str, Entry] = {
+    'tmt0': Entry(TMT0Block, 'Mamba-inspired recurrent trace unit block.')
 }
 
-LOSSES: dict[str, Any] = {
-    'ceonly': CEOnlyLoss,
-    'tmt0': TMT0Loss
+LOSSES: dict[str, Entry] = {
+    'ceonly': Entry(CEOnlyLoss, 'Crossentropy loss.'),
+    'tmt0': Entry(TMT0Loss, 'Combination of crossentropy, variance, and latent prediction loss.')
 }
