@@ -998,7 +998,7 @@ def test_manifest_records_what_made_it(
     made = json.loads(trained_runs.read('runs/a/manifest/model/manifest.json'))['environment']
     train = str(trained_runs.resolve('train.bin'))
 
-    assert made['data'][train] == {'bytes': 4, 'sha256': f'sha256:{hashlib.sha256(b'abcd').hexdigest()}'}
+    assert made['data'][train] == {'bytes': 4, 'sha256': hashlib.sha256(b'abcd').hexdigest()}
     assert set(made['sources']) == {'tmt0', 'loss:tmt0'} and made['mlx'] and made['python']
 
     class Changed(TMT0Block): pass

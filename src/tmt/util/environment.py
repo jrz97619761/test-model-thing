@@ -88,7 +88,7 @@ def source_hash(cls: type) -> str:
 
 @functools.cache
 def file_hash(path: str, size: int, modified: int) -> str:
-    with open(path, 'rb') as file: return f'sha256:{hashlib.file_digest(file, 'sha256').hexdigest()}'
+    with open(path, 'rb') as file: return hashlib.file_digest(file, 'sha256').hexdigest()
 
 def data_hashes(paths: Iterable[types.FilePath]) -> dict[str, dict[str, Any]]:
     hashes = {}
