@@ -24,15 +24,22 @@ def test_init_setup(
     args: helpers.CLIArgs
 ):
     from tmt.util import configs
+    from tmt.runtime import checkpoint, runtime
 
     result = run_cli('init', *args)
     assert result.zero(), result.stderr
 
-    assert json.loads(mock_workspace.set_cwd(*args).read(mock_workspace.config)) == configs.group_config(configs.DEFAULT_CONFIG)
-    assert json.loads(mock_workspace.set_cwd(*args).read(mock_workspace.grid)) == configs.DEFAULT_GRID
+    root = mock_workspace.set_cwd(*args)
+    assert json.loads(root.read(root.config)) == configs.DEFAULT_CONFIG.dump()
+    assert json.loads(root.read(root.grid)) == configs.DEFAULT_GRID
 
-    assert mock_workspace.set_cwd(*args).iternames() == {'model.json', 'grid.json', 'data', 'runs'}
-    assert mock_workspace.set_cwd(*args).iternames('data') == {'train', 'eval', 'dev', 'cola'}
+    # the written files load back as the sweep reads them
+    config = checkpoint.load_config(root.get(root.config))
+    assert config == configs.DEFAULT_CONFIG
+    runtime.validate_grid(json.loads(root.read(root.grid)), config)
+
+    assert root.iternames() == {'model.json', 'grid.json', 'data', 'runs'}
+    assert root.iternames('data') == {'train', 'eval', 'dev', 'cola'}
 
 @pytest.mark.parametrize(('answer', 'keep'), [
     ('n', True), ('y', False)
@@ -424,22 +431,23 @@ def test_train_resume_dispatch(
 
 ## train list ##
 
-@pytest.mark.parametrize(('module', 'listed', 'other'), [
-    ('block', 'BLOCKS', 'LOSSES'), ('loss', 'LOSSES', 'BLOCKS'),
-], ids = ['block', 'loss'])
+@pytest.mark.parametrize('module', ['block', 'loss'])
 def test_train_list(
     run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
-    module: str, listed: str, other: str
+    module: str
 ):
-    from tmt.model import blocks
+    from tmt.model.blocks import BLOCKS
+    from tmt.model.losses import LOSSES
+    from tmt.util.base.types import Entry
 
-    monkeypatch.setitem(getattr(blocks, listed), 'probe[x]', blocks.Entry(object, 'Listed [here].'))
-    monkeypatch.setitem(getattr(blocks, other), 'unlisted', blocks.Entry(object, 'Other registry.'))
+    registry, other = (BLOCKS, LOSSES) if module == 'block' else (LOSSES, BLOCKS)
+
+    monkeypatch.setitem(registry, 'probe[x]', Entry(object, 'Listed [here].'))
+    monkeypatch.setitem(other, 'unlisted', Entry(object, 'Other registry.'))
 
     result = run_cli('train', 'list', module)
     assert result.zero(), result.stderr
 
-    registry = getattr(blocks, listed)
     assert result.stdout.splitlines() == [f'{name}: {entry.desc}' for name, entry in registry.items()]
     assert result.stdout.splitlines()[-1] == 'probe[x]: Listed [here].'
 
@@ -449,8 +457,7 @@ def test_inspect_checkpoint_manifest(
     base_workspace: helpers.MockWorkspace, checkpoint: Path,
     run_cli: helpers.CLIFixture
 ):
-    from tmt.runtime.checkpoint import validate_config, load
-    from tmt.util.configs import group_config
+    from tmt.runtime.checkpoint import load
 
     result = run_cli('train', 'inspect', str(checkpoint))
     assert result.zero(), result.stderr
@@ -458,7 +465,8 @@ def test_inspect_checkpoint_manifest(
     summary = json.loads(result.stdout)
 
     assert summary['opt_step'] == 0 and summary['param_count'] > 0
-    assert summary['config'] == group_config(validate_config(load(checkpoint).config))
+    assert summary['config'] == load(checkpoint).config.dump()
+    assert summary['config']['core']['vocab'] == 257
     assert summary['run'] is None
 
     manifest = base_workspace.set_cwd('manifest/model')

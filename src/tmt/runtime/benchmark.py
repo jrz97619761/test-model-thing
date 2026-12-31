@@ -5,7 +5,7 @@ import mlx.nn as nn
 import mlx.optimizers as opt
 
 from tmt.util import validation, configs, files
-from tmt.util.base import types
+from tmt.util.base import types, texts
 
 from tmt.runtime import checkpoint
 from tmt.model import model
@@ -20,7 +20,7 @@ type CoLAData = list[tuple[bytes, int]]
 class CoLAHead(nn.Module):
     def __init__(self, config: configs.Config) -> None:
         super().__init__()
-        self.head = nn.Linear(config['dim'], 2)
+        self.head = nn.Linear(config.core.dim, 2)
         self.opt = opt.AdamW(learning_rate = 1e-3)
 
     def __call__(self, x: mx.array) -> mx.array: return self.head(x)
@@ -43,7 +43,7 @@ def cola_load(path: types.FilePath) -> CoLAData:
         validation.bounded(len(split), 'eq', 4, 'CoLA row column count')
         _, raw_label, _, sentence = split  # source, label, original label, sentence
 
-        with validation.trycatch(ValueError, f'CoLA row label \'{raw_label}\' could not be converted to integer'):
+        with validation.trycatch(ValueError, f'CoLA row label \'{texts.escape(raw_label)}\' could not be converted to integer'):
             label = int(raw_label)
 
         validation.iterable_elements((label, ), (0, 1), 'CoLA row label')
@@ -67,7 +67,7 @@ def cola_rollout(model: model.Model, sentence: bytes) -> mx.array:
     features = model.blocks[-1].features(x)
     validation.instance(features, mx.array, 'CoLA features')
 
-    validation.equality(tuple(features.shape), (model.config['dim'], ), 'CoLA features shape')
+    validation.equality(tuple(features.shape), (model.config.core.dim, ), 'CoLA features shape')
 
     model.evaluate()
     mx.eval(features)

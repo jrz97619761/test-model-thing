@@ -4,20 +4,21 @@ import pytest
 import json, sys
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
 
 import helpers.util as helpers
 
 # invocation
 
 @pytest.fixture
-def run_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> helpers.CLIFixture:
+def run_cli(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> helpers.CLIFixture:
     from click.testing import CliRunner
 
     # importing cli registers the commands on the group
     from tmt.cli import cli
 
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(mock_workspace.cwd)
 
     def run(*argv, input = None) -> helpers.CLIResult:
         runner = CliRunner()
@@ -72,7 +73,7 @@ def no_panel() -> helpers.StringFixture:
     # rich wraps long lines and draws box borders, so compare text with both removed
     
     from tmt.util.base import texts
-    def join(text: str): return texts.unwrap(text.replace('│', ''))
+    def join(text: str) -> str: return texts.unwrap(text.replace('│', ''))
 
     return join
 
@@ -80,8 +81,11 @@ def no_panel() -> helpers.StringFixture:
 
 @pytest.fixture
 def base_workspace(mock_workspace: helpers.MockWorkspace) -> helpers.MockWorkspace:
-    mock_workspace.write(mock_workspace.config, json.dumps(helpers.MockConfig().grouped_config))
-    mock_workspace.write(mock_workspace.grid, json.dumps(helpers.MockConfig().grid))
+    from tmt.runtime.checkpoint import validate_config
+
+    mock = helpers.MockConfig()
+    mock_workspace.write(mock_workspace.config, json.dumps(validate_config(mock.config).dump()))
+    mock_workspace.write(mock_workspace.grid, json.dumps(mock.grid))
 
     for subpath, data in (
         ('train.bin', b'abcd'),
@@ -93,7 +97,7 @@ def base_workspace(mock_workspace: helpers.MockWorkspace) -> helpers.MockWorkspa
 
 @pytest.fixture
 def mock_data(mock_workspace: helpers.MockWorkspace) -> helpers.MockDataFixture:
-    def prepare_data(*roles: str):
+    def prepare_data(*roles: str) -> None:
         for role in roles:
             mock_workspace.mkdir(f'data/{role}', exist_ok = True)
             mock_workspace.write(f'data/{role}/a', b'abcd')

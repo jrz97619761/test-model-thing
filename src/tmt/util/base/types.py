@@ -1,13 +1,22 @@
 from __future__ import annotations
 import operator
 from functools import reduce
-from typing import Any, Annotated, Union, TypeAliasType, NewType, get_origin, get_args, is_typeddict, Iterable, Mapping
+from typing import Any, Annotated, NamedTuple, Union, TypeAliasType, NewType, get_origin, get_args, is_typeddict, Iterable, Mapping, TYPE_CHECKING
 from types import UnionType, NoneType
 from os import PathLike
+
+if TYPE_CHECKING: import mlx.core as mx
 
 type ByteData = bytes | bytearray | memoryview
 type FilePath = str | PathLike[str]
 type ArrayShape = tuple[int | None, ...]
+type Fields = dict[str, mx.array | None]
+
+class Entry(NamedTuple):
+    '''A registered module, such as a block or a loss, and the description `tmt train list` shows for it.'''
+
+    cls: Any
+    desc: str
 
 # helpers
 

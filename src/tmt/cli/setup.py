@@ -11,6 +11,7 @@ from rich.markup import escape
 from rich.status import Status
 
 from tmt.util import validation, files, configs
+from tmt.util.base import texts
 
 @functools.cache
 def console() -> Console:
@@ -217,16 +218,16 @@ def wrap(fn):
         except BrokenPipeError: raise
 
         except click.FileError as e:
-            errors.TMTError.warn(str(e), title = 'Failed to import file!', hint = CLICK_HINT, code = e.exit_code).throw()
+            errors.TMTError.warn(texts.escape(e), title = 'Failed to import file!', hint = CLICK_HINT, code = e.exit_code).throw()
 
         except click.UsageError as e:
-            errors.TMTError.warn(str(e), title = 'Failed to parse command!', hint = CLICK_HINT, code = e.exit_code).throw()
+            errors.TMTError.warn(texts.escape(e), title = 'Failed to parse command!', hint = CLICK_HINT, code = e.exit_code).throw()
 
         except click.ClickException as e:
-            errors.TMTError.error(str(e), title = 'Error!', hint = CLICK_HINT, code = e.exit_code).throw()
+            errors.TMTError.error(texts.escape(e), title = 'Error!', hint = CLICK_HINT, code = e.exit_code).throw()
 
         except OSError as e:
-            errors.TMTError.error(str(e), title = 'OS Error!', code = 1).throw()
+            errors.TMTError.error(texts.escape(e), title = 'OS Error!', code = 1).throw()
 
         except INTERRUPTS:
             excepthook = sys.excepthook

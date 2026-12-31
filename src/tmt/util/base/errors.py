@@ -56,6 +56,9 @@ class TMTError(click.ClickException):
 
         console.print()
 
+    # manifests and logs store str(error), which should not carry markup
+    def __str__(self) -> str: return self.plain()
+
     def plain(self) -> str:
         from tmt.util.base import texts
         return texts.strip_markup(self.clean(self.format_message()))
@@ -64,7 +67,7 @@ class TMTError(click.ClickException):
         click.echo(self.plain(), file = file, err = True)
 
     def clean(self, msg: str) -> str:
-        return msg.replace('\\[', '\\\\[').replace('\0', '\\0')
+        return msg.replace('\0', '\\0')
 
     def throw(self):
         self.show()

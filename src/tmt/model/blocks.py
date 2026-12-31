@@ -5,9 +5,10 @@ import mlx.nn as nn
 import mlx.utils as util
 
 import math
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 from tmt.util import validation, configs
+from tmt.util.base.types import Entry, Fields
 
 # types
 
@@ -15,39 +16,44 @@ type GradValue = mx.array | dict[str, GradValue] | list[GradValue]
 type GradTree = dict[str, GradValue]
 
 type FieldNames = tuple[str, ...]
-type Fields = dict[str, mx.array | None]
 
 class FwdOutput(NamedTuple):
+    '''What a block's forward returns: its output, its new states, and any values it saves for its own grads().'''
+
     x: mx.array
     states: Fields
-    aux: Fields
+    saved: Fields
 
 class BwdInput(NamedTuple):
-    '''What grads() gets for one block: the step's input token, and the states and aux that block's forward returned.'''
+    '''What grads() gets for one block: the step's input token, and the states and saved values that block's forward returned.'''
 
     token: mx.array
     states: Fields
-    aux: Fields
+    saved: Fields
+
+class EncoderGrad(NamedTuple):
+    '''Rows a block adds to the encoder's embedding gradient: rows[i] goes to token ids[i].'''
+
+    ids: mx.array
+    rows: mx.array
 
 class BwdOutput(NamedTuple):
     grads: GradTree
     traces: Fields
-    aux: Fields
+    encoder: EncoderGrad | None = None
 
 type BlockSchema = dict[str, tuple[tuple[int | None, ...], mx.Dtype]]
-
-class Entry(NamedTuple):
-    cls: Any
-    desc: str
 
 # base classes
 
 class Block(nn.Module):
-    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
+    customtype: ClassVar[type[configs.CustomConfig] | None] = None  # the config.custom format this block reads, if any
+
+    def __init__(self, config: configs.Config) -> None:
         super().__init__()
 
         self.config = config
-        self.aux = aux
+        self.custom = config.read(self.customtype, 'block')
 
         self.schema = None
 
@@ -69,7 +75,7 @@ class Block(nn.Module):
     def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput: return FwdOutput(inputs['x'], {}, {})
 
     def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
-        return BwdOutput(grads, {}, {})
+        return BwdOutput(grads, {})
 
     def validate_runtime(self, fields: Fields) -> None: return None
 
@@ -155,31 +161,25 @@ class Block(nn.Module):
         validation.array_match(x, enc, 'Block output x')
         self.validate(self.statefields, states)
 
-class Loss:
-    nll: str | None = None  # name of the metric that holds next-token cross-entropy in nats, or None
-
-    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
-        self.config = config
-        self.aux = aux
-
-    def loss(self, fields: Fields, metrics: Fields) -> mx.array: return mx.array(0.0)
-
 # implementations
 
 class TMT0Block(Block):
-    def __init__(self, config: configs.Config, aux: configs.Config) -> None:
-        super().__init__(config, aux)
+    customtype = configs.TMT0Config
+
+    def __init__(self, config: configs.Config) -> None:
+        super().__init__(config)
+        dim = config.core.dim
 
         # decay
-        halflives = mx.exp(mx.linspace(0.0, math.log(float(config['spread'])), config['dim']))
+        halflives = mx.exp(mx.linspace(0.0, math.log(float(self.custom.spread)), dim))
         retention = mx.exp(-math.log(2.0) / halflives)
         self.decay = mx.log(retention) - mx.log1p(-retention)
 
         # states and traces
-        self.states = mx.zeros((config['dim'],))
-        self.decaytrace = mx.zeros((config['dim'],))
+        self.states = mx.zeros((dim,))
+        self.decaytrace = mx.zeros((dim,))
         self.embedids = mx.zeros((0,), dtype = mx.int32)
-        self.embedrows = mx.zeros((0, config['dim']))
+        self.embedrows = mx.zeros((0, dim))
 
         self._slots: dict[int, int] = {}
         self._pending: int | None = None
@@ -187,8 +187,8 @@ class TMT0Block(Block):
         self.freezeall()
 
         # modules
-        self.norm = nn.LayerNorm(config['dim'])
-        self.weights = nn.Linear(config['dim'], config['dim'], bias = False)
+        self.norm = nn.LayerNorm(dim)
+        self.weights = nn.Linear(dim, dim, bias = False)
         self.silu = nn.SiLU()
     
     @property
@@ -213,7 +213,7 @@ class TMT0Block(Block):
 
     def grads(self, inputs: BwdInput, grads: GradTree, probegrad: mx.array) -> BwdOutput:
         token = int(inputs.token.item())   # the token array is built from a Python int: no GPU wait
-        decay = inputs.aux['decay']
+        decay = inputs.saved['decay']
 
         decayed = self.embedrows * decay
         enc_rows = probegrad * decayed
@@ -233,7 +233,7 @@ class TMT0Block(Block):
         return BwdOutput(
             grads,
             {'decaytrace': decaytrace, 'embedids': ids, 'embedrows': rows},
-            {'encoder_ids': self.embedids, 'encoder_rows': enc_rows}
+            EncoderGrad(self.embedids, enc_rows)
         )
 
     def commit(self, states: Fields, traces: Fields) -> None:
@@ -260,7 +260,7 @@ class TMT0Block(Block):
         validation.expectall([
             lambda: validation.expectall([
                 lambda v = value: validation.bounded(v, 'ge', 0, 'TMT0 embedding trace ID'),
-                lambda v = value: validation.bounded(v, 'lt', self.aux['vocab'], 'TMT0 embedding trace ID')
+                lambda v = value: validation.bounded(v, 'lt', self.config.core.vocab, 'TMT0 embedding trace ID')
             ]) for value in values
         ])
 
@@ -274,46 +274,10 @@ class TMT0Block(Block):
         self._pending = None
 
     def dense_embedtrace(self) -> mx.array:
-        return mx.zeros((self.aux['vocab'], self.embedrows.shape[1])).at[self.embedids].add(self.embedrows)
-
-class CEOnlyLoss(Loss):
-    nll = 'ce'
-
-    def __init__(self, config: configs.Config, aux: configs.Config): super().__init__(config, aux)
-
-    def loss(self, fields: Fields, metrics: Fields) -> mx.array:
-        output, target = fields['output'], fields['target']
-
-        if target is not None: metrics['ce'] = -output[target] + mx.logsumexp(output)
-        else: metrics['ce'] = mx.array(0.0)
-
-        return metrics['ce']
-
-class TMT0Loss(Loss):
-    nll = 'crossentropy'
-
-    def __init__(self, config: configs.Config, aux: configs.Config): super().__init__(config, aux)
-
-    def loss(self, fields: Fields, metrics: Fields) -> mx.array:
-        x, output, target, target_emb = fields['x'], fields['output'], fields['target'], fields['target_emb']
-
-        loss = metrics['variance'] = mx.maximum(0.0, 1.0 - mx.sqrt(mx.var(x) + 1e-4))
-        
-        metrics['latentpred'] = mx.mean(mx.square(x - target_emb))
-        metrics['crossentropy'] = -output[target] + mx.logsumexp(output)
-
-        loss = loss + metrics['latentpred']
-        loss = loss - output[target] + mx.logsumexp(output) # keep this order - reyvvon
-
-        return loss
+        return mx.zeros((self.config.core.vocab, self.embedrows.shape[1])).at[self.embedids].add(self.embedrows)
 
 # register
 
 BLOCKS: dict[str, Entry] = {
     'tmt0': Entry(TMT0Block, 'Mamba-inspired recurrent trace unit block.')
-}
-
-LOSSES: dict[str, Entry] = {
-    'ceonly': Entry(CEOnlyLoss, 'Crossentropy loss.'),
-    'tmt0': Entry(TMT0Loss, 'Combination of crossentropy, variance, and latent prediction loss.')
 }
