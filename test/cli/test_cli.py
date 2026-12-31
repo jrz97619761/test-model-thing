@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 import random
+import re
 import signal
 import statistics
 from collections.abc import Callable
@@ -17,13 +18,14 @@ import mlx.nn as nn
 import pytest
 
 import helpers.util as helpers
+from helpers.blocks import NarrowOutput
 
 from tmt.model.blocks import BLOCKS, Block, TMT0Block, FwdOutput
 from tmt.util import configs, files
 from tmt.util.base.types import Entry
 from tmt.util.base.errors import TMTError
 
-from tmt.runtime import report, runtime
+from tmt.runtime import report, runtime, sweep
 
 INTERVALS = (100, 500, 1000, 500)
 SAMPLE = ('The ', 11, 256)
@@ -41,7 +43,7 @@ def test_init_setup(
     args: helpers.CLIArgs
 ):
     from tmt.util import configs
-    from tmt.runtime import checkpoint, runtime
+    from tmt.runtime import checkpoint
 
     result = run_cli('init', *args)
     assert result.zero(), result.stderr
@@ -53,7 +55,7 @@ def test_init_setup(
     # the written files load back as the sweep reads them
     config = checkpoint.load_config(root.get(root.config))
     assert config == configs.DEFAULT_CONFIG
-    runtime.validate_grid(json.loads(root.read(root.grid)), config)
+    sweep.validate_grid(json.loads(root.read(root.grid)), config)
 
     assert root.iternames() == {'model.json', 'grid.json', 'data', 'runs'}
     assert root.iternames('data') == {'train', 'eval', 'dev', 'cola'}
@@ -371,7 +373,7 @@ def test_cli_empty_glob(
     for name in ('a.bin', 'b.bin'): base_workspace.write(f'empty/{name}', b'')
 
     monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
-    monkeypatch.setattr(runtime, 'sweep', forbid_call)
+    monkeypatch.setattr(sweep, 'sweep', forbid_call)
 
     before = sorted(base_workspace.rglob('*'))
 
@@ -488,12 +490,22 @@ def test_train_and_bench_print_scores(base_workspace: helpers.MockWorkspace, run
     assert f'Eval bpb: {written['full']['bpb']:.4f}' in result.stderr
     assert all(f'{row['window']} = {row['bpb']:.4f}' in result.stderr for row in written['windows'])
 
+    # bench bench scores its own sentences, not the eval data
+    base_workspace.write('cola.tsv', COLA * 2)
+    result = run_cli('bench', 'bench', 'runs/r/model.safetensors', 'bench.json', '11', '--data', 'cola.tsv')
+    assert result.zero(), result.stderr
+
+    score = json.loads(base_workspace.read('bench.json'))['bpb']['full']['bpb']
+    assert f'Built-in sentence bpb: {score:.4f}' in result.stderr and 'Eval bpb' not in result.stderr
+
 @pytest.mark.parametrize(('argv', 'fragment'), [
     (('check', 'model.json', '--set', 'modules.loss=nope'), 'for config.modules.loss'),
     (('check', 'model.json', '--set', 'modules.block=["nope"]'), 'for config.modules.block'),
     (('check', 'model.safetensors'), 'model.safetensors is a checkpoint'),
     (('train', 'start', 'model.safetensors', '1', '--data', 'train.bin', '--eval-data', 'eval.bin'), 'is a checkpoint'),
-], ids = ['loss', 'block', 'check-checkpoint', 'train-checkpoint'])
+    (('sweep', 'model.safetensors', 'model.json', 'out', '1', '--data', 'train.bin', '--eval-data', 'eval.bin', '--dev-data', 'dev.bin'), 'where a grid JSON'),
+    (('check', 'model.json', '--bpe', 'model.safetensors'), 'where a BPE tokenizer JSON'),
+], ids = ['loss', 'block', 'check-checkpoint', 'train-checkpoint', 'grid-checkpoint', 'bpe-checkpoint'])
 def test_dead_ends_say_what_to_do(
     base_workspace: helpers.MockWorkspace, checkpoint: Path,
     run_cli: helpers.CLIFixture, no_panel: helpers.StringFixture,
@@ -577,6 +589,9 @@ def test_inspect_invalid_manifest(
 
     result = run_cli('train', 'inspect', str(checkpoint))
     assert result.check(helpers.CLIResult(1, stderr = 'of type'), stdout = result.notexists)
+
+    with pytest.raises(TMTError, match = 'manifest.json') as error: runtime.inspect(checkpoint)
+    assert error.value.__cause__ is None  # no traceback
 
 def test_inspect_invalid_checkpoint(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture
@@ -671,7 +686,9 @@ def test_output_invalid_parent(
     (('bench', 'bench', '{}', 'cola.tsv', '11', '--data', './cola.tsv'), 'cola.tsv'),
     (('generate', '{}', 'train.bin', 'x', '11'), 'train.bin'),
     (('generate', '{}', 'eval.bin', 'x', '11'), 'eval.bin'),
-], ids = ['eval', 'cola', 'trained-on', 'evaluated-on'])
+    (('bench', 'eval', '{}', 'train.bin', '--data', 'eval.*'), 'train.bin'),
+    (('bench', 'bench', '{}', 'train.bin', '11', '--data', 'cola.tsv'), 'train.bin'),
+], ids = ['eval', 'cola', 'trained-on', 'evaluated-on', 'eval-over-training', 'bench-over-training'])
 def test_output_existing_data(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
     command: helpers.CLIArgs, kept: str
@@ -684,6 +701,23 @@ def test_output_existing_data(
     assert result.error('is a data file, which would be overwritten'), result.stderr
 
     assert base_workspace.read(kept, binary = True) == before
+
+@pytest.mark.parametrize('command', [
+    ('bench', 'eval', 'runs/r/model.safetensors', 'copy.bin', '--data', 'eval.bin'),
+    ('bench', 'bench', 'runs/r/model.safetensors', 'copy.bin', '11', '--data', 'cola.tsv'),
+    ('generate', 'runs/r/model.safetensors', 'copy.bin', 'x', '11'),
+], ids = ['eval', 'bench', 'generate'])
+def test_output_keeps_a_copy_of_the_training_data(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, command: helpers.CLIArgs
+):
+    assert run_cli(*TRAIN_START, '--run', 'r', '--steps', '1').zero()
+
+    # as in a moved or copied workspace, where the record names none of the files by path
+    base_workspace.write('copy.bin', base_workspace.read('train.bin', binary = True))
+
+    result = run_cli(*command)
+    assert result.error('holds the same bytes as a data file of the checkpoint'), result.stderr
+    assert base_workspace.read('copy.bin', binary = True) == b'abcd'
 
 def test_generate_damaged_manifest_guards_an_existing_output(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, no_panel: helpers.StringFixture
@@ -883,22 +917,23 @@ def test_sweep_dispatch(
     mock_data: helpers.MockData, record_call_helper: helpers.RecordCallHelper,
     extra: helpers.CLIArgs, expected: tuple[str | int | tuple[str | int, ...], ...]
 ):
-    from tmt.runtime import runtime
-
     mock_data('train', 'eval', 'dev')
-    calls = record_call_helper(runtime, 'sweep')
+    calls = record_call_helper(sweep, 'sweep', sweep.SweepOutcome(None, 0))
+    base_workspace.mkdir('results')  # which the mocked sweep does not write, and the summary reads
     
     result = run_cli('sweep', 'grid.json', 'model.json', 'results', '7', *extra)
     assert result.zero(), result.stderr
 
     data, name, steps, intervals, sample, length = expected
     (args, kwargs), = calls
-    assert callable(kwargs.pop('callback'))
 
-    assert (args, kwargs) == ((
+    settings, callback, keep_going, resume = args
+    assert callable(callback) and not kwargs
+    assert settings == sweep.SweepSettings(
         *data, Path(base_workspace.grid), Path(base_workspace.config), Path('results'),
-        name, 7, steps, intervals, sample, length,
-    ), {'overrides': (), 'merges': None, 'keep_going': False, 'resume': False, 'time_limit': None})
+        name, 7, steps, intervals, sample, length
+    )
+    assert (keep_going, resume) == (False, False)
 
 ## resume settings ##
 
@@ -1049,7 +1084,7 @@ def test_sweep_interrupt_says_how_to_resume(
     messages: io.StringIO, stage: str, resumable: bool
 ):
     def interrupt(*args, **kwargs): raise KeyboardInterrupt
-    monkeypatch.setattr(runtime, stage, interrupt)
+    monkeypatch.setattr(sweep, stage, interrupt)
 
     assert run_cli(*SWEEP).code == 1
     assert (f'with --resume to finish the sweep in {base_workspace.resolve('out')}' in messages.getvalue()) is resumable
@@ -1084,7 +1119,7 @@ def test_runs_json_says_what_the_table_marks(
     class Changed(TMT0Block): pass
     with monkeypatch.context() as patch:
         patch.setitem(BLOCKS, 'tmt0', Entry(Changed, ''))
-        start_run(run_cli, 'c', '11')
+        start_run(run_cli, 'c', '12')
 
     a, b, c = json.loads(run_cli('runs', '--baseline', 'runs/a', '--format', 'json').stdout)
 
@@ -1092,8 +1127,13 @@ def test_runs_json_says_what_the_table_marks(
     assert [(row['baseline'], row['eval_comparable'], row['code_changed']) for row in (a, b, c)] == [
         (True, True, []), (False, False, []), (False, True, ['tmt0'])
     ]
-    assert (a['vs_base'], b['vs_base']) == (0, None) and c['vs_base'] == pytest.approx(c['eval_bpb'] - a['eval_bpb'])
+    assert (a['vs_base'], b['vs_base']) == (0, None)
+    assert c['vs_base'] == pytest.approx(c['eval_bpb'] - a['eval_bpb']) and c['vs_base'] != 0
     assert [row['dev_comparable'] for row in (a, b, c)] == [None] * 3
+
+    # against the run with other code, the others are the ones that changed
+    against = json.loads(run_cli('runs', '--baseline', 'runs/c', '--format', 'json').stdout)
+    assert [row['code_changed'] for row in against] == [['tmt0'], ['tmt0'], []]
 
     plain = json.loads(run_cli('runs', '--format', 'json').stdout)
     assert [(row['baseline'], row['vs_base']) for row in plain] == [(False, None)] * 3
@@ -1371,10 +1411,53 @@ def test_runs_keeps_a_name_with_control_characters_on_its_row(
     assert row.startswith('| runs/a\\nb\\x1b |') and row.endswith('|')
     assert '\nruns/a\\nb\\x1b\n' in result.stdout and '\x1b' not in result.stdout
 
+@pytest.mark.parametrize(('value', 'text'), [
+    (1e-05, '1e-05'), (4e-05, '4e-05'), (0.00104, '0.00104'), (0.01, '0.0100'), (0.0, '0.0000'),
+    (8.04567, '8.0457'), (1e30, '1e+30')
+])
+def test_table_floats_stay_apart(value: float, text: str):
+    from tmt.cli import view
+
+    assert view.cell(value) == text
+
+def test_runs_prints_names_and_samples_as_written(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    name = '[b]a|b'  # markup to rich, and a column break to markdown
+    start_run(run_cli, name, '11', '--intervals', '1', '1', '1', '1', '--sample', 'a', '1', '2')
+    max(base_workspace.get(f'runs/{name}/manifest/model/samples').rglob('*.bin')).write_bytes(b'a\x1b[2J')
+
+    result = run_cli('runs', '--samples')
+    assert result.zero(), result.stderr
+    assert 'a\\x1b[2J' in result.stdout and '\x1b' not in result.stdout
+
+    assert f'runs/{name} ' in run_cli('runs').stdout
+    assert '\n| runs/[b]a\\|b |' in run_cli('runs', '--format', 'markdown').stdout
+
+def test_runs_reports_and_ranks_by_the_right_scores(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    scores = iter([2.0, math.nan, 3.0, 4.0, math.nan, 5.0, 6.0, 7.0])
+    monkeypatch.setattr(runtime.benchmark, 'bpb_score', lambda *args, **kwargs: {'full': {'bpb': next(scores)}})
+
+    # each run scores twice, and the last one then loses its scores
+    for name, speed in zip('abcd', (1, 3, 2, 4)):
+        start_run(run_cli, name, '11', '--intervals', '9', '9', '1', '9')
+        change_log(base_workspace, f'runs/{name}/manifest/model/loss.jsonl', 'updates_per_sec', speed)
+    base_workspace.unlink('runs/d/manifest/model/eval.jsonl')
+
+    def listed(*args: str) -> list[tuple[str, float | None, float | None]]:
+        result = run_cli('runs', '--format', 'json', *args)
+        assert result.zero(), result.stderr
+        return [(row['run'], row['eval_bpb'], row['best_bpb']) for row in json.loads(result.stdout)]
+
+    # a diverged score is no number, so it is neither zero nor the best
+    assert listed('--sort', 'bpb') == [('runs/b', 4.0, 3.0), ('runs/c', 5.0, 5.0), ('runs/a', None, 2.0), ('runs/d', None, None)]
+    assert [name for name, *_ in listed('--sort', 'speed')] == ['runs/d', 'runs/b', 'runs/c', 'runs/a']
+    assert ('runs/d', None, None) in listed('--by-seed')
+
 @pytest.fixture
 def narrow(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
     from rich.console import Console
-    from tmt.cli import report as view
+    from tmt.cli import view
 
     return lambda width: monkeypatch.setattr(view, 'stdout', lambda: Console(soft_wrap = True, width = width))
 
@@ -1400,7 +1483,7 @@ def test_runs_table_never_splits_a_name_or_a_number(
     assert [cell for cell in cells if not any(cell in line for line in lines)] == []
 
 def test_table_moves_the_least_telling_columns_to_a_later_part(narrow: Callable[[int], None], capsys: pytest.CaptureFixture):
-    from tmt.cli import report as view
+    from tmt.cli import view
 
     narrow(44)
     view.table(['run', 'params', 'upd/s', 'core.dim', 'custom.tmt0.spread'], [['runs/a', '17,352,961', '649', '1024', '16']])
@@ -1409,7 +1492,7 @@ def test_table_moves_the_least_telling_columns_to_a_later_part(narrow: Callable[
     assert (first.split(), later.split()) == (['run', 'core.dim', 'custom.tmt0.spread'], ['run', 'params', 'upd/s'])
 
 def test_sweep_plan_table_wraps_sentences_between_words(narrow: Callable[[int], None], capsys: pytest.CaptureFixture):
-    from tmt.cli import report as view
+    from tmt.cli import view
 
     settings = 'core.dim=512, custom.tmt0.spread=16, hparams.opt.rate=0.001'
     error = 'FAIL: something went badly wrong while the block was building its weights'
@@ -1486,10 +1569,7 @@ def start_run(run_cli: helpers.CLIFixture, name: str, seed: str, *extra: str) ->
 def test_runs_by_seed(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
     trained_runs.write('copy.bin', trained_runs.read('train.bin', binary = True))
 
-    # the same training data somewhere else, in two commands
-    start_run(run_cli, 'c', '12', '--data', 'copy.bin', '--steps', '1')
-    result = run_cli('train', 'resume', 'runs/c/model.safetensors', '12', '--steps', '1')
-    assert result.zero(), result.stderr
+    start_run(run_cli, 'c', '12', '--data', 'copy.bin')  # the same training data somewhere else
     start_run(run_cli, 'd', '11')                        # run a again
 
     scores = {row['run']: row['eval_bpb'] for row in json.loads(run_cli('runs', '--format', 'json').stdout)}
@@ -1503,7 +1583,7 @@ def test_runs_by_seed(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIF
     assert 'seed' not in merged['settings'] and alone['spread'] == {}
 
 @pytest.mark.parametrize('change', [
-    'data', 'history', 'code', 'tokenizer', 'eval', 'status', 'no-tokenizer', 'no-init-seed', 'no-lineage'
+    'data', 'history', 'split', 'code', 'tokenizer', 'eval', 'status', 'no-tokenizer', 'no-init-seed', 'no-lineage'
 ])
 def test_runs_by_seed_keeps_other_runs_apart(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
@@ -1516,6 +1596,11 @@ def test_runs_by_seed_keeps_other_runs_apart(
     if change == 'history':  # both reach step 2 and end on the same data, but one began on other data
         start_run(run_cli, 'a', '11', '--data', 'other.bin', '--steps', '1')
         result = run_cli('train', 'resume', 'runs/a/model.safetensors', '11', '--steps', '1', '--data', 'train.bin')
+        assert result.zero(), result.stderr
+
+    elif change == 'split':  # the resume starts the data again, so this is not two steps in one go
+        start_run(run_cli, 'a', '11', '--steps', '1')
+        result = run_cli('train', 'resume', 'runs/a/model.safetensors', '11', '--steps', '1')
         assert result.zero(), result.stderr
 
     else: start_run(run_cli, 'a', '11', *bpe('a'))
@@ -1636,6 +1721,8 @@ def test_sweep_prints_ranking(base_workspace: helpers.MockWorkspace, run_cli: he
     scores = [float(row['dev']) for row in rows]
     assert 'dev bpb' in header and len(rows) == 4 and scores == sorted(scores)
     assert by_dim.startswith('By core.dim: ') and by_dim.count('(n=2)') == 2
+    means = [float(mean) for mean in re.findall(r'= ([\d.]+)', by_dim)]
+    assert means == sorted(means)
     assert best == f'Best: {base_workspace.resolve(f'{rows[0]['run']}/{Path(rows[0]['run']).name}.safetensors')}'
 
 ## config overrides ##
@@ -1664,8 +1751,17 @@ def test_config_grid(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLI
     # a sweep accepts what it prints
     grid = json.loads(result.stdout)
     assert 'hparams' not in grid and grid['seed'] == [11, 22]
-    axes = runtime.validate_grid(grid, mock.config)
+    axes = sweep.validate_grid(grid, mock.config)
     assert (axes[('core', 'dim')], axes[('custom', 'tmt0', 'spread')]) == ([4, 8], [4, 2])
+
+    faster = mock.override({'hparams.opt.rate': 0.1})
+    base_workspace.write('faster.json', json.dumps(faster.config.dump()))
+
+    # hparams are listed once the configs differ in them
+    grid = json.loads(run_cli('config', 'grid', 'model.json', 'faster.json').stdout)
+    assert grid['hparams']['opt']['rate'] == [mock.config.hparams.opt.rate, 0.1]
+
+    assert run_cli('config', 'grid', 'model.json', '--seed', '-1').error('--seed')
 
 def test_config_grid_without_seeds(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
     result = run_cli('config', 'grid', 'model.json')
@@ -1684,11 +1780,6 @@ class NaNOutput(TMT0Block):
     def __call__(self, inputs, probe):
         x, states, saved = super().__call__(inputs, probe)
         return FwdOutput(x * mx.nan, states, saved)
-
-class WrongShape(TMT0Block):
-    def __call__(self, inputs, probe):
-        x, states, saved = super().__call__(inputs, probe)
-        return FwdOutput(x[:2], states, saved)
 
 class FadesTrace(TMT0Block):
     def commit(self, states, traces):
@@ -1824,7 +1915,7 @@ def test_check_accepts_sound_blocks(
 @pytest.mark.parametrize(('block', 'message'), [
     (DeadWeight, 'no gradient: blocks.0.unused.bias, blocks.0.unused.weight'),
     (NaNOutput, 'training: Loss is nan'),
-    (WrongShape, "training: Block 'broken' (layer 0): "),
+    (NarrowOutput, "training: Block 'broken' (layer 0): "),
     (Forgetful, 'reset: Output after reset depends on what came before it'),
     (NaNGradient, 'training: Gradient of blocks.0.side.weight is not finite'),
     (FadesTrace, 'frozen step: A frozen step changed blocks.0.decaytrace'),
@@ -1852,7 +1943,7 @@ def test_check_finds_broken_blocks(
 def test_sweep_dry_run(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setitem(BLOCKS, 'broken', Entry(WrongShape, ''))
+    monkeypatch.setitem(BLOCKS, 'broken', Entry(NarrowOutput, ''))
     monkeypatch.setitem(BLOCKS, 'nan', Entry(NaNOutput, ''))
     base_workspace.write('grid.json', json.dumps({'modules': {'block': [['tmt0'], ['broken'], ['nan']]}, 'seed': [11]}))
 
@@ -1868,6 +1959,53 @@ def test_sweep_dry_run(
     assert rows[3].rstrip().endswith('WARN: Loss is nan')
     assert rows[-1] == '1 of 3 candidates failed. Nothing was trained.'
     assert not base_workspace.exists('out')
+
+def test_bpe_reaches_check_and_sweep(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    from tmt.runtime import checkpoint
+
+    base_workspace.write('bpe.json', json.dumps({'merges': [[97, 98]]}))
+    bpe = ('--bpe', 'bpe.json')
+
+    def checked(*extra: str) -> int:
+        return json.loads(run_cli('check', 'model.json', '--steps', '1', '--format', 'json', *extra).stdout)['params']['total']
+
+    merged = checked(*bpe)
+    assert merged > checked()  # the merged token has weights of its own
+
+    result = run_cli(*SWEEP, *bpe, '--dry-run')
+    assert result.zero(), result.stderr
+    assert f' {merged:,} ' in result.stdout
+
+    result = run_cli(*SWEEP, *bpe)
+    assert result.zero(), result.stderr
+    loaded = checkpoint.load(base_workspace.get('out/model_0001/model_0001.safetensors')).model
+    assert loaded.tokenizer.mergelist() == [(97, 98)]
+
+def test_sweep_preflight_needs_a_target_after_tokenization(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    base_workspace.write('bpe.json', json.dumps({'merges': [[97, 98]]}))
+    base_workspace.write('dev.bin', b'ab')  # one token once merged
+
+    result = run_cli(*SWEEP, '--bpe', 'bpe.json')
+
+    assert result.error('Held-out data has no next-token target after tokenization'), result.stderr
+    assert not base_workspace.exists('out')
+
+def test_sweep_time_limit_applies_to_each_candidate(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    result = run_cli(*SWEEP, '--steps', '5', '--time-limit', '1e-9')
+    assert result.zero(), result.stderr
+
+    assert 'Training 2 candidates, at most 10 training steps' in result.stderr
+    assert [json.loads(row)['run']['opt_step'] for row in base_workspace.read('out/results.jsonl').splitlines()] == [1, 1]
+
+def test_sweep_dry_run_of_a_resume(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    base_workspace.write('grid.json', json.dumps({'core': {'dim': [4, 8]}}))
+    assert run_cli(*SWEEP).zero()
+
+    result = run_cli(*SWEEP, '--resume', '--dry-run')
+    assert result.zero(), result.stderr
+
+    _, *rows, _ = result.stdout.splitlines()
+    assert [(row.split()[1], row.split()[-1]) for row in rows] == [('core.dim=4', 'done'), ('core.dim=8', 'done')]
 
 ## reproducibility ##
 
@@ -1931,7 +2069,7 @@ def test_sweep_warns_about_set_on_a_gridded_setting(base_workspace: helpers.Mock
 def test_sweep_keep_going_exits_with_failures(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setitem(BLOCKS, 'broken', Entry(WrongShape, ''))
+    monkeypatch.setitem(BLOCKS, 'broken', Entry(NarrowOutput, ''))
     base_workspace.write('grid.json', json.dumps({'modules': {'block': [['broken'], ['tmt0']]}}))
 
     result = run_cli(

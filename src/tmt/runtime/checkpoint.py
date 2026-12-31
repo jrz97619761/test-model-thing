@@ -101,10 +101,7 @@ def dump_headers(config: configs.Config, merges: tokenizers.Merges | None):
     return json.dumps({'version': configs.VERSION, 'model': config.dump(), 'tokenizer': {'merges': merges}})
 
 def load_config(path: types.FilePath, overrides: Iterable[str] = ()) -> configs.Config:
-    validation.require(
-        Path(path).suffix != '.safetensors',
-        lambda: f'{texts.escape(path)} is a checkpoint, where a model config JSON such as model.json belongs'
-    )
+    validation.not_checkpoint(path, 'a model config JSON such as model.json')
 
     config = configs.Config.parse(files.read_json(path))
     if overrides: config = configs.override(config, configs.parse_overrides(config, overrides))

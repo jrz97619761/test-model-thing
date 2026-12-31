@@ -4,6 +4,7 @@ import json
 import math
 import random
 import signal
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -244,6 +245,18 @@ def test_training_validation_before_file_work(
         runtime.TrainingRun(mock_workspace.get(mock_workspace.checkpoint), 'missing', 'missing', None, None,
                             seed, updates, configs.Intervals(*intervals), configs.Sampling(*sampling))
     assert not list(mock_workspace.iterdir())
+
+@pytest.mark.parametrize('time_limit', [0, -1.0, math.inf, math.nan])
+def test_training_refuses_a_time_limit(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    time_limit: float
+):
+    monkeypatch.setattr(checkpoint, 'ByteFiles', forbid_call)
+    with pytest.raises(TMTError, match = 'Time limit'):
+        runtime.TrainingRun(
+            mock_workspace.get(mock_workspace.checkpoint), 'missing', 'missing', None, None,
+            11, 1, configs.Intervals(1, 1, 1, 1), SAMPLING, time_limit = time_limit
+        )
 
 @pytest.mark.parametrize(('held', 'merges', 'max_bytes', 'message'), [
     (b'WXYZ', None, 1, r"Expected positive number > 0 for Byte documents \(eval glob '.*held.bin', byte budget 1\)"),
@@ -505,21 +518,24 @@ def test_train_progress(make_run: MakeRun):
     make_run(updates = 1, resume = True, callback = events.append).run()
     assert steps(events) == [(None, 0, 3), (None, 1, 4), ('evaluating', 1, 4), ('saving', 1, 4)]
 
-def test_progress_keeps_training_identical(make_run: MakeRun, model_snapshot: helpers.SnapshotModel):
+def test_progress_keeps_training_identical(
+    make_run: MakeRun, model_snapshot: helpers.SnapshotModel, assert_snapshots_match: helpers.AssertSnapshots
+):
     events = []
     watched = make_run(updates = 4, intervals = (1, 2, 2, 2), callback = events.append)
-    plain = make_run(name = 'plain', updates = 4, intervals = (1, 2, 2, 2))
-    watched.run(); plain.run()
-
+    watched.run()
     assert events
-    assert model_snapshot(watched.model) == model_snapshot(plain.model)
-    assert rows(watched.manifest_dir / 'eval.jsonl') == rows(plain.manifest_dir / 'eval.jsonl')
 
-    losses = [[row['loss'] for row in rows(run.manifest_dir / 'loss.jsonl')] for run in (watched, plain)]
-    assert losses[0] == losses[1]
+    # the same steps with nothing reported, scored or sampled in between
+    plain = runtime.check.build(helpers.MockConfig().config, None, 11)
+    plain.reset()
+    for current, target in zip(b'abcd', b'bcde'): plain.train_step(runtime.model.ModelInputs(current, target, False))
 
-    samples = [[path.read_bytes() for path in sorted(run.sample_dir.iterdir())] for run in (watched, plain)]
-    assert samples[0] == samples[1]
+    assert_snapshots_match(model_snapshot(watched.model), model_snapshot(plain))
+    assert rows(watched.manifest_dir / 'eval.jsonl')[-1]['full'] == pytest.approx(runtime.benchmark.bpb_score(plain, [b'WXYZ'])['full'])
+    assert watched.sample_dir.joinpath('step_000000000004.bin').read_bytes() == runtime.sample(
+        plain, SAMPLING.prompt, SAMPLING.length, SAMPLING.seed
+    )
 
 def test_non_finite_loss_warns_once(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     events = []
@@ -537,6 +553,20 @@ def test_non_finite_loss_warns_once(make_run: MakeRun, monkeypatch: pytest.Monke
     assert warnings == ['Training loss became nan at opt step 1, the run continues']
     assert manifest(run)['run']['status'] == 'complete'
     assert [row['loss'] for row in rows(run.manifest_dir / 'loss.jsonl')] == [None] * 3
+
+def test_non_finite_eval_score_warns(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(runtime.benchmark, 'bpb_score', lambda *args, **kwargs: {'full': {'bpb': math.nan}})
+    events = []
+    make_run(updates = 2, intervals = (100, 100, 1, 100), callback = events.append).run()
+
+    assert [event.warning for event in events if event.warning] == ['Eval bpb became nan at opt step 1, the run continues']
+
+def test_library_runs_record_no_command_line(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(sys, 'argv', ['mine.py', '--api-token', 'abc'])
+    run = make_run()
+    run.run()
+
+    assert manifest(run)['environment']['command'] is None
 
 def test_keep_best_across_resume(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     scores = iter([5.0, 3.0, math.nan, 4.0, 3.5, 2.0])
@@ -566,6 +596,12 @@ def keep_best(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch) -> Callable[..
         return run
 
     return train
+
+def test_keep_best_never_keeps_a_diverged_score(keep_best: Callable[..., runtime.TrainingRun]):
+    run = keep_best(math.nan)
+    assert run.best is None and not run.best_path.exists() and not (run.manifest_dir / 'best.json').exists()
+
+    assert keep_best(3.0, resume = True).best['bpb'] == 3.0
 
 def test_keep_best_follows_moved_eval_data(mock_workspace: helpers.MockWorkspace, keep_best: Callable[..., runtime.TrainingRun]):
     keep_best(3.0)
@@ -671,7 +707,7 @@ def test_manifest_and_logs_keep_to_the_saved_step(make_run: MakeRun, monkeypatch
     saved = rows(run.manifest_dir / 'eval.jsonl')[:3]
     assert (found.step, found.history['bpb']) == (3, [row['full']['bpb'] for row in saved])
     assert found.eval.bpb == saved[-1]['full']['bpb'] and len(found.history['loss']) == 3
-    assert report.latest_sample(found)[0] == 2
+    assert found.sample.opt_step == 2
 
     # and a resume drops what came after it, so no step is logged twice
     make_run(updates = 1, resume = True, intervals = (1, 100, 1, 100)).run()
@@ -721,16 +757,13 @@ def test_best_counts_a_kept_best_newer_than_the_last_save(
 
     assert (found.best and found.best.bpb) == (1.0 if change is None else logged)
 
-def test_lineage_joins_only_stretches_on_the_same_data(make_run: MakeRun, mock_workspace: helpers.MockWorkspace):
+def test_lineage_keeps_each_resume_apart(make_run: MakeRun):
     make_run(updates = 2).run()
     run = make_run(updates = 3, resume = True)
     run.run()
-    assert stretches(run) == [(5, None)]
 
-    mock_workspace.write('train.bin', b'fedcba')
-    run = make_run(updates = 2, resume = True)
-    run.run()
-    assert stretches(run) == [(5, None), (7, None)]
+    # the resume started the data again, which one run of 5 steps would not have
+    assert stretches(run) == [(2, None), (5, None)]
 
 @pytest.mark.parametrize('limit', [None, 4], ids = ['steps', 'time-limit'])
 def test_lineage_of_a_kept_best_stops_at_its_step(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, limit: int | None):
@@ -744,7 +777,7 @@ def test_lineage_of_a_kept_best_stops_at_its_step(make_run: MakeRun, monkeypatch
     run = make_run(updates = 1, resume = True, file = 'model.best')
     assert run.opt_step == 2
     run.run()
-    assert stretches(run) == [(3, None)]
+    assert stretches(run) == [(2, None), (3, None)]
 
 def test_lineage_says_what_a_run_was_asked_only_if_it_finished(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     run = make_run(updates = 100, intervals = (2, 2, 100, 100), time_limit = 100)

@@ -21,9 +21,9 @@ from rich.table import Table
 from rich.text import Text
 
 from tmt.util import validation, files, configs, progress, environment
-
-from tmt.model import tokenizers
 from tmt.util.base import texts
+
+from tmt.runtime import records  # does not load mlx
 
 @functools.cache
 def console() -> Console:
@@ -69,6 +69,12 @@ arg_module = functools.partial(click.argument, type = click.Choice(
 ), help = 'Module type')
 
 arg_seed = functools.partial(click.argument, 'seed', type = int, help = 'RNG seed')
+
+opt_bpe = functools.partial(arg_path(folder = False, exists = True, option = True), '--bpe', help = 'BPE tokenizer path')
+
+def opt_format(*choices: str) -> Callable:
+    '''--format, defaulting to the first choice.'''
+    return click.option('--format', 'layout', type = click.Choice(choices), default = choices[0], help = 'Output format')
 
 opt_length = functools.partial(
     click.option, '--length', type = int, default = 8192,
@@ -203,12 +209,27 @@ def check_output(output: Path, checkpoint: Path | None = None, data: Iterable[st
     '''Refuses, before any work, an output file that cannot be written or would replace an input.'''
     validation.require(str(output) != '-', 'OUTPUT - stands for stdout, which only generate writes to')
     validation.path_writable(output)
-    if checkpoint is not None: validation.path_output(output, checkpoint)
+    hashes: set[str] = set()
+
+    if checkpoint is not None:
+        validation.path_output(output, checkpoint)
+
+        # the manifest is only read when there is a file that could be lost
+        if output.is_file():
+            recorded = records.recorded_data(checkpoint)
+            data, hashes = [*data, *recorded.files], recorded.hashes
 
     for path in data:
         validation.require(
             not (output.exists() and Path(path).exists() and output.samefile(path)),
             lambda: f'OUTPUT {texts.escape(output)} is a data file, which would be overwritten'
+        )
+
+    # a moved or copied workspace holds the same data under paths the record does not name
+    if hashes and output.stat().st_size:
+        validation.require(
+            environment.data_hashes([output])[str(output)]['sha256'] not in hashes,
+            lambda: f'OUTPUT {texts.escape(output)} holds the same bytes as a data file of the checkpoint, so it is left as it is'
         )
 
 def check_eval(length: int, window: tuple[int, ...]) -> None:
@@ -234,8 +255,12 @@ def check_generate(prompt: str, seed: int, length: int, temp: float) -> None:
 
 # status display
 
-def warning(message: str, run: str = '') -> None:
-    console().print(f'[yellow]Warning{run}: {escape(texts.printable(message))}[/yellow]', soft_wrap = True)
+def warning(message: str, where: str = '') -> None:
+    console().print(f'[yellow]Warning{where}: {escape(texts.printable(message))}[/yellow]', soft_wrap = True)
+
+def duration(seconds: float) -> str:
+    '''Seconds below a minute, and h:mm:ss from there.'''
+    return f'{seconds:.2f}s' if seconds < 60 else str(timedelta(seconds = round(seconds)))
 
 class Status:
     '''Shows elapsed time, and a bar while the work is countable. Only draws when stderr is a terminal.'''
@@ -273,9 +298,13 @@ class Status:
     def elapsed(self) -> float: return time.perf_counter() - self.started
 
     def report(self, event: progress.Progress) -> None:
+        if event.note:
+            with suppress(OSError): note(event.note)
+            return
+
         if event.warning:
-            run = f' (run {event.run.done} / {event.run.total})' if event.run else ''
-            with suppress(OSError): warning(event.warning, run)
+            candidate = f' ({event.run})' if event.run else ''
+            with suppress(OSError): warning(event.warning, candidate)
             return
 
         now = time.perf_counter()
@@ -301,7 +330,7 @@ class Status:
             if 0 < count.done < count.total:
                 left = (time.perf_counter() - self.counted) / count.done * (count.total - count.done)
                 if event.time_left is not None: left = min(left, event.time_left)  # the limit may end it sooner
-                yield f'{timedelta(seconds = round(left))} left{' in this run' if event.run else ''}'
+                yield f'{duration(left)} left{' in this candidate' if event.run else ''}'
 
         if event.phase: yield f'{event.phase} {event.part}' if event.part else event.phase
 
@@ -312,7 +341,7 @@ class Status:
         info = [str(count) for count in (event.run, event.count) if count]
         if event.count is None and details: info.append(details)
 
-        info = f'({', '.join([*info, f'elapsed {self.elapsed:.2f}s'])})'
+        info = f'({', '.join([*info, f'elapsed {duration(self.elapsed)}'])})'
 
         if event.count is None:
             self.spinner.update(text = Text(f'{self.title} {info}'))
@@ -330,16 +359,6 @@ class Status:
             yield line
 
         if details: yield Text(details, style = 'dim')
-
-def load_bpe(path: Path | None) -> tokenizers.Merges | None:
-    if path is None: return None
-
-    loaded = files.read_json(path)
-    validation.instance(loaded, dict, f'BPE tokenizer {str(path)}')
-
-    merges = tokenizers.BPEConverter.tmt(loaded)
-    tokenizers.validate_merges(merges, path)
-    return merges
 
 # cli handling
 
@@ -371,7 +390,7 @@ def wipe(folder: Path, status: Status) -> None:
 
 def done(message: str, path: Path | None, status: Status) -> None:
     where = '' if path is None else f'\nPath: [bold]{escape(str(path.resolve()))}[/bold]'
-    console().print(f'[green]{message} in {status.elapsed:.2f}s.{where}[/green]', soft_wrap = True)
+    console().print(f'[green]{message} in {duration(status.elapsed)}.{where}[/green]', soft_wrap = True)
 
 def trained_message(training, steps: int, time_limit: float | None) -> str:
     if time_limit is None or training.completed >= steps: return f'Training for {steps} steps complete'
@@ -388,8 +407,8 @@ def report_trained(training, keep_best: bool) -> None:
     if keep_best and training.best is not None:
         note(f'Best: {training.best_path.resolve()} (bpb {training.best['bpb']:.4f} at opt step {training.best['opt_step']})')
 
-def report_bpb(score: dict[str, Any]) -> None:
-    note(f'Eval bpb: {score['full']['bpb']:.4f} (bits per byte, lower is better)')
+def report_bpb(score: dict[str, Any], label: str = 'Eval bpb') -> None:
+    note(f'{label}: {score['full']['bpb']:.4f} (bits per byte, lower is better)')
 
     if windows := ', '.join(f'{row['window']} = {row['bpb']:.4f}' for row in score['windows']):
         note(f'By context window in bytes: {windows}')
@@ -415,6 +434,18 @@ def saved_note(training) -> str | None:
 def resume_note(output: Path) -> str | None:
     if not (output / 'sweep.json').is_file(): return None  # stopped before there was anything to resume
     return f'Run the same command with --resume to finish the sweep in {output.resolve()}'
+
+def run_training(
+    title: str, make: Callable[[Status], Any], path: Path, steps: int, time_limit: float | None, keep_best: bool
+) -> None:
+    '''Makes a training run under the status display, runs it and reports the result.'''
+    training = None
+    with on_interrupt(lambda: saved_note(training)), Status(title) as status:
+        training = make(status)
+        training.run()
+
+    done(trained_message(training, steps, time_limit), path, status)
+    report_trained(training, keep_best)
 
 def stdout_is_terminal() -> bool: return sys.stdout.isatty()
 def binary_stdout() -> BinaryIO: return sys.stdout.buffer
@@ -447,8 +478,7 @@ INTERRUPTS = (click.exceptions.Abort, KeyboardInterrupt)
 
 def wrap(fn):
     from tmt.util.base import errors
-    import sys
-    
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         try:

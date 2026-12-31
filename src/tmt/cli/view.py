@@ -9,10 +9,13 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from typing import NamedTuple, TYPE_CHECKING
 
 from tmt.runtime import report
 from tmt.util import files
 from tmt.util.base import texts
+
+if TYPE_CHECKING: from tmt.runtime import sweep  # it loads mlx, which tmt runs does without
 
 def stdout() -> Console:
     # piped output is data, so it gets a width no table reaches and nothing is wrapped or cut
@@ -21,7 +24,11 @@ def stdout() -> Console:
 
 def cell(value) -> str:
     if value is None: return '-'
-    if isinstance(value, float): return f'{value:.4f}' if math.isfinite(value) else 'nan'
+    if isinstance(value, float):
+        if not math.isfinite(value): return 'nan'
+        # four places, unless that hides what tells small values apart or writes out every digit of a huge one
+        plain = 0.1 <= abs(value) < 1e6 or abs(value) < 0.1 and round(value, 4) == value
+        return f'{value:.4f}' if plain else f'{value:g}'
     if isinstance(value, (list, tuple)): return ','.join(map(str, value))
     return str(value)
 
@@ -38,8 +45,13 @@ def sparkline(values: list[float], width: int = 40) -> str:
         for value in values
     )
 
-def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[list[str], list[list[str]], bool]:
-    '''The header and cells of a listing, and whether any score was marked as measured on other data.'''
+class Listing(NamedTuple):
+    header: list[str]
+    rows: list[list[str]]
+    marked: bool  # some score was measured on other data than the rest
+
+def columns(runs: list[report.Run], base: report.Run | None = None) -> Listing:
+    '''The header and cells of a listing of runs.'''
     grouped = any(len(run.members) > 1 for run in runs)
     settings = report.differing(runs)
     compared = report.compare(runs, base)
@@ -78,7 +90,7 @@ def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[lis
         rows.append([texts.one_line(value) for value in row])
 
     marked = any(False in (each.eval_comparable, each.best_comparable, each.dev_comparable) for each in compared.values())
-    return header, rows, marked
+    return Listing(header, rows, marked)
 
 # columns that hold lists or sentences, which may wrap at their spaces
 WRAPPING = ('settings', 'preflight')
@@ -142,7 +154,7 @@ def table(header: list[str], rows: list[list[str]]) -> None:
 
 def markdown(header: list[str], rows: list[list[str]]) -> None:
     for row in (header, ['---'] * len(header), *rows):
-        print(f'| {' | '.join(value.replace('|', '\\|') for value in row)} |')
+        click.echo(f'| {' | '.join(value.replace('|', '\\|') for value in row)} |')
 
 def record(run: report.Run, compared: report.Comparison, baseline: bool, curve: bool = False, sample: bool = False) -> dict:
     data = {
@@ -154,22 +166,22 @@ def record(run: report.Run, compared: report.Comparison, baseline: bool, curve: 
     }
 
     if curve: data['history'] = run.history
-    if sample and (latest := report.latest_sample(run)): data['sample'] = latest[1].decode('utf-8', errors = 'replace')
+    if sample and run.sample: data['sample'] = run.sample.path.read_bytes().decode('utf-8', errors = 'replace')
 
     return files.nullify(data)
 
 def details(runs: list[report.Run], curve: bool, sample: bool) -> None:
     for run in runs:
-        print(f'\n{texts.one_line(run.name)}')
+        click.echo(f'\n{texts.one_line(run.name)}')
 
         if curve:
             for name, values in run.history.items():
-                if values: print(f'  {name:4} {sparkline(values)}  {cell(values[0])} -> {cell(values[-1])}')
+                if values: click.echo(f'  {name:4} {sparkline(values)}  {cell(values[0])} -> {cell(values[-1])}')
 
-        if sample and (latest := report.latest_sample(run)):
-            step, data = latest
-            print(f'  sample at opt step {step}:')
-            for line in texts.printable(data.decode('utf-8', errors = 'replace')).split('\n'): print(f'    {line}')
+        if sample and run.sample:
+            click.echo(f'  sample at opt step {run.sample.opt_step}:')
+            text = run.sample.path.read_bytes().decode('utf-8', errors = 'replace')
+            for line in texts.printable(text).split('\n'): click.echo(f'    {line}')
 
 def show(
     runs: list[report.Run], layout: str, base: report.Run | None = None,
@@ -184,68 +196,69 @@ def show(
 
     if layout == 'json':
         compared = report.compare(listed, base)
-        print(json.dumps([record(run, compared[run.folder], run is base, curve, sample) for run in listed], indent = 4))
+        click.echo(json.dumps([record(run, compared[run.folder], run is base, curve, sample) for run in listed], indent = 4))
         return
 
-    header, rows, marked = columns(listed, base)
-    (markdown if layout == 'markdown' else table)(header, rows)
+    listing = columns(listed, base)
+    (markdown if layout == 'markdown' else table)(listing.header, listing.rows)
 
-    if marked: print('\n* measured on different data from the rest, so it does not compare')
+    if listing.marked: click.echo('\n* measured on different data from the rest, so it does not compare')
 
     if curve or sample:
-        if layout == 'markdown': print('\n```')
+        if layout == 'markdown': click.echo('\n```')
         details(runs, curve, sample)
-        if layout == 'markdown': print('```')
+        if layout == 'markdown': click.echo('```')
 
 def sweep_summary(runs: list[report.Run], best: str | None) -> None:
     '''A sweep's candidates from best to worst dev score, what each setting did on average, and the winner.'''
     ranked = report.ordered(runs, 'dev')
-    table(*columns(ranked)[:2])
+    listing = columns(ranked)
+    table(listing.header, listing.rows)
 
     # echo flushes, so that these stay ahead of an error printed to stderr after them
-    for name, means in report.by_setting(ranked):
-        values = ', '.join(f'{cell(value)} = {mean:.4f} (n={count})' for value, mean, count in means)
-        click.echo(texts.printable(f'By {name}: {values}'))
+    for setting in report.by_setting(ranked):
+        values = ', '.join(f'{cell(each.value)} = {each.dev:.4f} (n={each.count})' for each in setting.values)
+        click.echo(texts.printable(f'By {setting.name}: {values}'))
 
     click.echo(texts.one_line(f'Best: {best}' if best else 'No candidate has a finite dev score.'))
 
 def check_result(result: dict, loaded: str) -> None:
     '''What tmt check found, one line per fact. `loaded` says which files the code came from.'''
     stack = f'{', '.join(result['pattern'])} x{len(result['stack']) // len(result['pattern'])}'
-    print(texts.printable(f'stack: {stack}, loss: {result['loss']}    from {loaded}'))
+    click.echo(texts.printable(f'stack: {stack}, loss: {result['loss']}    from {loaded}'))
 
     if params := result.get('params'):
         parts = ', '.join(f'{name} {params[name]:,}' for name in ('encoder', 'blocks', 'decoder'))
-        print(f'params  {params['total']:,}  ({parts})')
+        click.echo(f'params  {params['total']:,}  ({parts})')
 
     if 'updates_per_sec' in result:
         memory = result['peak_memory'] / 2 ** 20
-        print(f'speed   about {result['updates_per_sec']:.0f} updates/s, peak memory {memory:.1f} MiB')
+        click.echo(f'speed   about {result['updates_per_sec']:.0f} updates/s, peak memory {memory:.1f} MiB')
 
     for status, text in result['findings']:
-        print(texts.printable(f'{status.upper() if status == 'fail' else status:5} {text}'))
+        click.echo(texts.printable(f'{status.upper() if status == 'fail' else status:5} {text}'))
 
     if similarity := result.get('traces'):
         low = {name: value for name, value in similarity.items() if value < 0.995}
         parts = [f'{name} {value:.2f}' for name, value in sorted(low.items(), key = lambda item: item[1])]
         if len(low) < len(similarity): parts.append(f'{'others' if low else 'all'} 1.00')
 
-        print(f'info  trace vs full BPTT (cosine): {', '.join(parts)}')
+        click.echo(f'info  trace vs full BPTT (cosine): {', '.join(parts)}')
 
-def sweep_plan(plan, steps: int) -> None:
+def sweep_plan(plan: sweep.SweepPlan) -> None:
     '''The candidates a sweep would train, and whether each passed its preflight.'''
-    def outcome(index: int, error: str | None, warning: str | None) -> str:
-        if index in plan.done: return 'done'
-        if error: return f'FAIL: {error}'
-        return f'WARN: {warning}' if warning else 'ok'
+    def outcome(candidate: sweep.SweepCandidate) -> str:
+        if candidate.index in plan.done: return 'done'
+        if candidate.error: return f'FAIL: {candidate.error}'
+        return f'WARN: {candidate.warning}' if candidate.warning else 'ok'
 
     rows = [
-        [str(candidate.index), label, str(candidate.seed), '-' if count is None else f'{count:,}', outcome(candidate.index, error, warning)]
-        for candidate, label, count, error, warning in zip(plan.candidates, plan.labels, plan.params, plan.errors, plan.warnings)
+        [str(each.index), each.label, str(each.seed), '-' if each.params is None else f'{each.params:,}', outcome(each)]
+        for each in plan.candidates
     ]
     table(['#', 'settings', 'seed', 'params', 'preflight'], [[texts.one_line(value) for value in row] for row in rows])
 
-    if plan.failed: print(f'{len(plan.failed)} of {len(plan.candidates)} candidates failed. Nothing was trained.')
+    if plan.failed: click.echo(f'{len(plan.failed)} of {len(plan.candidates)} candidates failed. Nothing was trained.')
     else:
-        total = (len(plan.candidates) - len(plan.done)) * steps
-        print(f'{texts.counted(len(plan.candidates), 'candidate')} passed, {total} training steps to run. Nothing was trained.')
+        passed = texts.counted(len(plan.candidates), 'candidate')
+        click.echo(f'{passed} passed, {plan.steps_to_train} training steps to run. Nothing was trained.')

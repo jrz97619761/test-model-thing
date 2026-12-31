@@ -302,6 +302,11 @@ def path_writable(p: Any) -> None:
     folder = Path(p).resolve().parent  # a symlinked output is written where it points
     require(os.access(folder, os.W_OK), lambda: texts.VAL_PATH_UNWRITABLE(folder))
 
+def not_checkpoint(p: Any, belongs: str) -> None:
+    '''Refuses a checkpoint given where a JSON file belongs, before it is read as one.'''
+    path(p)
+    require(Path(p).suffix != '.safetensors', lambda: f'{texts.escape(p)} is a checkpoint, where {belongs} belongs')
+
 def path_output(out: Any, src: Any) -> None:
     path_writable(out)
     path(src)

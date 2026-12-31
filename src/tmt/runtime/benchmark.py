@@ -143,6 +143,10 @@ def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Se
 
     return targets
 
+def require_targets(model: model.Model, documents: list[bytes], message: str) -> None:
+    '''The model's tokenizer has to leave these documents something to score.'''
+    validation.require(bpb_targets(model, documents, [model.tokenizer.encode(document) for document in documents]), message)
+
 def bpb_score(
     model: model.Model, documents: Iterable[bytes], windows: tuple[int, ...] = (),
     callback: progress.Callback = progress.ignore

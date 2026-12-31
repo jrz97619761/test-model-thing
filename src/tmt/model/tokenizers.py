@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from tmt.util import validation
+from tmt.util import validation, files
 from tmt.util.base import types
 
 from typing import Any, Iterable, Sequence
@@ -84,6 +84,25 @@ class BPE(Tokenizer):
 def validate_merges(merges: Merges, source: types.FilePath) -> None:
     validation.iterable_nonempty(merges, f'merges in tokenizer file {str(source)}')
     BPE(merges)
+
+def load_merges(path: types.FilePath | None) -> Merges | None:
+    '''The merges of a BPE tokenizer file in the TMT format, None without one.'''
+    if path is None: return None
+    validation.not_checkpoint(path, 'a BPE tokenizer JSON')
+
+    loaded = files.read_json(path)
+    validation.instance(loaded, dict, f'BPE tokenizer {str(path)}')
+
+    merges = BPEConverter.tmt(loaded)
+    validate_merges(merges, path)
+    return merges
+
+def merges_hash(merges: Merges | None) -> str | None:
+    '''What a record names a tokenizer by, None for bytes.'''
+    import hashlib
+    import json
+
+    return None if merges is None else hashlib.sha256(json.dumps(merges).encode()).hexdigest()
 
 class BPEConverter:
     @staticmethod

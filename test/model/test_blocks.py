@@ -6,6 +6,7 @@ import mlx.nn as nn
 import mlx.utils as util
 
 import helpers.util as helpers
+from helpers.blocks import NarrowOutput
 
 from tmt.model.blocks import BLOCKS, Block, TMT0Block, FieldNames, FwdOutput, BwdInput, GradTree, BwdOutput, EncoderGrad
 from tmt.model.losses import LOSSES, Loss, CEOnlyLoss
@@ -143,18 +144,18 @@ def test_block_training(
 
     # train, which requires finite outputs, losses and gradients
 
-    unused = check.train(model, [65, 66, 67, 68])
+    with check.captured_gradients(model) as steps: check.train(model, [65, 66, 67, 68])
 
     assert model.optimizer.opt.state['step'].item() == 3
     assert model.optimizer.compiled is not None
-    names = [name for name, _ in util.tree_flatten(model.trainable_parameters())]
 
     if block == 'noweights': groups = ['encoder', 'decoder']
     else: groups = ['encoder', 'decoder', 'blocks']
 
+    # the last step has states and traces behind it, so every group has to learn from it
     for group in groups:
         assert any(
-            name not in unused for name in names if name.startswith(f'{group}.')
+            mx.any(value != 0).item() for name, value in steps[-1].items() if name.startswith(f'{group}.')
         ), f'{group} gradients are all zero for {block}'
 
     final: dict[str, Any] = model_snapshot(model)
@@ -455,15 +456,11 @@ def test_block_invalid_bwd(
 def test_block_errors_name_the_block(
     monkeypatch: pytest.MonkeyPatch, block_init: BlockInit
 ):
-    class Narrow(Block):
-        def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput:
-            return FwdOutput(inputs['x'][:2], {}, {})
-
     class Mismatched(Block):
         def __call__(self, inputs: Fields, probe: mx.array) -> FwdOutput:
             return FwdOutput(inputs['x'] + mx.zeros((3, )), {}, {})
 
-    monkeypatch.setitem(BLOCKS, 'narrow', Entry(Narrow, ''))
+    monkeypatch.setitem(BLOCKS, 'narrow', Entry(NarrowOutput, ''))
     monkeypatch.setitem(BLOCKS, 'mismatched', Entry(Mismatched, ''))
 
     with pytest.raises(TMTError, match = "Block 'narrow' \\(layer 1\\): "):

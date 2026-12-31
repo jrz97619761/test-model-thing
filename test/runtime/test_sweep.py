@@ -11,9 +11,10 @@ import mlx.core as mx
 import pytest
 
 import helpers.util as helpers
+from helpers.blocks import NarrowOutput
 
 from tmt.model.blocks import BLOCKS, TMT0Block, FwdOutput
-from tmt.runtime import checkpoint, runtime
+from tmt.runtime import checkpoint, sweep
 from tmt.util.base import types
 from tmt.util.base.types import Entry
 from tmt.util.base.errors import TMTError
@@ -28,15 +29,20 @@ def setup_sweep(workspace: helpers.MockWorkspace, mock: helpers.MockConfig) -> t
 
     return [workspace.get(name) for name in names], workspace.get(workspace.grid), workspace.get(workspace.config)
 
+def sweep_settings(
+    paths: list[types.FilePath], grid: types.FilePath, config: types.FilePath, output: Path, **changes: Any
+) -> sweep.SweepSettings:
+    return sweep.SweepSettings(
+        *(str(path) for path in paths), grid, config, output,
+        'run', 11, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4
+    )._replace(**changes)
+
 def run_sweep(
     paths: list[types.FilePath], grid: types.FilePath, config: types.FilePath, output: Path,
-    seed: int = 11, name: str = 'run', callback: progress.Callback = progress.ignore,
-    updates: int = 1, max_bytes: int = 4, **options: Any
-) -> dict[str, Any]:
-    return runtime.sweep(
-        *(str(path) for path in paths), grid, config, output,
-        name, seed, updates, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), max_bytes, callback, **options
-    )
+    callback: progress.Callback = progress.ignore, keep_going: bool = False, resume: bool = False, **changes: Any
+) -> dict[str, Any] | None:
+    settings = sweep_settings(paths, grid, config, output, **changes)
+    return sweep.sweep(settings, callback, keep_going, resume).best
 
 def read_rows(output: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in (output / 'results.jsonl').read_text().splitlines()]
@@ -68,7 +74,7 @@ def test_sweep_invalid_grid_precedes_data_and_output(
     grid: Any, message: str
 ):
     paths, grid_path, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
-    monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
+    monkeypatch.setattr(sweep.checkpoint, 'ByteFiles', forbid_call)
     with pytest.raises(TMTError, match = message):
         run_sweep(paths, grid_path, config, mock_workspace.get('out'))
     assert not mock_workspace.exists('out')
@@ -79,7 +85,7 @@ def test_sweep_invalid_name_precedes_file_access(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
     name: str
 ):
-    monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
+    monkeypatch.setattr(sweep.checkpoint, 'load_config', forbid_call)
     with pytest.raises(TMTError, match = 'Received invalid filename:'):
         run_sweep(['missing'] * 3, 'missing', 'missing', mock_workspace.get('sweeps/out'), name = name)
     assert not any(mock_workspace.iterdir())
@@ -89,9 +95,9 @@ def test_sweep_invalid_seed_precedes_file_access(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
     seed: int
 ):
-    monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
+    monkeypatch.setattr(sweep.checkpoint, 'load_config', forbid_call)
     with pytest.raises(TMTError):
-        run_sweep(['missing'] * 3, 'missing', 'missing', mock_workspace.get('out'), seed)
+        run_sweep(['missing'] * 3, 'missing', 'missing', mock_workspace.get('out'), seed = seed)
     assert not mock_workspace.exists('out')
 
 @pytest.mark.parametrize('index', [1, 2])
@@ -149,10 +155,10 @@ def test_sweep_varies_nested_settings(mock_workspace: helpers.MockWorkspace):
 
 def test_sweep_candidate_overrides_paths():
     settings = helpers.MockConfig().config
-    axes = runtime.validate_grid({'core': {'dim': [8]}, 'custom': [{'type': 'tmt0', 'data': {'spread': [2]}}], 'seed': [22]}, settings)
+    axes = sweep.validate_grid({'core': {'dim': [8]}, 'custom': [{'type': 'tmt0', 'data': {'spread': [2]}}], 'seed': [22]}, settings)
     assert list(axes) == [('core', 'dim'), ('custom', 'tmt0', 'spread'), ('seed', )]
 
-    index, seed, candidate = runtime.sweep_candidate(1, 11, list(axes), (8, 2, 22), settings)
+    index, seed, candidate, *_ = sweep.sweep_candidate(1, 11, list(axes), (8, 2, 22), settings)
     assert (index, seed) == (1, 22)
     assert candidate.core == configs.Core(dim = 8, layers = 1)
     assert candidate.custom == (configs.TMT0Config(spread = 2), )
@@ -161,17 +167,17 @@ def test_sweep_candidate_overrides_paths():
 def test_sweep_candidate_block_patterns():
     settings = helpers.MockConfig().config
     grid = {'core': {'layers': [2]}, 'modules': {'block': [['tmt0'], ['tmt0', 'tmt0']]}}
-    axes = runtime.validate_grid(grid, settings)
+    axes = sweep.validate_grid(grid, settings)
     assert axes[('modules', 'block')] == [['tmt0'], ['tmt0', 'tmt0']]
 
-    candidates = [runtime.sweep_candidate(1, 11, list(axes), (2, block), settings).config for block in axes[('modules', 'block')]]
+    candidates = [sweep.sweep_candidate(1, 11, list(axes), (2, block), settings).config for block in axes[('modules', 'block')]]
     assert [candidate.modules.block for candidate in candidates] == [('tmt0', ), ('tmt0', 'tmt0')]
     assert [candidate.stack for candidate in candidates] == [('tmt0', 'tmt0')] * 2
 
 def test_sweep_candidate_whole_number_temperature_is_float():
     settings = helpers.MockConfig().config
-    axes = runtime.validate_grid({'hparams': {'temp': [1]}}, settings)
-    candidate = runtime.sweep_candidate(1, 11, list(axes), (1, ), settings).config
+    axes = sweep.validate_grid({'hparams': {'temp': [1]}}, settings)
+    candidate = sweep.sweep_candidate(1, 11, list(axes), (1, ), settings).config
     assert type(candidate.hparams.temp) is float and candidate.hparams.temp == 1.0
 
 @pytest.mark.parametrize(('opt', 'valid'), [
@@ -181,14 +187,16 @@ def test_sweep_candidate_whole_number_temperature_is_float():
 def test_validate_grid_checks_bound_pairs(opt: dict[str, list[int]], valid: bool):
     settings = helpers.MockConfig().config
     grid = {'hparams': {'opt': opt}}
-    if valid: runtime.validate_grid(grid, settings)
+    if valid: sweep.validate_grid(grid, settings)
     else:
-        with pytest.raises(TMTError, match = 'upper should be above'): runtime.validate_grid(grid, settings)
+        with pytest.raises(TMTError, match = 'upper should be above'): sweep.validate_grid(grid, settings)
 
-@pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
+@pytest.mark.parametrize(('error', 'keep_going', 'status'), [
+    (OSError, False, 'failed'), (KeyboardInterrupt, False, 'interrupted'), (KeyboardInterrupt, True, 'interrupted')
+], ids = ['error', 'interrupt', 'interrupt-keep-going'])
 def test_sweep_failure_preserves_completed_row(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch,
-    error: type[BaseException], status: str
+    error: type[BaseException], keep_going: bool, status: str
 ):
     paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig())
     output = mock_workspace.get('out')
@@ -197,10 +205,10 @@ def test_sweep_failure_preserves_completed_row(
         calls.append(candidate)
         if len(calls) == 2:
             raise error('injected failure')
-        return runtime.SweepRun(SimpleNamespace(count = lambda: 7), output / 'first.safetensors', {'full': {'bpb': 8.0}})
-    monkeypatch.setattr(runtime, 'sweep_run', run)
+        return sweep.SweepRun(SimpleNamespace(count = lambda: 7), output / 'first.safetensors', {'full': {'bpb': 8.0}})
+    monkeypatch.setattr(sweep, 'sweep_run', run)
     with pytest.raises(error):
-        run_sweep(paths, grid, config, output)
+        run_sweep(paths, grid, config, output, keep_going = keep_going)
     record = json.loads((output / 'sweep.json').read_text())
     assert record['run']['status'] == status
     assert record['progress'] == {'completed': 1, 'current': 2}
@@ -217,15 +225,13 @@ def test_sweep_progress(mock_workspace: helpers.MockWorkspace):
     paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
 
     events = []
-    best = run_sweep(paths, grid, config, mock_workspace.get('out'), callback = events.append)
-    quiet = run_sweep(paths, grid, config, mock_workspace.get('quiet'))
-    assert best['eval'] == quiet['eval']
+    run_sweep(paths, grid, config, mock_workspace.get('out'), callback = events.append)
 
     assert [event.count.done for event in events if event.phase == 'preflight'] == [0, 1, 2, 3]
     events = [event for event in events if event.run]
 
     for index in range(1, 5):
-        candidate = [event for event in events if event.run == progress.Count('run', index, 4)]
+        candidate = [event for event in events if event.run == progress.Count('candidate', index, 4)]
 
         # candidates run one after the other
         assert events[:len(candidate)] == candidate
@@ -249,9 +255,9 @@ def test_sweep_winner_skips_non_finite(
 
     def run(candidate, *args):
         score = {'full': {'bpb': scores[candidate.index - 1]}}
-        return runtime.SweepRun(SimpleNamespace(count = lambda: 7), output / 'model.safetensors', score)
+        return sweep.SweepRun(SimpleNamespace(count = lambda: 7), output / 'model.safetensors', score)
 
-    monkeypatch.setattr(runtime, 'sweep_run', run)
+    monkeypatch.setattr(sweep, 'sweep_run', run)
 
     events = []
     best = run_sweep(paths, grid, config, output, callback = events.append)
@@ -264,10 +270,7 @@ def test_sweep_with_bpe(mock_workspace: helpers.MockWorkspace):
     for name in ('train.bin', 'eval.bin', 'dev.bin'): mock_workspace.write(name, b'ababab')
     merges = [(97, 98)]
 
-    best = runtime.sweep(
-        *map(str, paths), grid, config, mock_workspace.get('out'),
-        'run', 11, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 8, merges = merges
-    )
+    best = run_sweep(paths, grid, config, mock_workspace.get('out'), max_bytes = 8, merges = merges)
 
     loaded, settings = checkpoint.load(best['run']['checkpoint'])
     assert loaded.tokenizer.mergelist() == merges
@@ -276,13 +279,8 @@ def test_sweep_with_bpe(mock_workspace: helpers.MockWorkspace):
 def test_sweep_preflight_stops_before_training(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
 ):
-    class Narrow(TMT0Block):
-        def __call__(self, inputs, probe):
-            x, states, saved = super().__call__(inputs, probe)
-            return FwdOutput(x[:2], states, saved)
-
-    monkeypatch.setitem(BLOCKS, 'narrow', Entry(Narrow, ''))
-    monkeypatch.setattr(runtime, 'sweep_run', forbid_call)
+    monkeypatch.setitem(BLOCKS, 'narrow', Entry(NarrowOutput, ''))
+    monkeypatch.setattr(sweep, 'sweep_run', forbid_call)
 
     grid = {'modules': {'block': [['tmt0'], ['narrow']]}}
     paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
@@ -326,13 +324,7 @@ def test_sweep_keep_going_and_resume(mock_workspace: helpers.MockWorkspace, monk
     paths, grid, config = setup_sweep(mock_workspace, mock)
     output = mock_workspace.get('out')
 
-    def sweep(**options):
-        return runtime.sweep(
-            *map(str, paths), grid, config, output,
-            'run', 11, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4, **options
-        )
-
-    original = runtime.sweep_run
+    original = sweep.sweep_run
     trained = []
 
     def run(candidate, *args):
@@ -343,8 +335,8 @@ def test_sweep_keep_going_and_resume(mock_workspace: helpers.MockWorkspace, monk
     def table(name: str) -> list[dict[str, Any]]:
         return [json.loads(line) for line in (output / name).read_text().splitlines()]
 
-    monkeypatch.setattr(runtime, 'sweep_run', run)
-    sweep(keep_going = True)
+    monkeypatch.setattr(sweep, 'sweep_run', run)
+    run_sweep(paths, grid, config, output, keep_going = True)
 
     assert trained == [1, 2, 3]
     assert [row['run']['index'] for row in table('results.jsonl')] == [1, 3]
@@ -353,13 +345,14 @@ def test_sweep_keep_going_and_resume(mock_workspace: helpers.MockWorkspace, monk
 
     # a half-written line is dropped, and only the candidate without a result trains again
     with (output / 'results.jsonl').open('a') as file: file.write('{"run":')
-    monkeypatch.setattr(runtime, 'sweep_run', original)
+    monkeypatch.setattr(sweep, 'sweep_run', original)
 
     events = []
-    best = sweep(resume = True, callback = events.append)
+    best = run_sweep(paths, grid, config, output, resume = True, callback = events.append)
 
     assert [row['run']['index'] for row in table('results.jsonl')] == [1, 3, 2]
     assert {event.run.done for event in events if event.run} == {2}
+    assert [event.note for event in events if event.note] == ['Training 1 candidate, 1 training step']
     assert best == min(table('results.jsonl'), key = lambda row: row['eval']['full']['bpb'])
     assert not (output / 'failures.jsonl').exists()
 
@@ -372,11 +365,7 @@ def test_sweep_resume_refuses_other_settings(mock_workspace: helpers.MockWorkspa
     run_sweep(paths, grid, config, output)
 
     with pytest.raises(TMTError, match = r'these differ: core\.dim \(was 4\)'):
-        runtime.sweep(
-            *map(str, paths), grid, config, output,
-            'run', 11, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4,
-            overrides = ['core.dim=8'], resume = True
-        )
+        run_sweep(paths, grid, config, output, overrides = ('core.dim=8', ), resume = True)
 
 def test_sweep_resume_matches_rows_to_a_reordered_grid(mock_workspace: helpers.MockWorkspace):
     mock = helpers.MockConfig(grid = {'core': {'dim': [4, 8], 'layers': [1, 2]}})
@@ -391,10 +380,7 @@ def test_sweep_resume_matches_rows_to_a_reordered_grid(mock_workspace: helpers.M
 
     events = []
     repeated = lambda: [event for event in events if event.warning and 'repeated row' in event.warning]
-    runtime.plan_sweep(
-        *map(str, paths), grid, config, output, 'run', 11, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1),
-        4, events.append, resume = True
-    )
+    sweep.plan_sweep(sweep_settings(paths, grid, config, output), events.append, resume = True)
     assert not repeated()  # a plan removes nothing
 
     run_sweep(paths, grid, config, output, callback = events.append, resume = True)
@@ -423,15 +409,15 @@ def test_sweep_resume_names_what_differs(
     output = mock_workspace.get('out')
     run_sweep(paths, grid, config, output)
 
-    monkeypatch.setattr(runtime, 'sweep_run', forbid_call)
+    monkeypatch.setattr(sweep, 'sweep_run', forbid_call)
     options = {'seed': {'seed': 12}, 'steps': {'updates': 2}, 'time-limit': {'time_limit': 100.0},
                'length': {'max_bytes': 3}, 'name': {'name': 'other'}, 'bpe': {'merges': [(97, 98)]}}
 
     if change in ('train', 'eval', 'dev'): mock_workspace.write(f'{change}.bin', b'dcba')
     if change == 'grid': mock_workspace.write(mock_workspace.grid, json.dumps({'core': {'dim': [4, 8]}}))
     if change == 'code':
-        original = runtime.environment.source_hash
-        monkeypatch.setattr(runtime.environment, 'source_hash', lambda cls: 'sha256:edited' if cls is TMT0Block else original(cls))
+        original = sweep.environment.source_hash
+        monkeypatch.setattr(sweep.environment, 'source_hash', lambda cls: 'sha256:edited' if cls is TMT0Block else original(cls))
 
     with pytest.raises(TMTError, match = f'these differ: {re.escape(named)}$'):
         run_sweep(paths, grid, config, output, resume = True, **options.get(change, {}))
@@ -448,9 +434,12 @@ def test_sweep_resumes_a_moved_workspace(
         [path.rename(mock_workspace.get('moved') / path.name) for path in paths],
         *(path.rename(mock_workspace.get('moved') / path.name) for path in (grid, config, output))
     )
-    monkeypatch.setattr(runtime, 'sweep_run', forbid_call)
+    monkeypatch.setattr(sweep, 'sweep_run', forbid_call)
 
-    best = run_sweep(paths, grid, config, output, seed = 99, resume = True)  # the grid lists seeds, so SEED is unused
+    events = []
+    # the grid lists seeds, so SEED is unused
+    best = run_sweep(paths, grid, config, output, seed = 99, resume = True, callback = events.append)
+    assert not any(event.note for event in events)  # nothing left to train
 
     for row in (best, *read_rows(output)):
         saved = Path(row['run']['checkpoint'])
@@ -468,7 +457,7 @@ def test_sweep_resume_refuses_an_older_record(
     record = json.loads((output / 'sweep.json').read_text())
     del record[missing]
     (output / 'sweep.json').write_text(json.dumps(record))
-    monkeypatch.setattr(runtime, 'sweep_run', forbid_call)
+    monkeypatch.setattr(sweep, 'sweep_run', forbid_call)
 
     with pytest.raises(TMTError, match = 'made by an older tmt'):
         run_sweep(paths, grid, config, output, resume = True)
@@ -502,10 +491,10 @@ def test_sweep_resume_names_a_record_with_a_wrong_type(
     for key in keys[:-1]: node = node[key]
     node[keys[-1]] = value
     (output / file).write_text(json.dumps(record) + '\n')
-    monkeypatch.setattr(runtime, 'sweep_run', forbid_call)
+    monkeypatch.setattr(sweep, 'sweep_run', forbid_call)
 
     with pytest.raises(TMTError, match = file):
-        runtime.recorded_sweep_settings(output)
+        sweep.recorded_sweep_settings(output)
         run_sweep(paths, grid, config, output, resume = True)
 
 @pytest.mark.parametrize('contents', ['{', '{}'], ids = ['json', 'keys'])

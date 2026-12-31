@@ -2,12 +2,16 @@ from __future__ import annotations
 import tmt.cli.setup as setup
 import rich_click as click
 
-from tmt.util import validation, files, configs, progress, interrupts
+from tmt.util import validation, files, configs, progress, interrupts, environment
 from tmt.util.base import texts
 
 from tmt.model import tokenizers
 
+from tmt.runtime import records, report  # neither loads mlx
+
 from pathlib import Path
+
+import sys
 
 # commands
 
@@ -89,7 +93,7 @@ def train():
 @setup.opt_sample()
 @setup.opt_length()
 @setup.opt_steps()
-@setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path')
+@setup.opt_bpe()
 @click.option('--run', type = str, help = 'Custom run folder name')
 @click.option('--name', type = str, default = 'model', help = 'Model checkpoint name')
 @setup.opt_set()
@@ -112,26 +116,22 @@ def train_start(
     setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data)
 
-    training = None
-    with setup.on_interrupt(lambda: setup.saved_note(training)), setup.Status('Loading model config') as status:
-        loaded_config = checkpoint_tmt.load_config(config, overrides)
-        merges = setup.load_bpe(bpe)
+    checkpoint_path = Path('runs') / (run or files.stamp('file')) / (name + '.safetensors')
 
-        file = run or files.stamp('file')
-        checkpoint_path = Path('runs') / file / (name + '.safetensors')
+    def make(status: setup.Status) -> runtime.TrainingRun:
+        loaded_config = checkpoint_tmt.load_config(config, overrides)
+        merges = tokenizers.load_merges(bpe)
 
         validation.path_notexists(checkpoint_path)
 
         status.title = 'Training model'
-        training = runtime.TrainingRun(
+        return runtime.TrainingRun(
             checkpoint_path, data, eval_data, loaded_config, merges,
             seed, steps, intervals, sample,
             resume = False, max_bytes = length, callback = status.report, keep_best = keep_best, time_limit = time_limit
         )
-        training.run()
 
-    setup.done(setup.trained_message(training, steps, time_limit), checkpoint_path, status)
-    setup.report_trained(training, keep_best)
+    setup.run_training('Loading model config', make, checkpoint_path, steps, time_limit, keep_best)
 
 # what a resume takes from the checkpoint's last run
 RESUMED = ('data', 'eval_data', 'intervals', 'sample', 'length', 'keep_best')
@@ -167,7 +167,7 @@ def train_resume(
         import tmt.runtime.runtime as runtime
 
     def recorded() -> dict:
-        setup.report_settings_source(checkpoint, runtime.settings_source(checkpoint))
+        setup.report_settings_source(checkpoint, records.settings_source(checkpoint))
         return runtime.recorded_settings(checkpoint)
 
     settings = setup.fill_recorded(ctx, RESUMED, recorded, 'From the last run\'s manifest')
@@ -176,17 +176,14 @@ def train_resume(
     setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data)
 
-    training = None
-    with setup.on_interrupt(lambda: setup.saved_note(training)), setup.Status('Training model') as status:
-        training = runtime.TrainingRun(
+    def make(status: setup.Status) -> runtime.TrainingRun:
+        return runtime.TrainingRun(
             checkpoint, data, eval_data, None, None,
             seed, steps, intervals, sample,
             resume = True, max_bytes = length, callback = status.report, keep_best = keep_best, time_limit = time_limit
         )
-        training.run()
 
-    setup.done(setup.trained_message(training, steps, time_limit), checkpoint, status)
-    setup.report_trained(training, keep_best)
+    setup.run_training('Training model', make, checkpoint, steps, time_limit, keep_best)
 
 @train.command('inspect')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -227,10 +224,10 @@ def train_list(module: str):
 @click.command('check')
 @setup.arg_path(folder = False, exists = True)('config', help = 'Model config path')
 @setup.opt_set()
-@setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path')
+@setup.opt_bpe()
 @click.option('--steps', type = int, default = 256, help = 'Training steps to time')
 @click.option('--traces', is_flag = True, help = 'Compare trace gradients with full backpropagation through time')
-@click.option('--format', 'layout', type = click.Choice(['text', 'json']), default = 'text', help = 'Output format')
+@setup.opt_format('text', 'json')
 @click.pass_context
 def check_config(
     ctx: click.Context, config: Path, overrides: tuple[str, ...], bpe: Path | None,
@@ -247,21 +244,21 @@ def check_config(
     with interrupts.held():
         import tmt.runtime.check as check
         import tmt.runtime.checkpoint as checkpoint_tmt
-        import tmt.cli.report as view
+        import tmt.cli.view as view
 
     validation.positive(steps, '--steps')
 
     with setup.Status('Checking model') as status:
         status.report(progress.Progress('loading'))
         result = check.check(
-            checkpoint_tmt.load_config(config, overrides), setup.load_bpe(bpe),
+            checkpoint_tmt.load_config(config, overrides), tokenizers.load_merges(bpe),
             steps, traces, callback = status.report
         )
 
     if layout == 'json':
         click.echo(json.dumps(files.nullify({**result, 'findings': [finding._asdict() for finding in result['findings']]}), indent = 4))
     else:
-        loaded = ', '.join(dict.fromkeys(result.get('sources', {}).values())) or 'unknown'
+        loaded = ', '.join(dict.fromkeys(result.get('files', {}).values())) or 'unknown'
         view.check_result(result, loaded)
 
     if any(finding.status == 'fail' for finding in result['findings']): ctx.exit(1)
@@ -353,7 +350,8 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
 @click.option('--epochs', type = int, default = 1, help = 'CoLA classifier epochs')
 @click.option('--split', type = float, default = 0.5, help = 'CoLA train fraction')
 def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: int, split: float):
-    '''Benchmark a checkpoint using bit-per-byte metrics and CoLA (corpus of linguistic acceptability).'''
+    '''Benchmark a checkpoint using bit-per-byte metrics on built-in sentences, and CoLA (corpus of linguistic
+    acceptability).'''
 
     with interrupts.held():
         import tmt.runtime.benchmark as benchmark
@@ -372,7 +370,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
         files.write_json(output, {**result, 'source': source})
 
     setup.done('Benchmarking complete', output, status)
-    setup.report_bpb(result['bpb'])
+    setup.report_bpb(result['bpb'], 'Built-in sentence bpb')
     setup.report_cola(result['cola'])
 
 @click.command()
@@ -380,8 +378,8 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
     'paths', nargs = -1, type = click.Path(path_type = Path, exists = True),
     help = 'Run folders, sweep folders or checkpoints (defaults to everything under cwd)'
 )
-@click.option('--sort', type = click.Choice(['run', 'step', 'params', 'bpb', 'best', 'dev', 'speed']), default = 'run', help = 'Row order')
-@click.option('--format', 'layout', type = click.Choice(['table', 'json', 'markdown']), default = 'table', help = 'Output format')
+@click.option('--sort', type = click.Choice(list(report.SORTS)), default = 'run', help = 'Row order')
+@setup.opt_format('table', 'json', 'markdown')
 @click.option(
     '--baseline', type = click.Path(path_type = Path, exists = True),
     help = 'Run folder or checkpoint to show score differences against'
@@ -407,15 +405,13 @@ def runs(
     which run kept it. A table too wide for the terminal is split into several, and --format json says which
     scores compare.
 
-    --by-seed merges runs with the same settings, tokenizer, eval data and training history, meaning
-    the data file contents, block and loss code and step count of each part, across resumes. A part that
-    ran to the end of a --time-limit counts as the steps and limit asked for. Repeats of one seed are
-    averaged first and count as one.
+    --by-seed merges runs with the same settings, tokenizer, status, eval and dev data and training history,
+    meaning the data file contents, block and loss code and step count of each part. Each resume is a part of
+    its own, since it starts the data again. A part that ran to the end of a --time-limit counts as the steps
+    and limit asked for. Repeats of one seed are averaged first and count as one.
     '''
 
-    with interrupts.held():
-        import tmt.runtime.report as report
-        import tmt.cli.report as view
+    import tmt.cli.view as view
 
     paths = paths or (Path('.'), )
     base = None
@@ -460,8 +456,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
     setup.check_generate(prompt, seed, length, temp)
 
     to_stdout = str(output) == '-'
-    # the manifest is only read when there is a file that could be lost
-    if not to_stdout: setup.check_output(output, checkpoint, runtime.recorded_data(checkpoint) if output.exists() else ())
+    if not to_stdout: setup.check_output(output, checkpoint)
 
     with setup.Status('Generating output') as status:
         status.report(progress.Progress('loading'))
@@ -489,7 +484,7 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 @setup.opt_steps()
 @click.option('--name', type = str, default = 'model', help = 'Base model checkpoint name')
 @setup.opt_set()
-@setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path, used by every candidate')
+@setup.opt_bpe(help = 'BPE tokenizer path, used by every candidate')
 @click.option('--dry-run', is_flag = True, help = 'List and check the candidates without training them')
 @click.option('--keep-going', is_flag = True, help = 'Continue past a failed candidate')
 @click.option('--resume', is_flag = True, help = 'Finish the sweep in OUTPUT, training the candidates it has no result for')
@@ -519,49 +514,40 @@ def sweep(
     '''
 
     with interrupts.held():
-        import tmt.runtime.runtime as runtime
-        import tmt.runtime.report as report
-        import tmt.cli.report as view
+        import tmt.runtime.sweep as sweeping  # the command itself is called sweep
+        import tmt.cli.view as view
 
     if resume:
-        settings = setup.fill_recorded(
-            ctx, ('intervals', 'sample'), lambda: runtime.recorded_sweep_settings(output), 'From the sweep\'s record'
+        recorded = setup.fill_recorded(
+            ctx, ('intervals', 'sample'), lambda: sweeping.recorded_sweep_settings(output), 'From the sweep\'s record'
         )
-        intervals, sample = settings['intervals'], settings['sample']
+        intervals, sample = recorded['intervals'], recorded['sample']
 
     setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data, dev = dev_data)
 
+    def asked() -> sweeping.SweepSettings:
+        return sweeping.SweepSettings(
+            data, eval_data, dev_data, grid, config, output,
+            name, seed, steps, intervals, sample, length,
+            overrides, tokenizers.load_merges(bpe), time_limit
+        )
+
     if dry_run:
         with setup.Status('Checking grid') as status:
-            plan = runtime.plan_sweep(
-                data, eval_data, dev_data,
-                grid, config, output,
-                name, seed, steps,
-                intervals, sample, length, callback = status.report,
-                overrides = overrides, merges = setup.load_bpe(bpe), resume = resume, time_limit = time_limit
-            )
+            plan = sweeping.plan_sweep(asked(), status.report, resume)
 
-        view.sweep_plan(plan, steps)
+        view.sweep_plan(plan)
         if plan.failed: ctx.exit(1)
         return
 
     with setup.on_interrupt(lambda: setup.resume_note(output)), setup.Status('Sweeping through grid') as status:
-        best = runtime.sweep(
-            data, eval_data, dev_data,
-            grid, config, output,
-            name, seed, steps,
-            intervals, sample, length, callback = status.report,
-            overrides = overrides, merges = setup.load_bpe(bpe), keep_going = keep_going, resume = resume,
-            time_limit = time_limit
-        )
+        outcome = sweeping.sweep(asked(), status.report, keep_going, resume)
 
-    failures = files.read_jsonl(output / 'failures.jsonl')
-    setup.done('Sweep finished' if failures else 'Sweep complete', output, status)
+    setup.done('Sweep finished' if outcome.failures else 'Sweep complete', output, status)
+    view.sweep_summary(report.collect([output], setup.warning), outcome.best and outcome.best['run']['checkpoint'])
 
-    if output.is_dir(): view.sweep_summary(report.collect([output], setup.warning), best and best['run']['checkpoint'])
-
-    validation.require(not failures, f'Sweep finished with {len(failures)} failed candidate(s), retry them with --resume')
+    validation.require(not outcome.failures, f'Sweep finished with {outcome.failures} failed candidate(s), retry them with --resume')
 
 # registration
 
@@ -572,6 +558,7 @@ for cmd in (
 @setup.wrap
 def main():
     interrupts.raise_on_termination()
+    environment.command = ['tmt', *sys.argv[1:]]
 
     try: setup.tmt(standalone_mode = False)
     finally: setup.flush_stdout()

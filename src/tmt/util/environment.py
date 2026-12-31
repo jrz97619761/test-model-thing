@@ -2,25 +2,28 @@
 from __future__ import annotations
 
 import functools
-import hashlib
-import inspect
 import json
 import platform
 import shlex
-import subprocess
-import sys
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
-from urllib.request import url2pathname
+from typing import Any, NamedTuple
 
 from tmt.util.base import types
+
+# subprocess, urllib and hashlib are imported where they are used, so that --help does not pay for them
+
+# the command line to record. Only the tmt command sets it, since a library caller's own may hold anything
+command: list[str] | None = None
 
 # the installed code
 
 def git(url: str, *args: str) -> str | None:
     '''The output of a git command run in the folder at a file URL, or None if it failed.'''
+    import subprocess
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
+
     command = ['git', '-C', url2pathname(urlparse(url).path), *args]
 
     try: result = subprocess.run(command, stdout = subprocess.PIPE, stderr = subprocess.DEVNULL, text = True)
@@ -38,8 +41,12 @@ def checkout_commit(url: str) -> str | None:
     prefix, commit = output.split('\n')[:2]
     return None if prefix else commit
 
-def installed() -> tuple[str, str | None, str | None]:
-    '''tmt's version, the commit it came from, and the checkout it runs from when the install is editable.'''
+class Installed(NamedTuple):
+    version: str
+    commit: str | None
+    checkout: str | None    # the folder it runs from, when the install is editable
+
+def installed() -> Installed:
     from importlib.metadata import distribution
 
     dist = distribution('test-model-thing')
@@ -55,27 +62,27 @@ def installed() -> tuple[str, str | None, str | None]:
         commit = checkout_commit(source['url'])
         if commit: checkout = source['url']
 
-    return dist.version, commit, checkout
+    return Installed(dist.version, commit, checkout)
 
 def version() -> str:
-    number, commit, _ = installed()
-    return f'tmt {number}, commit {commit or "unknown"}'
+    found = installed()
+    return f'tmt {found.version}, commit {found.commit or "unknown"}'
 
 @functools.cache
 def code() -> dict[str, Any]:
     from importlib import metadata
     import mlx.core as mx
 
-    try: number, commit, checkout = installed()
-    except metadata.PackageNotFoundError: number = commit = checkout = None
+    try: found = installed()
+    except metadata.PackageNotFoundError: found = Installed(None, None, None)
 
     try: mlx = metadata.version('mlx')
     except metadata.PackageNotFoundError: mlx = None
 
-    changes = git(checkout, 'status', '--porcelain') if checkout else None
+    changes = git(found.checkout, 'status', '--porcelain') if found.checkout else None
 
     return {
-        'tmt': number, 'commit': commit, 'dirty': None if changes is None else bool(changes.strip()),
+        'tmt': found.version, 'commit': found.commit, 'dirty': None if changes is None else bool(changes.strip()),
         'python': platform.python_version(), 'mlx': mlx, 'device': str(mx.default_device())
     }
 
@@ -83,11 +90,15 @@ def code() -> dict[str, Any]:
 
 @functools.cache
 def source_hash(cls: type) -> str:
+    import hashlib
+    import inspect
+
     try: return f'sha256:{hashlib.sha256(inspect.getsource(cls).encode()).hexdigest()}'
     except (OSError, TypeError): return 'unknown'
 
 @functools.cache
 def file_hash(path: str, size: int, modified: int) -> str:
+    import hashlib
     with open(path, 'rb') as file: return hashlib.file_digest(file, 'sha256').hexdigest()
 
 def data_hashes(paths: Iterable[types.FilePath]) -> dict[str, dict[str, Any]]:
@@ -103,6 +114,7 @@ def data_hashes(paths: Iterable[types.FilePath]) -> dict[str, dict[str, Any]]:
 
 def data_identity(paths: list[str], hashes: dict[str, Any], max_bytes: int | None = None) -> str:
     '''One name for data and byte budget: a moved copy keeps it and a rewritten file changes it.'''
+    import hashlib
     described = json.dumps([[hashes[path]['sha256'] for path in paths], max_bytes])
     return f'sha256:{hashlib.sha256(described.encode()).hexdigest()}'
 
@@ -110,11 +122,9 @@ def data_identity(paths: list[str], hashes: dict[str, Any], max_bytes: int | Non
 
 def record(classes: dict[str, type], paths: Iterable[types.FilePath]) -> dict[str, Any]:
     '''The code, command line, blocks and data behind a result. `classes` are the blocks and loss it used.'''
-    program = Path(sys.argv[0]).name if sys.argv else ''
-
     return {
         **code(),
-        'command': shlex.join(['tmt' if program == '__main__.py' else program, *sys.argv[1:]]),
+        'command': None if command is None else shlex.join(command),
         'sources': {name: source_hash(cls) for name, cls in classes.items()},
         'data': data_hashes(paths)
     }

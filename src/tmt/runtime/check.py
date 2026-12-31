@@ -25,7 +25,7 @@ SEQUENCE = b'abcabd abcabd xyz abc'
 type Gradients = dict[str, mx.array]
 
 class Finding(NamedTuple):
-    status: Literal['ok', 'fail', 'info']
+    status: Literal['ok', 'fail']
     text: str
 
 def build(config: configs.Config, merges: tokenizers.Merges | None = None, seed: int = SEED) -> model.Model:
@@ -251,15 +251,13 @@ def preflight(
     Each held-out set also has to keep a target to score once the candidate's tokenizer has read it.'''
 
     m = build(config, merges, seed)
-    for documents in held:
-        encoded = [m.tokenizer.encode(document) for document in documents]
-        validation.require(benchmark.bpb_targets(m, documents, encoded), 'Held-out data has no next-token target after tokenization')
+    for documents in held: benchmark.require_targets(m, documents, 'Held-out data has no next-token target after tokenization')
 
     train(m, list(m.tokenizer.encode(SEQUENCE))[:3], warn)
 
     return m.count()
 
-def sources(config: configs.Config) -> dict[str, str]:
+def source_files(config: configs.Config) -> dict[str, str]:
     '''The file each block and the loss were loaded from, which exposes a stale install.'''
     files = {}
     for name, cls in model.classes(config).items():
@@ -305,7 +303,7 @@ def check(
     m = attempt('building the model', lambda: build(config, merges))
     if m is None: return result
 
-    result['sources'] = sources(m.config)
+    result['files'] = source_files(m.config)
 
     def size(part) -> int: return sum(value.size for _, value in util.tree_flatten(part.trainable_parameters()))
     result['params'] = {

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from tmt.runtime import runtime
+from tmt.runtime import records
 
 from tmt.util import validation, files, configs, environment
 from tmt.util.base import types, errors, texts
@@ -26,6 +26,10 @@ class Origin(NamedTuple):
     lineage: str            # the data, code and length of each stretch of training behind the checkpoint
     tokenizer: str | None   # a hash of the merges, or None for bytes
 
+class Sample(NamedTuple):
+    opt_step: int
+    path: Path
+
 @dataclasses.dataclass
 class Run:
     folder: Path    # the run's manifest folder
@@ -49,7 +53,7 @@ class Run:
     spread: dict[str, float] = dataclasses.field(default_factory = dict)  # the standard deviations over seeds, by column
 
     history: dict[str, list[float]] = dataclasses.field(default_factory = dict)  # by column, oldest first
-    sample: tuple[int, Path] | None = None  # the latest training sample, as its opt step and file
+    sample: Sample | None = None  # the latest training sample
 
     @property
     def checkpoint(self) -> Path: return self.folder.parent.parent / f'{self.folder.name}.safetensors'
@@ -87,7 +91,7 @@ def logged(folder: Path, name: str, opt_step: int) -> list[dict[str, Any]]:
     '''A log's rows up to opt_step. Later ones describe weights that were never saved.'''
     return [row for row in files.read_jsonl(folder / name) if whole(row.get('opt_step')) <= opt_step]
 
-def recorded_sample(folder: Path, row: dict[str, Any]) -> tuple[int, Path] | None:
+def recorded_sample(folder: Path, row: dict[str, Any]) -> Sample | None:
     validation.string(row.get('path'), 'samples.jsonl path')
     recorded = Path(row['path'])
 
@@ -95,7 +99,7 @@ def recorded_sample(folder: Path, row: dict[str, Any]) -> tuple[int, Path] | Non
     samples = folder.resolve() / 'samples'
     path = (samples / recorded.parent.name / recorded.name).resolve()
 
-    return (row['opt_step'], path) if path.is_relative_to(samples) and path.is_file() else None
+    return Sample(row['opt_step'], path) if path.is_relative_to(samples) and path.is_file() else None
 
 # loading
 
@@ -128,7 +132,7 @@ def find(paths: Iterable[types.FilePath]) -> list[Path]:
     for path in map(Path, paths):
         validation.path_exists(path)
 
-        folders = [runtime.manifest_dir(path)] if path.is_file() else sorted(manifest_folders(path))
+        folders = [records.manifest_dir(path)] if path.is_file() else sorted(manifest_folders(path))
 
         for folder in folders:
             if (folder / 'manifest.json').is_file(): found.setdefault(folder.resolve(), folder)
@@ -137,10 +141,10 @@ def find(paths: Iterable[types.FilePath]) -> list[Path]:
 
 def kept_best_note(path: Path) -> str | None:
     '''Where to look for a kept best, which is listed as no run of its own.'''
-    if not path.is_file() or (runtime.manifest_dir(path) / 'manifest.json').is_file(): return None
-    if (owner := runtime.kept_by(path)) is None: return None
+    if not path.is_file() or (records.manifest_dir(path) / 'manifest.json').is_file(): return None
+    if (owner := records.kept_by(path)) is None: return None
 
-    try: best = runtime.kept_record(owner)
+    try: best = records.kept_record(owner)
     except DAMAGE: best = None
 
     if best is None: return f'{path} has no record of its own, and {owner} has none that describes it'
@@ -151,21 +155,20 @@ def sweep_scores(sweep: Path, warn: Callable[[str], None]) -> dict[tuple[str, st
     if not (sweep / 'sweep.json').is_file(): return {}
 
     try:
-        record = files.read_json(sweep / 'sweep.json')
-        if 'environment' not in record: return {}  # no hashes, so the dev data is unknown
+        if (record := records.read_sweep(sweep)) is None: return {}  # no hashes, so the dev data is unknown
 
         dev = record['data']['dev']
         on = environment.data_identity(dev['files'], record['environment']['data'], dev['max_bytes'])
-        rows = files.read_jsonl(sweep / 'results.jsonl')
+        results = records.read_results(sweep)
 
     except DAMAGE:
         warn(f'The record of the sweep in {texts.one_line(str(sweep))} is damaged, its dev scores are left out')
         return {}
 
     scores = {}
-    damaged = 0
+    damaged = results.damaged
 
-    for row in rows:
+    for row in results.rows:
         try:
             checkpoint = Path(row['run']['checkpoint'])
             score = Score(number(row['eval']['full']['bpb']), on)
@@ -194,7 +197,7 @@ def kept_score(run: Run, manifest: dict[str, Any]) -> Score | None:
     '''The run's best, or its kept best's if that is lower. The .best file holds it even where the run was
     stopped before it saved that step.'''
     try:
-        if (kept := runtime.kept_record(run.checkpoint)) is None: return run.best
+        if (kept := records.kept_record(run.checkpoint)) is None: return run.best
 
         if run.eval: on = run.eval.on
         else:
@@ -212,7 +215,7 @@ def load(folder: Path) -> Run:
     run = Run(folder, 'unreadable')
 
     try:
-        manifest = runtime.read_manifest(run.checkpoint)
+        manifest = records.read_manifest(run.checkpoint)
 
         run.step = whole(manifest['progress']['opt']['current'])
         if (params := manifest.get('param_count')) is not None: run.params = whole(params)
@@ -277,7 +280,7 @@ def collect(paths: Iterable[types.FilePath], warn: Callable[[str], None] = lambd
 
 # comparing
 
-SORTS: dict[str, tuple] = {
+SORTS: dict[str, Callable[[Run], Any]] = {
     'run': lambda run: run.name,
     'step': lambda run: run.step,
     'params': lambda run: run.params,
@@ -365,15 +368,18 @@ def by_seed(runs: list[Run]) -> list[Run]:
 
     return rows + [run for run in runs if run.eval is None]  # nothing to average, but still a run
 
-# history
+# settings
 
-def latest_sample(run: Run) -> tuple[int, bytes] | None:
-    if run.sample is None: return None
+class ValueMean(NamedTuple):
+    value: Any
+    dev: float      # the mean over the runs with this value
+    count: int
 
-    step, path = run.sample
-    return step, path.read_bytes()
+class SettingMeans(NamedTuple):
+    name: str
+    values: list[ValueMean]  # best first
 
-def by_setting(runs: list[Run]) -> list[tuple[str, list[tuple[Any, float, int]]]]:
+def by_setting(runs: list[Run]) -> list[SettingMeans]:
     '''The mean dev score at each value of each varied setting, where some value was tried more than once.'''
     summary = []
 
@@ -387,8 +393,8 @@ def by_setting(runs: list[Run]) -> list[tuple[str, list[tuple[Any, float, int]]]
             scores.setdefault(repr(value), (value, []))[1].append(run.dev.bpb)
 
         if any(len(each) > 1 for _, each in scores.values()):
-            means = [(value, statistics.fmean(each), len(each)) for value, each in scores.values()]
-            summary.append((name, sorted(means, key = lambda mean: mean[1])))
+            means = [ValueMean(value, statistics.fmean(each), len(each)) for value, each in scores.values()]
+            summary.append(SettingMeans(name, sorted(means, key = lambda mean: mean.dev)))
 
     return summary
 

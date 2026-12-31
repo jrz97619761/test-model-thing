@@ -265,6 +265,41 @@ def test_status_width(width: int, bar: bool):
     assert 'opt step 25, loss 1.5000, ' in text
     assert text.endswith('evaluating target 2 / 3')
 
+@pytest.mark.parametrize(('seconds', 'text'), [(0.5, '0.50s'), (59.99, '59.99s'), (992.4, '0:16:32')])
+def test_duration(seconds: float, text: str):
+    from tmt.cli import setup
+
+    assert setup.duration(seconds) == text
+
+def test_status_estimates(monkeypatch: pytest.MonkeyPatch):
+    from tmt.cli import setup
+
+    now = [0.0]
+    monkeypatch.setattr(setup, 'time', SimpleNamespace(perf_counter = lambda: now[0]))
+    status = setup.Status('Training model')
+
+    def report(at: float, done: int, phase: str | None = None, **fields) -> str:
+        now[0] = at
+        status.report(Progress(phase, Count('step', done, 100), opt_step = done, **fields))
+        return ', '.join(status.details(status.event))
+
+    report(0, 0)
+    assert report(10, 10) == 'opt step 10, 1.0 updates/s, 0:01:30 left'
+
+    # an eval takes time, which the rate leaves out and the time left counts
+    report(10, 10, 'evaluating')
+    report(110, 10, 'evaluating')
+    report(110, 10)
+    assert report(120, 20) == 'opt step 20, 1.0 updates/s, 0:08:00 left'
+    assert report(120, 20, time_left = 30.0) == 'opt step 20, 1.0 updates/s, 30.00s left'
+
+    # the next candidate starts its own rate
+    report(200, 0)
+    assert report(250, 50, run = Count('candidate', 2, 2)) == 'opt step 50, 1.0 updates/s, 50.00s left in this candidate'
+
+    with setup.pause_status(status): now[0] += 1000
+    assert status.elapsed == 250
+
 def test_status_pauses_and_restores_cursor(terminal: io.StringIO):
     from tmt.cli import setup
 
@@ -300,11 +335,11 @@ def test_status_survives_a_closed_terminal(terminal: io.StringIO):
 def test_status_messages_escape_control_characters(capsys: pytest.CaptureFixture):
     from tmt.cli import setup
 
-    setup.warning('warned\x1b[31m')
+    setup.warning('[b]warned\x1b[31m')
     with pytest.raises(KeyboardInterrupt), setup.on_interrupt(lambda: 'saved\x1b]0;title\x07'): raise KeyboardInterrupt
 
     err = capsys.readouterr().err
-    assert 'warned\\x1b[31m' in err and 'saved\\x1b]0;title\\x07' in err
+    assert '[b]warned\\x1b[31m' in err and 'saved\\x1b]0;title\\x07' in err
     assert '\x1b' not in err
 
 def test_prompt_without_stdin(monkeypatch: pytest.MonkeyPatch, mock_workspace: helpers.MockWorkspace):

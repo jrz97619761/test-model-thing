@@ -156,16 +156,16 @@ def test_sweep_terminated_between_candidates(base_workspace: helpers.MockWorkspa
 import signal
 import sys
 
-from tmt.runtime import runtime
+from tmt.runtime import sweep
 from tmt.cli.cli import main
 
-original = runtime.sweep_result
+original = sweep.sweep_result
 
 def terminate(*args):
     signal.raise_signal(signal.SIGTERM)
     return original(*args)
 
-runtime.sweep_result = terminate
+sweep.sweep_result = terminate
 main()
 '''
 
@@ -177,16 +177,16 @@ main()
 
 def test_sweep_ranking_comes_before_the_failure_error(base_workspace: helpers.MockWorkspace):
     script = '''
-from tmt.runtime import runtime
+from tmt.runtime import sweep
 from tmt.cli.cli import main
 
-original = runtime.sweep_run
+original = sweep.sweep_run
 
 def fail_first(candidate, *args):
     if candidate.index == 1: raise OSError('injected')
     return original(candidate, *args)
 
-runtime.sweep_run = fail_first
+sweep.sweep_run = fail_first
 main()
 '''
 
@@ -201,26 +201,34 @@ main()
 
 ## startup and exit ##
 
-@pytest.mark.parametrize('argv', [('--help', ), ('sweep', '--help'), ('--version', )], ids = ['help', 'sweep-help', 'version'])
-def test_startup_does_not_load_mlx(mock_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
+# what a command that only reads or explains has no use for
+UNUSED = ('mlx.core', 'urllib.request', 'ssl')
+
+@pytest.mark.parametrize(('argv', 'unused'), [
+    (('--help', ), UNUSED), (('sweep', '--help'), UNUSED), (('runs', ), UNUSED), (('--version', ), ('mlx.core', ))
+], ids = ['help', 'sweep-help', 'runs', 'version'])
+def test_startup_does_not_load_mlx(
+    mock_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs, unused: tuple[str, ...]
+):
     script = '''
 import sys
 
+unused = sys.argv.pop(1).split(',')
 from tmt.cli.cli import main
 
 try: main()
-finally: print('mlx.core' in sys.modules, file = sys.stderr)
+finally: print([name for name in unused if name in sys.modules], file = sys.stderr)
 '''
 
-    result = run_script(script, *argv, cwd = mock_workspace.cwd)
-    assert (result.returncode, result.stderr) == (0, 'False\n')
+    result = run_script(script, ','.join(unused), *argv, cwd = mock_workspace.cwd)
+    assert result.returncode == 0 and result.stderr.splitlines()[-1] == '[]', result.stderr
 
 # every command that needs mlx, with arguments that get it as far as loading it
 MLX_COMMANDS = [
     ('train', 'start', 'model.json', '1'), ('train', 'resume', 'model.safetensors', '1'),
     ('train', 'inspect', 'model.safetensors'), ('train', 'list', 'block'), ('check', 'model.json'),
     ('config', 'grid', 'model.json'), ('bench', 'eval', 'model.safetensors', 'score.json'),
-    ('bench', 'bench', 'model.safetensors', 'score.json', '1'), ('runs', ),
+    ('bench', 'bench', 'model.safetensors', 'score.json', '1'),
     ('generate', 'model.safetensors', 'out.bin', 'x', '1'), ('sweep', 'grid.json', 'model.json', 'out', '1'),
 ]
 
@@ -256,6 +264,14 @@ def test_reader_closing_early(mock_workspace: helpers.MockWorkspace, argv: helpe
     _, err = process.communicate(timeout = 20)
 
     assert process.returncode == 1 and b'BrokenPipeError' not in err and b'Traceback' not in err, err
+
+def test_the_tmt_command_records_its_command_line(base_workspace: helpers.MockWorkspace):
+    argv = ('train', 'start', 'model.json', '11', '--run', 'r', '--steps', '1', '--data', 'train.bin', '--eval-data', 'eval.bin')
+    result = run_script('from tmt.cli.cli import main\nmain()', *argv, cwd = base_workspace.cwd)
+
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads(base_workspace.read('runs/r/manifest/model/manifest.json'))
+    assert manifest['environment']['command'] == ' '.join(('tmt', *argv))
 
 ## bench workflow ##
 
