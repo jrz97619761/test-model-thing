@@ -245,3 +245,17 @@ def test_sweep_winner_skips_non_finite(
 
     assert (best and best['run']['index']) == winner
     assert [event.run.done for event in events if event.warning] == [i for i, score in enumerate(scores, 1) if not math.isfinite(score)]
+
+def test_sweep_with_bpe(mock_workspace: helpers.MockWorkspace):
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig().seeds([11]))
+    for name in ('train.bin', 'eval.bin', 'dev.bin'): mock_workspace.write(name, b'ababab')
+    merges = [(97, 98)]
+
+    best = runtime.sweep(
+        *map(str, paths), grid, config, mock_workspace.get('out'),
+        'run', 11, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 8, merges = merges
+    )
+
+    loaded, settings = checkpoint.load(best['run']['checkpoint'])
+    assert loaded.tokenizer.mergelist() == merges
+    assert settings.core.vocab == loaded.tokenizer.size

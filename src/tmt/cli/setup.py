@@ -19,6 +19,8 @@ from rich.table import Table
 from rich.text import Text
 
 from tmt.util import validation, files, configs, progress
+
+from tmt.model import tokenizers
 from tmt.util.base import texts
 
 @functools.cache
@@ -300,6 +302,16 @@ class Status:
             yield line
 
         if details: yield Text(details, style = 'dim')
+
+def load_bpe(path: Path | None) -> tokenizers.Merges | None:
+    if path is None: return None
+
+    loaded = files.read_json(path)
+    validation.instance(loaded, dict, f'BPE tokenizer {str(path)}')
+
+    merges = tokenizers.BPEConverter.tmt(loaded)
+    tokenizers.validate_merges(merges, path)
+    return merges
 
 # cli handling
 

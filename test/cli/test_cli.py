@@ -737,7 +737,7 @@ def test_sweep_dispatch(
     assert (args, kwargs) == ((
         *data, Path(base_workspace.grid), Path(base_workspace.config), Path('results'),
         name, 7, steps, intervals, sample, length,
-    ), {'overrides': ()})
+    ), {'overrides': (), 'merges': None})
 
 ## resume settings ##
 

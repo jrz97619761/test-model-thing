@@ -592,7 +592,7 @@ def sweep_run(
     data: checkpoint.ByteFiles, eval_data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
 
     updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
-    callback: progress.Callback = progress.ignore
+    callback: progress.Callback = progress.ignore, merges: tokenizers.Merges | None = None
 ) -> SweepRun:
     run_path = output / f'{name}_{candidate.index:04d}'
     run_path.mkdir(parents = True, exist_ok = True)
@@ -608,7 +608,7 @@ def sweep_run(
 
     model = TrainingRun(
         checkpoint_dir, data.pattern, eval_data.pattern,
-        candidate.config, None, candidate.seed,
+        candidate.config, merges, candidate.seed,
         updates, intervals, sampling, False, max_bytes, callback
     ).run()
 
@@ -653,7 +653,7 @@ def sweep(
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1, callback: progress.Callback = progress.ignore,
-    overrides: Iterable[str] = ()
+    overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None
 ) -> dict[str, Any] | None:
     validation.string_filename(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
@@ -701,7 +701,7 @@ def sweep(
                 candidate, output, name,
                 train_files, eval_files, dev_files,
                 updates, intervals, sampling, max_bytes,
-                progress.tag(callback, run = progress.Count('run', index, candidates))
+                progress.tag(callback, run = progress.Count('run', index, candidates)), merges
             )
 
             row = sweep_result(candidate, run, train_files, dev_files, updates, max_bytes)

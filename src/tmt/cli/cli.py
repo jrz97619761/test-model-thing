@@ -104,14 +104,7 @@ def train_start(
 
     with setup.Status('Loading model config') as status:
         loaded_config = checkpoint_tmt.load_config(config, overrides)
-        merges = None
-
-        if bpe is not None:
-            loaded_bpe = files.read_json(bpe)
-            validation.instance(loaded_bpe, dict, f'BPE tokenizer {str(bpe)}')
-
-            merges = tokenizers.BPEConverter.tmt(loaded_bpe)
-            tokenizers.validate_merges(merges, bpe)
+        merges = setup.load_bpe(bpe)
 
         file = run or files.stamp('file')
         checkpoint_path = Path('runs') / file / (name + '.safetensors')
@@ -340,11 +333,12 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 @setup.opt_steps()
 @click.option('--name', type = str, default = 'model', help = 'Base model checkpoint name')
 @setup.opt_set()
+@setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path, used by every candidate')
 def sweep(
     grid: Path, config: Path, output: Path, seed: int,
     data: str, eval_data: str, dev_data: str,
     intervals: configs.Intervals, sample: configs.Sampling,
-    length: int, steps: int, name: str, overrides: tuple[str, ...]
+    length: int, steps: int, name: str, overrides: tuple[str, ...], bpe: Path | None
 ):
     '''Sweep through, train, and compare models of various configurations.
 
@@ -364,7 +358,7 @@ def sweep(
             grid, config, output,
             name, seed, steps,
             intervals, sample, length, callback = status.report,
-            overrides = overrides
+            overrides = overrides, merges = setup.load_bpe(bpe)
         )
 
     setup.done('Sweep complete', output, status)
