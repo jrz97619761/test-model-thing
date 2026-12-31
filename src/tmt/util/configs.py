@@ -258,6 +258,18 @@ class Config(Section):
 
 DEFAULT_CONFIG = Config(Core(), Hparams(), Modules(), (TMT0Config(), ))
 
+def all_settings(config: Config) -> dict[str, Any]:
+    '''Every setting that --set and sweep grids can change, by section, with None for an optional one that is unset.'''
+    def walk(section: Section) -> dict[str, Any]:
+        values = {field.name: getattr(section, field.name) for field in dataclasses.fields(section)}
+        return {name: walk(value) if isinstance(value, Section) else dump_value(value) for name, value in values.items()}
+
+    settings = {name: walk(getattr(config, name)) for name in ('core', 'hparams', 'modules')}
+    settings['custom'] = {entry.type: walk(entry) for entry in config.custom}
+
+    if config.core.vocab is None: del settings['core']['vocab']  # the tokenizer decides it
+    return settings
+
 # grid
 
 type GridAxis = list[Any]
@@ -299,7 +311,7 @@ def grid_section(node: Any, settings: dict[str, Any], path: SettingPath) -> Grid
 def grid_custom(entries: Any, config: Config) -> GridAxes:
     validation.instance(entries, list, 'sweep grid custom')
 
-    settings = {entry.type: entry.dump() for entry in config.custom}
+    settings = all_settings(config)['custom']
     axes: GridAxes = {}
 
     for index, entry in enumerate(entries):
@@ -322,7 +334,7 @@ def grid_axes(grid: Any, config: Config) -> GridAxes:
 
     validation.instance(grid, dict, 'sweep grid')
 
-    settings = config.dump()
+    settings = all_settings(config)
     axes: GridAxes = {}
 
     for key, value in grid.items():
@@ -337,14 +349,16 @@ def grid_axes(grid: Any, config: Config) -> GridAxes:
     return axes
 
 def merge_settings(nodes: list[dict[str, Any]]) -> dict[str, Any]:
-    '''One tree of settings with, at each setting, the list of distinct values the given trees hold.'''
+    '''One tree of settings with, at each setting, the list of distinct values the given trees hold. One that is unset
+    in all of them is left out.'''
 
     merged = {}
     for key in dict.fromkeys(key for node in nodes for key in node):
         values = [node[key] for node in nodes if key in node]
 
         if isinstance(values[0], dict): merged[key] = merge_settings(values)
-        else: merged[key] = [value for index, value in enumerate(values) if value not in values[:index]]
+        elif any(value is not None for value in values):
+            merged[key] = [value for index, value in enumerate(values) if value not in values[:index]]
 
     return merged
 
@@ -357,9 +371,7 @@ def create_grid(configs: Iterable[Config], seeds: Iterable[int] = (), sections: 
     configs = list(configs)
     validation.iterable_nonempty(configs, 'configs for a sweep grid')
 
-    grid = merge_settings([{
-        **config.dump(), 'custom': {entry.type: entry.dump() for entry in config.custom}
-    } for config in configs])
+    grid = merge_settings([all_settings(config) for config in configs])
 
     if sections is not None:
         sections = list(sections)
@@ -380,7 +392,7 @@ DEFAULT_GRID = create_grid(
 def parse_overrides(config: Config, entries: Iterable[str]) -> dict[SettingPath, Any]:
     '''PATH=VALUE settings as changes for override. A value is JSON, or else a string.'''
 
-    settings = {**config.dump(), 'custom': {entry.type: entry.dump() for entry in config.custom}}
+    settings = all_settings(config)
     changes = {}
 
     for entry in entries:

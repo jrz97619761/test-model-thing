@@ -101,6 +101,10 @@ def test_grid_axes_default():
 def test_grid_axes_rejects(grid: Any, config: Config, message: str):
     with pytest.raises(TMTError, match = message): configs.grid_axes(grid, config)
 
+def test_grid_axes_of_an_unset_optional_setting():
+    axes = configs.grid_axes({'hparams': {'opt': {'warmup': [None, 5]}}}, DEFAULT_CONFIG)
+    assert axes == {('hparams', 'opt', 'warmup'): [None, 5]}
+
 def test_default_grid_leaves_out_hparams():
     assert DEFAULT_GRID == {
         'core': {'dim': [512, 1024], 'layers': [16]},
@@ -127,6 +131,10 @@ def test_create_grid_covers_configs():
     candidates = [configs.override(DEFAULT_CONFIG, dict(zip(axes, values))) for values in itertools.product(*axes.values())]
     assert all(config in candidates for config in (pattern, spread, DEFAULT_CONFIG))
 
+def test_create_grid_keeps_an_optional_setting_that_only_some_set():
+    warmed = configs.override(DEFAULT_CONFIG, {('hparams', 'opt', 'warmup'): 5})
+    assert configs.create_grid([warmed, DEFAULT_CONFIG])['hparams']['opt']['warmup'] == [5, None]
+
 @pytest.mark.parametrize(('chosen', 'sections', 'message'), [
     ([], None, 'configs for a sweep grid'),
     ([DEFAULT_CONFIG], ['cores'], 'sweep grid section'),
@@ -149,12 +157,17 @@ def test_parse_overrides():
 
     assert (changed.core.dim, changed.custom[0].spread, changed.modules.loss, changed.hparams.temp) == (8, 2, 'ceonly', 1.0)
 
+def test_parse_overrides_of_an_unset_optional_setting():
+    changed = configs.override(DEFAULT_CONFIG, configs.parse_overrides(DEFAULT_CONFIG, ['hparams.opt.warmup=5']))
+    assert changed.hparams.opt.warmup == 5
+
 @pytest.mark.parametrize(('entry', 'message'), [
     ('core.dim', 'takes PATH=VALUE'),
     ('core.dims=8', "'core.dims' is not a model setting"),
+    ('core.vocab=257', "'core.vocab' is not a model setting"),  # the tokenizer decides it
     ('custom.tmt0=8', 'names a section, not a setting'),
     ('modules.block=[tmt0]', r'takes a JSON value, such as \["tmt0"\]'),
-], ids = ['no-value', 'unknown', 'section', 'not-json'])
+], ids = ['no-value', 'unknown', 'vocab', 'section', 'not-json'])
 def test_parse_overrides_invalid(entry: str, message: str):
     with pytest.raises(TMTError, match = message):
         configs.parse_overrides(helpers.MockConfig().config, [entry])
