@@ -22,30 +22,61 @@ def cell(value) -> str:
     if isinstance(value, (list, tuple)): return ','.join(map(str, value))
     return str(value)
 
-def columns(runs: list[report.Run]) -> tuple[list[str], list[list[str]]]:
+BARS = '▁▂▃▄▅▆▇█'
+
+def sparkline(values: list[float], width: int = 40) -> str:
+    if len(values) > width: values = [values[index * (len(values) - 1) // (width - 1)] for index in range(width)]
+
+    finite = [value for value in values if math.isfinite(value)]
+    low, high = (min(finite), max(finite)) if finite else (0.0, 0.0)
+
+    return ''.join(
+        '×' if not math.isfinite(value) else BARS[int((value - low) / ((high - low) or 1) * (len(BARS) - 1))]
+        for value in values
+    )
+
+def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[list[str], list[list[str]], bool]:
+    '''The header and cells of a listing, and whether any score was marked as measured on other data.'''
+    grouped = any(run.count > 1 for run in runs)
     settings = report.differing(runs)
-    held, dev = (report.reference(run.eval for run in runs), report.reference(run.dev for run in runs))
 
-    def score(value: report.Score | None, on: tuple | None) -> str:
+    held = base.eval.on if base and base.eval else report.reference(run.eval for run in runs)
+    dev = base.dev.on if base and base.dev else report.reference(run.dev for run in runs)
+    marked = False
+
+    def score(run: report.Run, value: report.Score | None, on: tuple | None, column: str) -> str:
+        nonlocal marked
         if value is None: return '-'
-        return cell(value.bpb) + ('' if value.on == on else ' *')
 
-    header = ['run', 'status', 'step', 'params', 'eval bpb', 'best']
+        text = cell(value.bpb)
+        if column in run.spread: text += f' ± {run.spread[column]:.4f}'
+        if value.on == on: return text
+
+        marked = True
+        return text + ' *'
+
+    header = ['run', 'seeds' if grouped else 'status', 'step', 'params', 'eval bpb', 'best']
     if dev is not None: header.append('dev bpb')
+    if base is not None: header.append('vs base')
     header += ['upd/s', *settings]
 
     rows = []
     for run in runs:
         row = [
-            run.name, run.status, cell(run.step), '-' if run.params is None else f'{run.params:,}',
-            score(run.eval, held), cell(run.best)
+            run.name, str(run.count) if grouped else run.status, cell(run.step),
+            '-' if run.params is None else f'{run.params:,}',
+            score(run, run.eval, held, 'bpb'), cell(run.best) + (f' ± {run.spread['best']:.4f}' if 'best' in run.spread else '')
         ]
-        if dev is not None: row.append(score(run.dev, dev))
-        row += ['-' if run.speed is None else f'{run.speed:.0f}', *(cell(run.settings.get(name)) for name in settings)]
 
+        if dev is not None: row.append(score(run, run.dev, dev, 'dev'))
+        if base is not None:
+            comparable = run.eval and base.eval and run.eval.on == base.eval.on
+            row.append(f'{run.eval.bpb - base.eval.bpb:+.4f}' if comparable and math.isfinite(run.eval.bpb - base.eval.bpb) else '-')
+
+        row += ['-' if run.speed is None else f'{run.speed:.0f}', *(cell(run.settings.get(name)) for name in settings)]
         rows.append([texts.printable(value) for value in row])
 
-    return header, rows
+    return header, rows, marked
 
 def table(header: list[str], rows: list[list[str]]) -> None:
     view = Table(box = None, pad_edge = False)
@@ -58,18 +89,52 @@ def markdown(header: list[str], rows: list[list[str]]) -> None:
     for row in (header, ['---'] * len(header), *rows):
         print(f'| {' | '.join(value.replace('|', '\\|') for value in row)} |')
 
-def record(run: report.Run) -> dict:
-    return files.nullify({
-        'run': run.name, 'checkpoint': str(run.checkpoint.resolve()), 'status': run.status,
+def record(run: report.Run, curve: bool = False, sample: bool = False) -> dict:
+    data = {
+        'run': run.name, 'checkpoint': str(run.checkpoint.resolve()), 'status': run.status, 'seeds': run.count,
         'step': run.step, 'params': run.params, 'updates_per_sec': run.speed,
         'eval_bpb': run.eval and run.eval.bpb, 'best_bpb': run.best, 'dev_bpb': run.dev and run.dev.bpb,
-        'settings': run.settings
-    })
+        'spread': run.spread, 'settings': run.settings
+    }
 
-def show(runs: list[report.Run], layout: str) -> None:
-    if layout == 'json': print(json.dumps([record(run) for run in runs], indent = 4))
-    elif layout == 'markdown': markdown(*columns(runs))
-    else: table(*columns(runs))
+    if curve: data['history'] = report.history(run)
+    if sample and (latest := report.latest_sample(run)): data['sample'] = latest[1].decode('utf-8', errors = 'replace')
 
-    if layout != 'json' and any(value.endswith(' *') for row in columns(runs)[1] for value in row):
-        print('\n* measured on different data from the rest, so it does not compare')
+    return files.nullify(data)
+
+def details(runs: list[report.Run], curve: bool, sample: bool) -> None:
+    for run in runs:
+        print(f'\n{texts.printable(run.name)}')
+
+        if curve:
+            for name, values in report.history(run).items():
+                if values: print(f'  {name:4} {sparkline(values)}  {cell(values[0])} -> {cell(values[-1])}')
+
+        if sample and (latest := report.latest_sample(run)):
+            step, data = latest
+            print(f'  sample at opt step {step}:')
+            for line in texts.printable(data.decode('utf-8', errors = 'replace')).split('\n'): print(f'    {line}')
+
+def show(
+    runs: list[report.Run], layout: str, base: report.Run | None = None,
+    grouped: bool = False, curve: bool = False, sample: bool = False, sort: str = 'run'
+) -> None:
+    listed = runs
+
+    if grouped:
+        listed = report.ordered(report.by_seed(runs), sort)
+        if base is not None: base = next((row for row in listed if base.folder in row.members), base)
+
+    if layout == 'json':
+        print(json.dumps([record(run, curve, sample) for run in listed], indent = 4))
+        return
+
+    header, rows, marked = columns(listed, base)
+    (markdown if layout == 'markdown' else table)(header, rows)
+
+    if marked: print('\n* measured on different data from the rest, so it does not compare')
+
+    if curve or sample:
+        if layout == 'markdown': print('\n```')
+        details(runs, curve, sample)
+        if layout == 'markdown': print('```')

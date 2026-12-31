@@ -262,7 +262,17 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 )
 @click.option('--sort', type = click.Choice(['run', 'step', 'params', 'bpb', 'best', 'dev', 'speed']), default = 'run', help = 'Row order')
 @click.option('--format', 'layout', type = click.Choice(['table', 'json', 'markdown']), default = 'table', help = 'Output format')
-def runs(paths: tuple[Path, ...], sort: str, layout: str):
+@click.option(
+    '--baseline', type = click.Path(path_type = Path, exists = True),
+    help = 'Run folder or checkpoint to show score differences against'
+)
+@click.option('--by-seed', is_flag = True, help = 'Average runs that differ only in seed')
+@click.option('--curve', is_flag = True, help = 'Plot each run\'s loss and eval scores over time')
+@click.option('--samples', is_flag = True, help = 'Print each run\'s latest training sample')
+def runs(
+    paths: tuple[Path, ...], sort: str, layout: str,
+    baseline: Path | None, by_seed: bool, curve: bool, samples: bool
+):
     '''List and compare training runs.
 
     Setting columns show only what differs between the listed runs. A * marks a score measured on
@@ -272,10 +282,20 @@ def runs(paths: tuple[Path, ...], sort: str, layout: str):
     import tmt.runtime.report as report
     import tmt.cli.report as view
 
-    found = report.ordered(report.collect(paths or (Path('.'), )), sort)
+    paths = paths or (Path('.'), )
+    base = None
+
+    if baseline is not None:
+        folders = report.find([baseline])
+        validation.require(len(folders) == 1, '--baseline should name one run: its folder or checkpoint')
+        paths = (*paths, baseline)
+
+    found = report.ordered(report.collect(paths), sort)
+
+    if baseline is not None: base = next(run for run in found if run.folder.resolve() == folders[0].resolve())
 
     if not found and layout != 'json': setup.console().print('No runs found.')
-    else: view.show(found, layout)
+    else: view.show(found, layout, base, by_seed, curve, samples, sort)
 
 @click.command()
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')

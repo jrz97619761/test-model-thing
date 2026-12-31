@@ -1,6 +1,7 @@
 from __future__ import annotations
 import base64
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -806,3 +807,43 @@ def test_runs_json_and_damage(trained_runs: helpers.MockWorkspace, run_cli: help
 def test_runs_empty_workspace(run_cli: helpers.CLIFixture):
     result = run_cli('runs')
     assert result.check(helpers.CLIResult(0, stderr = 'No runs found.'), stdout = helpers.CLIResult.equal), result.stderr
+
+def test_runs_baseline_curve_and_samples(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    result = run_cli(
+        'train', 'start', 'model.json', '12', '--run', 'c', '--data', 'train.bin', '--eval-data', 'eval.bin', '--steps', '2',
+        '--intervals', '1', '9', '1', '1', '--sample', 'a', '1', '3'
+    )
+    assert result.zero(), result.stderr
+
+    result = run_cli('runs', 'runs/c', '--baseline', 'runs/a', '--curve', '--samples', '--format', 'json')
+    assert result.zero(), result.stderr
+
+    first, second = json.loads(result.stdout)
+    assert [first['run'], second['run']] == ['runs/a', 'runs/c']
+    assert len(second['history']['loss']) == len(second['history']['bpb']) == 2
+    assert isinstance(second['sample'], str) and 'sample' not in first
+
+    result = run_cli('runs', '--baseline', 'runs/a', '--curve', '--samples', '--format', 'markdown')
+    rows = {row.split('|')[1].strip(): [cell.strip() for cell in row.split('|')] for row in result.stdout.splitlines() if row.startswith('| runs/')}
+    header = [cell.strip() for cell in result.stdout.splitlines()[0].split('|')]
+    delta = header.index('vs base')
+
+    assert rows['runs/a'][delta] == '+0.0000' and rows['runs/c'][delta].startswith(('+', '-'))
+    assert rows['runs/b'][delta] == '-'  # scored on a different byte budget
+    assert 'sample at opt step 2:' in result.stdout
+
+    assert run_cli('runs', '--baseline', 'runs').error('--baseline should name one run')
+
+def test_runs_by_seed(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    result = run_cli(
+        'train', 'start', 'model.json', '12', '--run', 'c', '--data', 'train.bin', '--eval-data', 'eval.bin', '--steps', '2'
+    )
+    assert result.zero(), result.stderr
+
+    scores = {row['run']: row['eval_bpb'] for row in json.loads(run_cli('runs', '--format', 'json').stdout)}
+    merged, alone = json.loads(run_cli('runs', '--by-seed', '--format', 'json').stdout)
+
+    assert (merged['run'], merged['seeds'], alone['run'], alone['seeds']) == ('runs/a +1', 2, 'runs/b', 1)
+    assert merged['eval_bpb'] == pytest.approx((scores['runs/a'] + scores['runs/c']) / 2)
+    assert merged['spread']['bpb'] == pytest.approx(abs(scores['runs/a'] - scores['runs/c']) / math.sqrt(2))
+    assert 'seed' not in merged['settings'] and alone['spread'] == {}

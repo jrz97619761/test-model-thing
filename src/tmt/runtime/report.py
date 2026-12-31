@@ -36,6 +36,12 @@ class Run:
 
     settings: dict[str, Any] = dataclasses.field(default_factory = dict)
 
+    members: tuple[Path, ...] = ()  # the runs averaged into this row, when it stands for several seeds
+    spread: dict[str, float] = dataclasses.field(default_factory = dict)  # their standard deviations, by column
+
+    @property
+    def count(self) -> int: return len(self.members) or 1
+
     @property
     def checkpoint(self) -> Path: return self.folder.parent.parent / f'{self.folder.name}.safetensors'
 
@@ -162,3 +168,58 @@ def differing(runs: list[Run]) -> list[str]:
     names = dict.fromkeys(name for each in settings for name in each)
 
     return [name for name in names if len({repr(each.get(name)) for each in settings}) > 1]
+
+def by_seed(runs: list[Run]) -> list[Run]:
+    '''One row for each set of runs that differ only in seed, holding the mean and spread of their scores.'''
+    groups: dict[str, list[Run]] = {}
+
+    for run in runs:
+        if run.eval is None: continue
+
+        settings = {name: value for name, value in run.settings.items() if name != 'seed'}
+        key = repr((settings, run.step, run.eval.on, run.dev and run.dev.on))
+        groups.setdefault(key, []).append(run)
+
+    rows = []
+    for group in groups.values():
+        first = group[0]
+        values = {
+            'bpb': [run.eval.bpb for run in group],
+            'best': [run.best for run in group],
+            'dev': [run.dev.bpb for run in group if run.dev]
+        }
+
+        means = {name: statistics.fmean(each) for name, each in values.items() if each}
+        speeds = [run.speed for run in group if run.speed]
+
+        rows.append(dataclasses.replace(
+            first,
+            name = first.name if len(group) == 1 else f'{first.name} +{len(group) - 1}',
+            speed = statistics.median(speeds) if speeds else None,
+            eval = Score(means['bpb'], first.eval.on), best = means['best'],
+            dev = first.dev and Score(means['dev'], first.dev.on),
+            settings = {name: value for name, value in first.settings.items() if name != 'seed'},
+            members = tuple(run.folder for run in group),
+            spread = {name: statistics.stdev(each) for name, each in values.items() if len(each) > 1 and all(map(math.isfinite, each))}
+        ))
+
+    return rows
+
+# history
+
+def history(run: Run) -> dict[str, list[float]]:
+    '''The mean training loss of each log interval and every eval score, in the order they happened.'''
+    return {
+        'loss': [number(row.get('loss_mean')) for row in files.read_jsonl(run.folder / 'loss.jsonl')],
+        'bpb': [number(row.get('full', {}).get('bpb')) for row in files.read_jsonl(run.folder / 'eval.jsonl')]
+    }
+
+def latest_sample(run: Run) -> tuple[int, bytes] | None:
+    rows = files.read_jsonl(run.folder / 'samples.jsonl')
+    if not rows or not isinstance(rows[-1].get('path'), str): return None
+
+    path = Path(rows[-1]['path'])
+    if not path.is_file(): path = run.folder / 'samples' / path.parent.name / path.name  # the workspace moved
+    if not path.is_file(): return None
+
+    return rows[-1].get('opt_step'), path.read_bytes()
