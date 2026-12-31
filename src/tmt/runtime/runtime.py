@@ -10,7 +10,7 @@ from tmt.util.base import types, texts
 import mlx.core as mx
 
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Iterable, NamedTuple
 
 import itertools
 import math
@@ -652,11 +652,12 @@ def sweep(
     grid_path: types.FilePath, config_path: types.FilePath, output_path: types.FilePath,
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
-    max_bytes: int = -1, callback: progress.Callback = progress.ignore
+    max_bytes: int = -1, callback: progress.Callback = progress.ignore,
+    overrides: Iterable[str] = ()
 ) -> dict[str, Any] | None:
     validation.string_filename(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
-    config = checkpoint.load_config(config_path)
+    config = checkpoint.load_config(config_path, overrides)
 
     grid = files.read_json(grid_path)
     axes = validate_grid(grid, config)

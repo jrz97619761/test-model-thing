@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import typing
 
 from tmt.util import validation
@@ -348,6 +349,29 @@ DEFAULT_GRID = create_grid(
     (DEFAULT_CONFIG, DEFAULT_CONFIG.replace('core', dim = 1024)),
     seeds = (11, 22), sections = ('core', 'modules', 'custom')
 )
+
+def parse_overrides(config: Config, entries: Iterable[str]) -> dict[SettingPath, Any]:
+    '''PATH=VALUE settings as changes for override. A value is JSON, or else a string.'''
+
+    settings = {**config.dump(), 'custom': {entry.type: entry.dump() for entry in config.custom}}
+    changes = {}
+
+    for entry in entries:
+        name, found, text = entry.partition('=')
+        validation.require(found, f'--set takes PATH=VALUE, such as core.dim=64, not {texts.escape(repr(entry))}')
+
+        path = tuple(name.split('.'))
+        node = settings
+        for key in path:
+            validation.require(isinstance(node, dict) and key in node, f'--set {texts.escape(repr(name))} is not a model setting')
+            node = node[key]
+
+        validation.require(not isinstance(node, dict), f'--set {texts.escape(repr(name))} names a section, not a setting')
+
+        try: changes[path] = json.loads(text)
+        except ValueError: changes[path] = text
+
+    return changes
 
 def override(config: Config, changes: dict[SettingPath, Any]) -> Config:
     '''The config with each path set to its value, parsed and checked as model.json would be.'''

@@ -5,7 +5,7 @@ import json
 import os
 import random
 
-from typing import Any, Generator, Iterator, NamedTuple
+from typing import Any, Generator, Iterable, Iterator, NamedTuple
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -100,8 +100,11 @@ def validate_headers(path: types.FilePath) -> tuple[configs.Config, tokenizers.M
 def dump_headers(config: configs.Config, merges: tokenizers.Merges | None):
     return json.dumps({'version': configs.VERSION, 'model': config.dump(), 'tokenizer': {'merges': merges}})
 
-def load_config(path: types.FilePath) -> configs.Config:
-    return validate_config(configs.Config.parse(files.read_json(path)))
+def load_config(path: types.FilePath, overrides: Iterable[str] = ()) -> configs.Config:
+    config = configs.Config.parse(files.read_json(path))
+    if overrides: config = configs.override(config, configs.parse_overrides(config, overrides))
+
+    return validate_config(config)
 
 # tree handling
 

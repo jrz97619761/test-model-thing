@@ -118,6 +118,11 @@ opt_sample = functools.partial(
     metavar = 'PROMPT SEED LENGTH', callback = lambda ctx, param, value: configs.Sampling(*value)
 )
 
+opt_set = functools.partial(
+    click.option, '--set', 'overrides', multiple = True, metavar = 'PATH=VALUE',
+    help = 'Change a config setting, such as core.dim=64 (can be set multiple times)'
+)
+
 DATA_ROLES = {
     'train': ('--data', 'data/train/**', 'Training document glob'),
     'eval': ('--eval-data', 'data/eval/**', 'Held-out evaluation document glob'),

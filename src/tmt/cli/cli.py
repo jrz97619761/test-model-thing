@@ -85,11 +85,12 @@ def train():
 @setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path')
 @click.option('--run', type = str, help = 'Custom run folder name')
 @click.option('--name', type = str, default = 'model', help = 'Model checkpoint name')
+@setup.opt_set()
 def train_start(
     config: Path, seed: int, data: str, eval_data: str,
     intervals: configs.Intervals, sample: configs.Sampling,
     length: int, steps: int,
-    bpe: Path | None, run: str | None, name: str):
+    bpe: Path | None, run: str | None, name: str, overrides: tuple[str, ...]):
     '''Configure and train a new model.'''
 
     import tmt.runtime.checkpoint as checkpoint_tmt
@@ -102,7 +103,7 @@ def train_start(
     validation.globs(train = data, eval = eval_data)
 
     with setup.Status('Loading model config') as status:
-        loaded_config = checkpoint_tmt.load_config(config)
+        loaded_config = checkpoint_tmt.load_config(config, overrides)
         merges = None
 
         if bpe is not None:
@@ -338,13 +339,17 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 @setup.opt_length()
 @setup.opt_steps()
 @click.option('--name', type = str, default = 'model', help = 'Base model checkpoint name')
+@setup.opt_set()
 def sweep(
     grid: Path, config: Path, output: Path, seed: int,
     data: str, eval_data: str, dev_data: str,
     intervals: configs.Intervals, sample: configs.Sampling,
-    length: int, steps: int, name: str
+    length: int, steps: int, name: str, overrides: tuple[str, ...]
 ):
-    '''Sweep through, train, and compare models of various configurations.'''
+    '''Sweep through, train, and compare models of various configurations.
+
+    --set changes the base config. The grid's own values still apply on top of it.
+    '''
 
     import tmt.runtime.runtime as runtime
     import tmt.runtime.report as report
@@ -358,7 +363,8 @@ def sweep(
             data, eval_data, dev_data,
             grid, config, output,
             name, seed, steps,
-            intervals, sample, length, callback = status.report
+            intervals, sample, length, callback = status.report,
+            overrides = overrides
         )
 
     setup.done('Sweep complete', output, status)

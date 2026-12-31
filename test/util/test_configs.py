@@ -8,6 +8,8 @@ from collections.abc import Callable
 
 import pytest
 
+import helpers.util as helpers
+
 from tmt.util import configs
 from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, Config, TMT0Config
 from tmt.util.base.errors import TMTError
@@ -139,3 +141,22 @@ def test_override_parses_and_checks():
 
     with pytest.raises(TMTError, match = 'Expected positive number > 0 for config.core.dim'):
         configs.override(DEFAULT_CONFIG, {('core', 'dim'): 0})
+
+def test_parse_overrides():
+    config = helpers.MockConfig().config
+    changes = configs.parse_overrides(config, ['core.dim=8', 'custom.tmt0.spread=2', 'modules.loss=ceonly', 'hparams.temp=1'])
+    changed = configs.override(config, changes)
+
+    assert (changed.core.dim, changed.custom[0].spread, changed.modules.loss, changed.hparams.temp) == (8, 2, 'ceonly', 1.0)
+
+@pytest.mark.parametrize(('entry', 'message'), [
+    ('core.dim', 'takes PATH=VALUE'),
+    ('core.dims=8', "'core.dims' is not a model setting"),
+    ('seed=8', "'seed' is not a model setting"),
+    ('custom.other.spread=8', 'is not a model setting'),
+    ('core.dim.x=8', 'is not a model setting'),
+    ('custom.tmt0=8', 'names a section, not a setting'),
+], ids = ['no-value', 'unknown', 'seed', 'custom-type', 'too-deep', 'section'])
+def test_parse_overrides_invalid(entry: str, message: str):
+    with pytest.raises(TMTError, match = message):
+        configs.parse_overrides(helpers.MockConfig().config, [entry])

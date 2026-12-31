@@ -737,7 +737,7 @@ def test_sweep_dispatch(
     assert (args, kwargs) == ((
         *data, Path(base_workspace.grid), Path(base_workspace.config), Path('results'),
         name, 7, steps, intervals, sample, length,
-    ), {})
+    ), {'overrides': ()})
 
 ## resume settings ##
 
@@ -864,3 +864,15 @@ def test_sweep_prints_ranking(base_workspace: helpers.MockWorkspace, run_cli: he
     assert 'dev bpb' in header and len(rows) == 4 and scores == sorted(scores)
     assert by_dim.startswith('By core.dim: ') and by_dim.count('(n=2)') == 2
     assert best == f'Best: {base_workspace.resolve(f'{rows[0]['run']}/{Path(rows[0]['run']).name}.safetensors')}'
+
+## config overrides ##
+
+def test_train_start_overrides(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    result = run_cli(*TRAIN_START, '--steps', '1', '--run', 'r', '--set', 'core.dim=8', '--set', 'custom.tmt0.spread=2')
+    assert result.zero(), result.stderr
+
+    model = json.loads(base_workspace.read('runs/r/manifest/model/manifest.json'))['model']
+    assert (model['core']['dim'], model['custom'][0]['data']['spread']) == (8, 2)
+
+    assert run_cli(*TRAIN_START, '--run', 'q', '--set', 'core.dim=big').error('config.core.dim')
+    assert not base_workspace.exists('runs/q')
