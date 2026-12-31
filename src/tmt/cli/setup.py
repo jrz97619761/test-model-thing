@@ -2,12 +2,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import functools
+import shlex
 import time
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import Generator, Iterator
+from typing import Any, Generator, Iterator
 
 import rich_click as click
+from click.core import ParameterSource
 from rich.console import Console, ConsoleOptions, RenderableType
 from rich.live import Live
 from rich.markup import escape
@@ -141,6 +143,28 @@ def opt_data(*roles: str):
         return fn
 
     return decorate
+
+# recorded settings
+
+def fill_recorded(ctx: click.Context, recorded: dict[str, Any]) -> dict[str, Any]:
+    '''The command's parameters, with recorded values in place of the defaults the user did not override.'''
+
+    taken = {
+        name: value for name, value in recorded.items()
+        if ctx.get_parameter_source(name) is ParameterSource.DEFAULT and value != ctx.params[name]
+    }
+
+    if taken:
+        flags = {param.name: param.opts[0] for param in ctx.command.params}
+        words = []
+
+        for name, value in taken.items():
+            words.append(flags[name])
+            words.extend(shlex.quote(str(item)) for item in (value if isinstance(value, tuple) else (value, )))
+
+        console().print(f'From the last run\'s manifest: {escape(' '.join(words))}', soft_wrap = True)
+
+    return {**ctx.params, **taken}
 
 # command validation
 

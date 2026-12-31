@@ -85,6 +85,49 @@ def generate(
 
     return bytes(generated)
 
+# manifests
+
+def manifest_dir(path: types.FilePath) -> Path:
+    path = Path(path)
+    return path.parent / 'manifest' / path.name.removesuffix('.safetensors')
+
+def read_manifest(path: types.FilePath) -> dict[str, Any] | None:
+    manifest = manifest_dir(path) / 'manifest.json'
+    if not manifest.is_file(): return None
+
+    data = files.read_json(manifest)
+    validation.instance(data, dict, 'manifest')
+    for key in ('run', 'training', 'progress'): validation.instance(data.get(key), dict, f'manifest.{key}')
+
+    return data
+
+def recorded_settings(path: types.FilePath) -> dict[str, Any]:
+    '''The data and reporting settings of the checkpoint's last run, named as train resume names them.'''
+    manifest = read_manifest(path)
+    if manifest is None: return {}
+
+    settings = {}
+
+    if (data := manifest.get('data')) is not None:
+        validation.instance(data, dict, 'manifest.data')
+        for name, role in (('data', 'train'), ('eval_data', 'eval')):
+            validation.instance(data.get(role), dict, f'manifest.data.{role}')
+            validation.instance(data[role].get('glob'), str, f'manifest.data.{role}.glob')
+            settings[name] = data[role]['glob']
+
+        budget = data['eval'].get('max_bytes')
+        validation.number(budget, 'manifest.data.eval.max_bytes', floats = False)
+        if budget > 0: settings['length'] = budget  # a library run can read whole files, which no --length says
+
+    for name, key, record in (('intervals', 'intervals', configs.Intervals), ('sample', 'sampling', configs.Sampling)):
+        if (values := manifest.get(key)) is None: continue
+
+        validation.instance(values, dict, f'manifest.{key}')
+        validation.key_difference(values, record._fields, f'manifest.{key}')
+        settings[name] = record(**values)
+
+    return settings
+
 # training run
 
 def run_manifest(
@@ -187,7 +230,7 @@ class TrainingRun:
         self.checkpoint = Path(path)
         self.checkpoint.parent.mkdir(parents = True, exist_ok = True)
 
-        self.manifest_dir = self.checkpoint.parent / 'manifest' / self.checkpoint.name.removesuffix('.safetensors')
+        self.manifest_dir = manifest_dir(self.checkpoint)
         self.manifest_dir.mkdir(parents = True, exist_ok = True)
 
         self.sample_dir = self.manifest_dir / 'samples' / files.stamp('file')
@@ -316,6 +359,9 @@ class TrainingRun:
         self.notify('saving')
         checkpoint.save(self.checkpoint, self.model, self.config, self.model.tokenizer.mergelist())
 
+        self.write_manifest()
+
+    def write_manifest(self, saved: bool = True) -> None:
         files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
             self.config, self.files, self.eval_files,
             self.seed, self.updates, self.resume,
@@ -323,7 +369,7 @@ class TrainingRun:
             self.intervals, self.sampling,
 
             self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-            self.stamp.iso, str(self.checkpoint.resolve()),
+            self.stamp.iso, str(self.checkpoint.resolve()) if saved else None,
             self.status, self.error_type, self.error_msg
         ))
 
@@ -409,16 +455,7 @@ class TrainingRun:
                 else:
                     files.write_text(log, '')
 
-            files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
-                self.config, self.files, self.eval_files,
-                self.seed, self.updates, self.resume,
-
-                self.intervals, self.sampling,
-
-                self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                self.stamp.iso, str(self.checkpoint.resolve()) if self.resume else None,
-                self.status, self.error_type, self.error_msg
-            ))
+            self.write_manifest(saved = self.resume)
 
             self.notify()
             while self.completed < self.updates: self.single_pass()
@@ -444,16 +481,7 @@ class TrainingRun:
 
         finally:
             try:
-                files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
-                    self.config, self.files, self.eval_files,
-                    self.seed, self.updates, self.resume,
-
-                    self.intervals, self.sampling,
-
-                    self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                    self.stamp.iso, str(self.checkpoint.resolve()),
-                    self.status, self.error_type, self.error_msg
-                ))
+                self.write_manifest()
 
                 if self.completed != self.logged: self.report_loss()
 
@@ -472,12 +500,7 @@ def inspect(path: types.FilePath) -> dict[str, Any]:
         'run': None
     }
 
-    manifest = Path(path).parent / 'manifest' / Path(path).name.removesuffix('.safetensors') / 'manifest.json'
-    if manifest.is_file():
-        data = files.read_json(manifest)
-        validation.instance(data, dict, 'manifest')
-        for key in ('run', 'training', 'progress'): validation.instance(data.get(key), dict, f'manifest.{key}')
-
+    if (data := read_manifest(path)) is not None:
         summary['run'] = {
             'status': data['run'].get('status'),
             'seed': data['training'].get('seed'),

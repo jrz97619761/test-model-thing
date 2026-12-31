@@ -737,3 +737,29 @@ def test_sweep_dispatch(
         *data, Path(base_workspace.grid), Path(base_workspace.config), Path('results'),
         name, 7, steps, intervals, sample, length,
     ), {})
+
+## resume settings ##
+
+def test_train_resume_reuses_recorded_settings(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    def record() -> dict:
+        return json.loads(base_workspace.read('runs/r/manifest/model/manifest.json'))
+
+    result = run_cli(
+        'train', 'start', 'model.json', '11', '--run', 'r', '--steps', '1', '--data', 'train.bin', '--eval-data', 'eval.bin',
+        '--length', '3', '--intervals', '7', '8', '9', '6', '--sample', 'a b', '5', '2'
+    )
+    assert result.zero(), result.stderr
+    first = record()
+
+    result = run_cli('train', 'resume', 'runs/r/model.safetensors', '11', '--steps', '1')
+    assert result.zero(), result.stderr
+    assert "--data train.bin --eval-data eval.bin --length 3 --intervals 7 8 9 6 --sample 'a b' 5 2" in result.stderr
+
+    for key in ('data', 'intervals', 'sampling'): assert record()[key] == first[key]
+
+    # a typed flag wins over the record, even when it types the default
+    result = run_cli('train', 'resume', 'runs/r/model.safetensors', '11', '--steps', '1', '--length', '8192')
+    assert result.zero(), result.stderr
+    assert '--length' not in result.stderr
+    assert record()['data']['eval']['max_bytes'] == 8192
+    assert record()['intervals'] == first['intervals']

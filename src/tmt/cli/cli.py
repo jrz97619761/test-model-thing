@@ -134,13 +134,22 @@ def train_start(
 @setup.opt_sample()
 @setup.opt_length()
 @setup.opt_steps()
+@click.pass_context
 def train_resume(
-    checkpoint: Path, seed: int, data: str, eval_data: str,
+    ctx: click.Context, checkpoint: Path, seed: int, data: str, eval_data: str,
     intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int
 ):
-    '''Resume training a model.'''
+    '''Resume training a model.
+
+    Data globs, --length, --intervals and --sample default to what the checkpoint's last run used.
+    '''
 
     import tmt.runtime.runtime as runtime
+
+    settings = setup.fill_recorded(ctx, runtime.recorded_settings(checkpoint))
+    data, eval_data, intervals, sample, length = (
+        settings[name] for name in ('data', 'eval_data', 'intervals', 'sample', 'length')
+    )
 
     setup.check_training(seed, intervals, sample, length, steps)
     validation.globs(train = data, eval = eval_data)
