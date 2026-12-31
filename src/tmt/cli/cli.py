@@ -86,11 +86,12 @@ def train():
 @click.option('--run', type = str, help = 'Custom run folder name')
 @click.option('--name', type = str, default = 'model', help = 'Model checkpoint name')
 @setup.opt_set()
+@setup.opt_keep_best()
 def train_start(
     config: Path, seed: int, data: str, eval_data: str,
     intervals: configs.Intervals, sample: configs.Sampling,
     length: int, steps: int,
-    bpe: Path | None, run: str | None, name: str, overrides: tuple[str, ...]):
+    bpe: Path | None, run: str | None, name: str, overrides: tuple[str, ...], keep_best: bool):
     '''Configure and train a new model.'''
 
     import tmt.runtime.checkpoint as checkpoint_tmt
@@ -112,13 +113,15 @@ def train_start(
         validation.path_notexists(checkpoint_path)
 
         status.title = 'Training model'
-        runtime.TrainingRun(
+        training = runtime.TrainingRun(
             checkpoint_path, data, eval_data, loaded_config, merges,
             seed, steps, intervals, sample,
-            resume = False, max_bytes = length, callback = status.report
-        ).run()
+            resume = False, max_bytes = length, callback = status.report, keep_best = keep_best
+        )
+        training.run()
 
     setup.done(f'Training for {steps} steps complete', checkpoint_path, status)
+    if keep_best: setup.report_best(training)
 
 @train.command('resume')
 @setup.arg_path(folder = False, exists = True, writable = True)('checkpoint', help = 'Model checkpoint path')
@@ -128,34 +131,37 @@ def train_start(
 @setup.opt_sample()
 @setup.opt_length()
 @setup.opt_steps()
+@setup.opt_keep_best()
 @click.pass_context
 def train_resume(
     ctx: click.Context, checkpoint: Path, seed: int, data: str, eval_data: str,
-    intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int
+    intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int, keep_best: bool
 ):
     '''Resume training a model.
 
-    Data globs, --length, --intervals and --sample default to what the checkpoint's last run used.
+    Data globs, --length, --intervals, --sample and --keep-best default to what the checkpoint's last run used.
     '''
 
     import tmt.runtime.runtime as runtime
 
     settings = setup.fill_recorded(ctx, runtime.recorded_settings(checkpoint))
-    data, eval_data, intervals, sample, length = (
-        settings[name] for name in ('data', 'eval_data', 'intervals', 'sample', 'length')
+    data, eval_data, intervals, sample, length, keep_best = (
+        settings[name] for name in ('data', 'eval_data', 'intervals', 'sample', 'length', 'keep_best')
     )
 
     setup.check_training(seed, intervals, sample, length, steps)
     validation.globs(train = data, eval = eval_data)
 
     with setup.Status('Training model') as status:
-        runtime.TrainingRun(
+        training = runtime.TrainingRun(
             checkpoint, data, eval_data, None, None,
             seed, steps, intervals, sample,
-            resume = True, max_bytes = length, callback = status.report
-        ).run()
+            resume = True, max_bytes = length, callback = status.report, keep_best = keep_best
+        )
+        training.run()
 
     setup.done(f'Training for {steps} steps complete', checkpoint, status)
+    if keep_best: setup.report_best(training)
 
 @train.command('inspect')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')

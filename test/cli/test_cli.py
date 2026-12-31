@@ -407,7 +407,7 @@ def test_train_start_dispatch(
     assert args[5:] == (13, 2, INTERVALS, SAMPLE)
 
     assert callable(kwargs.pop('callback'))
-    assert kwargs == {'resume': False, 'max_bytes': 8192}
+    assert kwargs == {'resume': False, 'max_bytes': 8192, 'keep_best': False}
 
 def test_train_long_path_single_line(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
@@ -439,7 +439,7 @@ def test_train_resume_dispatch(
     assert callable(kwargs.pop('callback'))
 
     assert args == (Path('model.safetensors'), *data, None, None, 13, 10000, INTERVALS, SAMPLE)
-    assert kwargs == {'resume': True, 'max_bytes': 8192}
+    assert kwargs == {'resume': True, 'max_bytes': 8192, 'keep_best': False}
 
 ## train list ##
 

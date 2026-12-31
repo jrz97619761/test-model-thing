@@ -31,7 +31,7 @@ def make_run(mock_workspace: helpers.MockWorkspace) -> MakeRun:
     def create(
         *, name: str = 'run', data: bytes = b'abcdef', updates: int = 3,
         intervals: tuple[int, ...] = (2, 100, 100, 100), resume: bool = False, seed: int = 11, max_bytes: int = 4,
-        callback: progress.Callback = progress.ignore
+        callback: progress.Callback = progress.ignore, **options: Any
     ) -> runtime.TrainingRun:
         if not mock_workspace.exists('train.bin'): mock_workspace.write('train.bin', data)
         if not mock_workspace.exists('held.bin'): mock_workspace.write('held.bin', b'WXYZ')
@@ -39,7 +39,7 @@ def make_run(mock_workspace: helpers.MockWorkspace) -> MakeRun:
         return runtime.TrainingRun(
             path, str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')),
             None if resume else helpers.MockConfig().config,
-            None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes, callback
+            None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes, callback, **options
         )
 
     return create
@@ -449,3 +449,22 @@ def test_non_finite_loss_warns_once(make_run: MakeRun, monkeypatch: pytest.Monke
     assert warnings == ['Training loss became nan at opt step 1, the run continues']
     assert manifest(run)['run']['status'] == 'complete'
     assert [row['loss'] for row in rows(run.manifest_dir / 'loss.jsonl')] == [None] * 3
+
+def test_keep_best_across_resume(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    scores = iter([5.0, 3.0, math.nan, 4.0, 3.5, 2.0])
+    monkeypatch.setattr(runtime.benchmark, 'bpb_score', lambda *args, **kwargs: {'full': {'bpb': next(scores)}})
+
+    def train(**options) -> runtime.TrainingRun:
+        run = make_run(intervals = (10, 100, 1, 100), keep_best = True, **options)
+        run.run()
+        return run
+
+    first = train(updates = 4)
+    assert (first.best['bpb'], first.best['opt_step']) == (3.0, 2)
+    assert checkpoint.load(first.best_path).model.optimizer.opt.state['step'].item() == 2
+    assert first.opt_step == 4
+
+    # a resume does not replace the kept model with a worse one
+    resumed = train(updates = 1, resume = True)
+    assert (resumed.best['bpb'], resumed.best['opt_step']) == (3.0, 2)
+    assert train(updates = 1, resume = True).best['opt_step'] == 6

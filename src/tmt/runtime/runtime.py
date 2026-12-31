@@ -109,6 +109,7 @@ def recorded_settings(path: types.FilePath) -> dict[str, Any]:
     if manifest is None: return {}
 
     settings = {}
+    if manifest['training'].get('keep_best'): settings['keep_best'] = True
 
     if (data := manifest.get('data')) is not None:
         validation.instance(data, dict, 'manifest.data')
@@ -141,7 +142,7 @@ def run_manifest(
     
     completed: int, initial_opt_step: int, opt_step: int,
     start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str, param_count: int,
-    made_with: dict[str, Any]
+    made_with: dict[str, Any], options: dict[str, Any] = {}
 ) -> dict[str, Any]:
     return {
         'model': checkpoint.validate_config(config).dump(),
@@ -162,6 +163,7 @@ def run_manifest(
             'seed': seed,
             'updates': updates,
             'resume': resume,
+            **options
         },
         'intervals': intervals._asdict(),
         'sampling': sampling._asdict(),
@@ -189,7 +191,8 @@ class TrainingRun:
             path: types.FilePath, data: types.FilePath, eval_data: types.FilePath,
             config: configs.Config | None, merges: tokenizers.Merges | None, seed: int, updates: int,
             intervals: configs.Intervals, sampling: configs.Sampling,
-            resume: bool = False, max_bytes: int = -1, callback: progress.Callback = progress.ignore
+            resume: bool = False, max_bytes: int = -1, callback: progress.Callback = progress.ignore,
+            keep_best: bool = False
         ):
         TrainingRun.validate(seed, updates, intervals, sampling)
         callback(progress.Progress('loading'))
@@ -251,6 +254,10 @@ class TrainingRun:
         self.nll_sum = 0.0
         self.nll_bytes = 0
         self.loss_components = {}
+
+        self.keep_best = keep_best
+        self.best_path = self.checkpoint.with_name(f'{self.checkpoint.stem}.best.safetensors')
+        self.best = self.recorded_best() if keep_best and resume else None
 
         self.stamp = Stamp(files.stamp('iso'), files.stamp('file'))
         self.start = self.last_report = time.perf_counter()
@@ -358,9 +365,32 @@ class TrainingRun:
             callback = lambda event: self.notify('evaluating', event.count)
         )
         self.report('eval.jsonl', bpb)
-        self.check_finite(bpb['full']['bpb'], 'Eval bpb')
+        self.check_finite(score := bpb['full']['bpb'], 'Eval bpb')
+
+        if self.keep_best and math.isfinite(score) and (self.best is None or score < self.best['bpb']): self.save_best(score)
 
         self.evaluated = self.completed
+
+    def recorded_best(self) -> dict[str, Any] | None:
+        '''The best score an earlier run kept, if its checkpoint exists and it was scored on the same data.'''
+        record = self.manifest_dir / 'best.json'
+        if not (record.is_file() and self.best_path.is_file()): return None
+
+        best = files.read_json(record)
+        validation.instance(best, dict, 'best.json')
+        validation.number(best.get('bpb'), 'best.json bpb')
+
+        same = (best.get('files'), best.get('max_bytes')) == (self.eval_files.filenames(), self.max_bytes)
+        return best if same else None
+
+    def save_best(self, score: float) -> None:
+        self.notify('saving best')
+        checkpoint.save(self.best_path, self.model, self.config, self.model.tokenizer.mergelist())
+
+        self.best = files.write_json(self.manifest_dir / 'best.json', {
+            'bpb': score, 'opt_step': self.opt_step,
+            'files': self.eval_files.filenames(), 'max_bytes': self.max_bytes
+        })
 
     def save(self) -> None:
         self.notify('saving')
@@ -377,7 +407,8 @@ class TrainingRun:
 
             self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
             self.stamp.iso, str(self.checkpoint.resolve()) if saved else None,
-            self.status, self.error_type, self.error_msg, self.model.count(), self.environment
+            self.status, self.error_type, self.error_msg, self.model.count(), self.environment,
+            {'keep_best': True} if self.keep_best else {}
         ))
 
     # training

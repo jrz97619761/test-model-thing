@@ -91,6 +91,11 @@ opt_set = functools.partial(
     help = 'Change a config setting, such as core.dim=64 (can be set multiple times)'
 )
 
+opt_keep_best = functools.partial(
+    click.option, '--keep-best/--no-keep-best', default = False,
+    help = 'Also keep the checkpoint with the lowest eval bpb, so the eval data is no longer held out for that file'
+)
+
 DATA_ROLES = {
     'train': ('--data', 'data/train/**', 'Training document glob'),
     'eval': ('--eval-data', 'data/eval/**', 'Held-out evaluation document glob'),
@@ -133,6 +138,7 @@ def fill_recorded(ctx: click.Context, recorded: dict[str, Any]) -> dict[str, Any
 
         for name, value in taken.items():
             words.append(flags[name])
+            if value is True: continue
             words.extend(shlex.quote(str(item)) for item in (value if isinstance(value, tuple) else (value, )))
 
         console().print(f'From the last run\'s manifest: {escape(' '.join(words))}', soft_wrap = True)
@@ -305,6 +311,13 @@ def wipe(folder: Path, status: Status) -> None:
 def done(message: str, path: Path | None, status: Status) -> None:
     where = '' if path is None else f'\nPath: [bold]{escape(str(path.resolve()))}[/bold]'
     console().print(f'[green]{message} in {status.elapsed:.2f}s.{where}[/green]', soft_wrap = True)
+
+def report_best(training) -> None:
+    if training.best is None: return
+    console().print(
+        f'Best: {escape(str(training.best_path.resolve()))} (bpb {training.best['bpb']:.4f} at opt step {training.best['opt_step']})',
+        soft_wrap = True, highlight = False
+    )
 
 def stdout_is_terminal() -> bool: return sys.stdout.isatty()
 def binary_stdout() -> BinaryIO: return sys.stdout.buffer
