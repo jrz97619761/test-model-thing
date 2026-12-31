@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import typing
 
 from tmt.util import validation
@@ -388,3 +389,11 @@ def override(config: Config, changes: dict[SettingPath, Any]) -> Config:
         node[path[-1]] = value
 
     return Config.parse(data)
+
+def grid_size(grid: Grid) -> int:
+    '''How many combinations of values a grid holds.'''
+    def size(node: Any) -> int: return math.prod(map(size, node.values())) if isinstance(node, dict) else len(node)
+
+    return size({key: value for key, value in grid.items() if key != 'custom'}) * math.prod(
+        size(entry['data']) for entry in grid.get('custom', [])
+    )

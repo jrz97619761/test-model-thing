@@ -88,7 +88,7 @@ def test_version_editable_no_git(
 COMMANDS = [
     (), ('init', ), ('tokenizer', ), ('tokenizer', 'convert'), ('train', ), ('train', 'start'), ('train', 'resume'),
     ('train', 'inspect'), ('train', 'list'), ('bench', ), ('bench', 'eval'), ('bench', 'bench'), ('generate', ),
-    ('sweep', ), ('runs', ),
+    ('sweep', ), ('runs', ), ('config', ), ('config', 'grid'),
 ]
 
 ## help ##

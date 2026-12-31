@@ -187,6 +187,44 @@ def train_list(module: str):
     for name, entry in registry.items():
         console.print(f'[bold cyan]{escape(name)}:[/bold cyan] {escape(entry.desc)}')
 
+@click.group('config')
+def config_group():
+    '''Build config files.'''
+    pass
+
+@config_group.command('grid')
+@click.argument(
+    'paths', nargs = -1, required = True, type = click.Path(path_type = Path, exists = True, dir_okay = False),
+    help = 'Model config paths'
+)
+@click.option('--seed', 'seeds', type = int, multiple = True, help = 'RNG seed to repeat every candidate with (can be set multiple times)')
+def config_grid(paths: tuple[Path, ...], seeds: tuple[int, ...]):
+    '''Print the sweep grid that covers the given configs.
+
+    Each setting lists every value it takes in them. A sweep runs all combinations, which can be more
+    candidates than configs. hparams are included only when the configs differ in them.
+    '''
+
+    import json
+    import tmt.runtime.checkpoint as checkpoint_tmt
+
+    for seed in seeds: validation.seed(seed, '--seed')
+    loaded = [checkpoint_tmt.load_config(path) for path in paths]
+
+    sections = ['core', 'modules', 'custom']
+    if len({config.hparams for config in loaded}) > 1: sections.append('hparams')
+
+    grid = configs.create_grid(loaded, seeds, sections)
+    click.echo(json.dumps(grid, indent = 4))
+
+    combinations = configs.grid_size({key: value for key, value in grid.items() if key != 'seed'})
+    repeats = max(len(seeds), 1)
+
+    setup.console().print(
+        f'{len(loaded)} configs -> {combinations} combinations x {repeats} seeds = {combinations * repeats} candidates',
+        soft_wrap = True, highlight = False
+    )
+
 @click.group()
 def bench():
     '''Benchmark a model checkpoint.'''
@@ -368,7 +406,7 @@ def sweep(
 # registration
 
 for cmd in (
-    init, tokenizer, train, runs, bench, generate, sweep
+    init, tokenizer, train, runs, config_group, bench, generate, sweep
 ): setup.tmt.add_command(cmd)
 
 @setup.wrap

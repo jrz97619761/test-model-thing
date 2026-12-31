@@ -9,6 +9,8 @@ import pytest
 
 import helpers.util as helpers
 
+from tmt.runtime import runtime
+
 INTERVALS = (100, 500, 1000, 500)
 SAMPLE = ('The ', 11, 256)
 LONG = 'long' * 30
@@ -876,3 +878,20 @@ def test_train_start_overrides(base_workspace: helpers.MockWorkspace, run_cli: h
 
     assert run_cli(*TRAIN_START, '--run', 'q', '--set', 'core.dim=big').error('config.core.dim')
     assert not base_workspace.exists('runs/q')
+
+## config grid ##
+
+def test_config_grid(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    mock = helpers.MockConfig()
+    wide = mock.override({'core.dim': 8, 'custom.tmt0.spread': 2})
+    base_workspace.write('wide.json', json.dumps(wide.config.dump()))
+
+    result = run_cli('config', 'grid', 'model.json', 'wide.json', '--seed', '11', '--seed', '22')
+    assert result.zero(), result.stderr
+    assert '2 configs -> 4 combinations x 2 seeds = 8 candidates' in result.stderr
+
+    # a sweep accepts what it prints
+    grid = json.loads(result.stdout)
+    assert 'hparams' not in grid and grid['seed'] == [11, 22]
+    axes = runtime.validate_grid(grid, mock.config)
+    assert (axes[('core', 'dim')], axes[('custom', 'tmt0', 'spread')]) == ([4, 8], [4, 2])
