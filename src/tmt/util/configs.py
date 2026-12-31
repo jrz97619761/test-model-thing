@@ -390,6 +390,20 @@ def override(config: Config, changes: dict[SettingPath, Any]) -> Config:
 
     return Config.parse(data)
 
+def flatten_settings(model: dict[str, Any]) -> dict[str, Any]:
+    '''A config as dotted paths, the names --set and sweep grids use.'''
+    flat = {}
+
+    def walk(node: dict[str, Any], path: str) -> None:
+        for key, value in node.items():
+            if isinstance(value, dict): walk(value, f'{path}{key}.')
+            else: flat[path + key] = value
+
+    walk({key: value for key, value in model.items() if key != 'custom'}, '')
+    for entry in model.get('custom', []): walk(entry['data'], f'custom.{entry['type']}.')
+
+    return flat
+
 def grid_size(grid: Grid) -> int:
     def size(node: Any) -> int: return math.prod(map(size, node.values())) if isinstance(node, dict) else len(node)
 

@@ -103,13 +103,44 @@ def read_manifest(path: types.FilePath) -> dict[str, Any] | None:
 
     return data
 
+def best_path(path: types.FilePath) -> Path:
+    path = Path(path)
+    return path.with_name(f'{path.stem}.best.safetensors')
+
+def kept_by(path: types.FilePath) -> Path | None:
+    '''The checkpoint whose --keep-best a <name>.best file is named after, if that run has a manifest.'''
+    path = Path(path)
+    if not path.stem.endswith('.best'): return None
+
+    owner = path.with_name(f'{path.stem.removesuffix('.best')}.safetensors')
+    return owner if (manifest_dir(owner) / 'manifest.json').is_file() else None
+
+def settings_source(path: types.FilePath) -> Path | None:
+    '''The checkpoint whose manifest describes this one: itself, or for a kept best without one, its owner.'''
+    return Path(path) if (manifest_dir(path) / 'manifest.json').is_file() else kept_by(path)
+
+def recorded_reporting(record: dict[str, Any], name: str) -> dict[str, Any]:
+    settings = {}
+
+    for option, key, cls in (('intervals', 'intervals', configs.Intervals), ('sample', 'sampling', configs.Sampling)):
+        if (values := record.get(key)) is None: continue
+
+        validation.instance(values, dict, f'{name}.{key}')
+        validation.key_difference(values, cls._fields, f'{name}.{key}')
+        settings[option] = cls(**values)
+
+    return settings
+
 def recorded_settings(path: types.FilePath) -> dict[str, Any]:
     '''The data and reporting settings of the checkpoint's last run, named as train resume names them.'''
-    manifest = read_manifest(path)
-    if manifest is None: return {}
+    if (source := settings_source(path)) is None: return {}
 
+    with validation.from_file(manifest_dir(source) / 'manifest.json'):
+        return manifest_settings(read_manifest(source), keep_best = source == Path(path))
+
+def manifest_settings(manifest: dict[str, Any], keep_best: bool) -> dict[str, Any]:
     settings = {}
-    if manifest['training'].get('keep_best'): settings['keep_best'] = True
+    if keep_best and manifest['training'].get('keep_best'): settings['keep_best'] = True
 
     if (data := manifest.get('data')) is not None:
         validation.instance(data, dict, 'manifest.data')
@@ -122,14 +153,20 @@ def recorded_settings(path: types.FilePath) -> dict[str, Any]:
         validation.number(budget, 'manifest.data.eval.max_bytes', floats = False)
         if budget > 0: settings['length'] = budget  # a library run can read whole files, which no --length says
 
-    for name, key, record in (('intervals', 'intervals', configs.Intervals), ('sample', 'sampling', configs.Sampling)):
-        if (values := manifest.get(key)) is None: continue
+    return {**settings, **recorded_reporting(manifest, 'manifest')}
 
-        validation.instance(values, dict, f'manifest.{key}')
-        validation.key_difference(values, record._fields, f'manifest.{key}')
-        settings[name] = record(**values)
+# kept best
 
-    return settings
+def read_best(path: types.FilePath) -> dict[str, Any] | None:
+    record = manifest_dir(path) / 'best.json'
+    if not record.is_file(): return None
+
+    with validation.from_file(record):
+        best = files.read_json(record)
+        validation.instance(best, dict, 'best.json')
+        validation.number(best.get('bpb'), 'best.json bpb')
+
+    return best
 
 # training run
 
@@ -240,13 +277,24 @@ class TrainingRun:
         )
 
         self.environment = environment.record(model.classes(self.config), [*self.files.filenames(), *self.eval_files.filenames()])
+        self.eval_identity = environment.data_identity(self.eval_files.filenames(), self.environment['data'], self.max_bytes)
+
+        # the kept best, checked before anything is written
+
+        self.checkpoint = Path(path)
+        self.manifest_dir = manifest_dir(self.checkpoint)
+
+        self.keep_best = keep_best
+        self.best_path = best_path(self.checkpoint)
+        self.best = self.recorded_best() if keep_best else None
+
+        self.owner = kept_by(self.checkpoint) if resume else None
+        if self.owner is not None and (manifest_dir(self.owner) / 'best.json').is_file():
+            callback(progress.Progress(warning = f'Resuming overwrites {path}, the best checkpoint kept by {self.owner}'))
 
         # directories
 
-        self.checkpoint = Path(path)
         self.checkpoint.parent.mkdir(parents = True, exist_ok = True)
-
-        self.manifest_dir = manifest_dir(self.checkpoint)
         self.manifest_dir.mkdir(parents = True, exist_ok = True)
 
         self.sample_dir = self.manifest_dir / 'samples' / files.stamp('file')
@@ -263,9 +311,7 @@ class TrainingRun:
 
         self.time_limit = time_limit
         self.trained = 0.0  # seconds spent on training steps alone, measured only under a time limit
-        self.keep_best = keep_best
-        self.best_path = self.checkpoint.with_name(f'{self.checkpoint.stem}.best.safetensors')
-        self.best = self.recorded_best() if keep_best and resume else None
+        self.saved_step: int | None = None
 
         self.stamp = Stamp(files.stamp('iso'), files.stamp('file'))
         self.start = self.last_report = time.perf_counter()
@@ -373,7 +419,7 @@ class TrainingRun:
             self.model, list(self.eval_files.get(self.max_bytes)),
             callback = lambda event: self.notify('evaluating', event.count)
         )
-        self.report('eval.jsonl', bpb)
+        self.report('eval.jsonl', {**bpb, 'data': self.eval_identity})
         self.check_finite(score := bpb['full']['bpb'], 'Eval bpb')
 
         if self.keep_best and math.isfinite(score) and (self.best is None or score < self.best['bpb']): self.save_best(score)
@@ -381,29 +427,44 @@ class TrainingRun:
         self.evaluated = self.completed
 
     def recorded_best(self) -> dict[str, Any] | None:
-        '''The best score an earlier run kept, if its checkpoint exists and it was scored on the same data.'''
-        record = self.manifest_dir / 'best.json'
-        if not (record.is_file() and self.best_path.is_file()): return None
+        '''The best an earlier run kept, unless it was scored on other data. Refuses to replace any other file.'''
+        if not self.best_path.exists(): return None
 
-        best = files.read_json(record)
-        validation.instance(best, dict, 'best.json')
-        validation.number(best.get('bpb'), 'best.json bpb')
+        best = read_best(self.checkpoint) if self.resume else None
+        validation.require(
+            best is not None and best.get('sha256') == environment.data_hashes([self.best_path])[str(self.best_path)]['sha256'],
+            lambda: f'--keep-best would replace {texts.escape(self.best_path)}, which is not a best this run saved. '
+            'Move that file or pass --no-keep-best'
+        )
 
-        same = (best.get('files'), best.get('max_bytes')) == (self.eval_files.filenames(), self.max_bytes)
-        return best if same else None
+        if best.get('data') == self.eval_identity: return best
+
+        self.callback(progress.Progress(
+            warning = f'The eval data is not what the kept best (bpb {best['bpb']:.4f}) was scored on, starting a new best'
+        ))
+        return None
 
     def save_best(self, score: float) -> None:
         self.notify('saving best')
         checkpoint.save(self.best_path, self.model, self.config, self.model.tokenizer.mergelist())
 
+        # a manifest under the best's own name describes weights that are gone now
+        stale = manifest_dir(self.best_path) / 'manifest.json'
+        if stale.is_file(): stale.rename(stale.with_name(f'manifest_old_{self.stamp.file}.json'))
+
         self.best = files.write_json(self.manifest_dir / 'best.json', {
             'bpb': score, 'opt_step': self.opt_step,
-            'files': self.eval_files.filenames(), 'max_bytes': self.max_bytes
+            'files': self.eval_files.filenames(), 'max_bytes': self.max_bytes, 'data': self.eval_identity,
+            'sha256': environment.data_hashes([self.best_path])[str(self.best_path)]['sha256']
         })
 
     def save(self) -> None:
         self.notify('saving')
         checkpoint.save(self.checkpoint, self.model, self.config, self.model.tokenizer.mergelist())
+        self.saved_step = self.opt_step
+
+        # the owner's record would now claim a score this file no longer holds
+        if self.owner is not None: (manifest_dir(self.owner) / 'best.json').unlink(missing_ok = True)
 
         self.write_manifest()
 
@@ -507,6 +568,9 @@ class TrainingRun:
                     with log.open('a'): pass
                 else:
                     files.write_text(log, '')
+
+            # a record left by an earlier run of this name would let a resume replace that run's best
+            if not self.resume: (self.manifest_dir / 'best.json').unlink(missing_ok = True)
 
             self.write_manifest(saved = self.resume)
 
@@ -644,6 +708,10 @@ def sweep_candidate(
 
     return SweepCandidate(index, run_seed, configs.override(config, overrides))
 
+def candidate_path(output: Path, name: str, index: int) -> Path:
+    run = f'{name}_{index:04d}'
+    return output / run / f'{run}.safetensors'
+
 def sweep_run(
     candidate: SweepCandidate, output: Path, name: str,
     data: checkpoint.ByteFiles, eval_data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
@@ -652,17 +720,11 @@ def sweep_run(
     callback: progress.Callback = progress.ignore, merges: tokenizers.Merges | None = None,
     time_limit: float | None = None
 ) -> SweepRun:
-    run_path = output / f'{name}_{candidate.index:04d}'
-    run_path.mkdir(parents = True, exist_ok = True)
+    checkpoint_dir = candidate_path(output, name, candidate.index)
 
-    manifest_dir = run_path / 'manifest' / f'{name}_{candidate.index:04d}'
-    manifest_dir.mkdir(parents = True, exist_ok = True)
-    files.write_json(
-        manifest_dir / 'model.json',
-        checkpoint.validate_config(candidate.config).dump()
-    )
-
-    checkpoint_dir = run_path / f'{name}_{candidate.index:04d}.safetensors'
+    folder = manifest_dir(checkpoint_dir)
+    folder.mkdir(parents = True, exist_ok = True)
+    files.write_json(folder / 'model.json', checkpoint.validate_config(candidate.config).dump())
 
     training = TrainingRun(
         checkpoint_dir, data.pattern, eval_data.pattern,
@@ -710,26 +772,113 @@ def sweep_best(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
 def tokenizer_hash(merges: tokenizers.Merges | None) -> str | None:
     return None if merges is None else hashlib.sha256(json.dumps(merges).encode()).hexdigest()
 
+def read_sweep(output: Path) -> dict[str, Any]:
+    with validation.from_file(output / 'sweep.json'):
+        recorded = files.read_json(output / 'sweep.json')
+        validation.instance(recorded, dict, 'sweep.json')
+        for key in ('model', 'training', 'data'): validation.instance(recorded.get(key), dict, f'sweep.json {key}')
+
+        for role in ('train', 'eval', 'dev'):
+            validation.instance(recorded['data'].get(role), dict, f'sweep.json data.{role}')
+            validation.instance(recorded['data'][role].get('files'), list, f'sweep.json data.{role}.files')
+
+    validation.require(
+        'name' in recorded and 'environment' in recorded,
+        f'The sweep in {texts.escape(output)} was made by an older tmt and cannot be resumed'
+    )
+
+    return recorded
+
+def recorded_sweep_settings(output: types.FilePath) -> dict[str, Any]:
+    output = Path(output)
+    if not (output / 'sweep.json').is_file(): return {}  # the resume itself reports the missing file
+
+    recorded = read_sweep(output)
+    with validation.from_file(output / 'sweep.json'): return recorded_reporting(recorded, 'sweep.json')
+
+def sweep_differences(recorded: dict[str, Any], expected: dict[str, Any]) -> list[str]:
+    differing = []
+
+    if recorded['name'] != expected['name']: differing.append(f'--name (was {recorded['name']})')
+    if recorded.get('tokenizer') != expected['tokenizer']: differing.append('--bpe')
+    if recorded.get('grid') != expected['grid']: differing.append('GRID')
+
+    was, now = (configs.flatten_settings(record['model']) for record in (recorded, expected))
+    differing += [f'{key} (was {json.dumps(was.get(key))})' for key in was | now if was.get(key) != now.get(key)]
+
+    for key, flag in (('seed', 'SEED'), ('updates', '--steps'), ('time_limit', '--time-limit')):
+        if key == 'seed' and 'seed' in expected['grid']: continue  # no candidate uses SEED
+        if (value := recorded['training'].get(key)) != expected['training'].get(key):
+            differing.append(f'{flag} (was {'unset' if value is None else value})')
+
+    budget = recorded['data']['eval'].get('max_bytes')
+    if budget != expected['data']['eval']['max_bytes']: differing.append(f'--length (was {budget})')
+
+    old, new = recorded['environment'], expected['environment']
+
+    for role, flag in (('train', '--data'), ('eval', '--eval-data'), ('dev', '--dev-data')):
+        was, now = (
+            environment.data_identity(record['data'][role]['files'], made['data'])
+            for record, made in ((recorded, old), (expected, new))
+        )
+        if was != now: differing.append(f'{flag} files')
+
+    differing += [f'the code of {name}' for name, value in new['sources'].items() if old['sources'].get(name) != value]
+
+    return differing
+
 def finished_rows(output: Path, expected: dict[str, Any]) -> list[dict[str, Any]]:
     '''The candidates a sweep folder already holds, once its settings are known to match this sweep's.'''
     validation.path_file(output / 'sweep.json')
-    recorded = files.read_json(output / 'sweep.json')
-    validation.instance(recorded, dict, 'sweep.json')
 
     expected = json.loads(json.dumps(expected))  # compare as written
-    differing = [key for key in ('name', 'model', 'grid', 'data', 'training', 'tokenizer') if recorded.get(key) != expected[key]]
+    differing = sweep_differences(read_sweep(output), expected)
     validation.require(
         not differing,
-        lambda: f'--resume needs the settings of the sweep in {texts.escape(output)}, but these differ: {', '.join(differing)}'
+        lambda: f'--resume needs the settings of the sweep in {texts.escape(output)}, but these differ: {texts.escape(', '.join(differing))}'
     )
 
     rows = files.read_jsonl(output / 'results.jsonl')
     validation.require(
-        all(isinstance(row.get('run'), dict) and 'index' in row['run'] and 'eval' in row for row in rows),
+        all(
+            isinstance(row.get('run'), dict) and isinstance(row['run'].get('index'), int)
+            and isinstance(row.get('training'), dict) and 'model' in row and 'eval' in row
+            for row in rows
+        ),
         f'results.jsonl in {texts.escape(output)} has rows that are not sweep results'
     )
 
     return rows
+
+class NumberedSweep(NamedTuple):
+    candidates: list[SweepCandidate]
+    labels: list[str]
+    finished: list[dict[str, Any]]  # the rows that belong to a candidate
+
+def number_as_recorded(candidates: list[SweepCandidate], labels: list[str], rows: list[dict[str, Any]]) -> NumberedSweep:
+    '''A result belongs to the candidate with its config and seed, which keeps the number it was saved under.
+    The rest take the free numbers, so a reordered grid never trains over a finished checkpoint.'''
+    unmatched = list(rows)
+    indexes: list[int | None] = []
+
+    for candidate in candidates:
+        made = (json.loads(json.dumps(checkpoint.validate_config(candidate.config).dump())), candidate.seed)
+        row = next((row for row in unmatched if (row['model'], row['training'].get('seed')) == made), None)
+
+        if row is not None: unmatched.remove(row)
+        indexes.append(None if row is None else row['run']['index'])
+
+    free = iter(sorted(set(range(1, len(candidates) + 1)) - set(indexes)))
+    numbered = [
+        (candidate._replace(index = next(free) if index is None else index), label)
+        for candidate, label, index in zip(candidates, labels, indexes)
+    ]
+    numbered.sort(key = lambda pair: pair[0].index)
+
+    return NumberedSweep(
+        [candidate for candidate, _ in numbered], [label for _, label in numbered],
+        [row for row in rows if not any(row is other for other in unmatched)]  # a duplicate equals its original
+    )
 
 class SweepPlan(NamedTuple):
     '''Everything a sweep works out, and checks, before it writes anything.'''
@@ -741,6 +890,7 @@ class SweepPlan(NamedTuple):
     params: list[int | None]
     errors: list[str | None]    # why a candidate failed its preflight
     finished: list[dict[str, Any]]  # results a resumed sweep already has
+    made_with: dict[str, Any]   # the code and data behind the sweep
 
     data: checkpoint.ByteFiles
     eval_data: checkpoint.ByteFiles
@@ -777,16 +927,8 @@ def plan_sweep(
     dev_files = checkpoint.ByteFiles(dev_data).validate(max_bytes, 'dev')
 
     output = Path(output_path)
-    finished = []
 
-    if resume:
-        finished = finished_rows(output, sweep_manifest(
-            config, grid,
-            train_files, eval_files, dev_files,
-            seed, updates, intervals, sampling, max_bytes,
-            0, 0, '', '', '', '', name, tokenizer_hash(merges), {}, training_options(False, time_limit)
-        ))
-    else:
+    if not resume:
         validation.expectall([
             lambda: validation.path_notexists(output),
             lambda: validation.path_empty(output)
@@ -800,6 +942,22 @@ def plan_sweep(
 
     varied = [index for index, path in enumerate(paths) if len(axes[path]) > 1 and path != ('seed', )]
     labels = [', '.join(f'{'.'.join(paths[i])}={json.dumps(values[i])}' for i in varied) for values in combinations]
+
+    used = {key: cls for candidate in candidates for key, cls in model.classes(candidate.config).items()}
+    made_with = environment.record(used, [path for each in (train_files, eval_files, dev_files) for path in each.filenames()])
+
+    finished = []
+    if resume:
+        rows = finished_rows(output, sweep_manifest(
+            config, grid,
+            train_files, eval_files, dev_files,
+            seed, updates, intervals, sampling, max_bytes,
+            0, 0, '', '', '', '', name, tokenizer_hash(merges), made_with, training_options(False, time_limit)
+        ))
+        candidates, labels, finished = number_as_recorded(candidates, labels, rows)
+
+        for row in finished:  # the folder may have moved since these were written
+            row['run']['checkpoint'] = str(candidate_path(output, name, row['run']['index']).resolve())
 
     held = [list(files_.get(max_bytes)) for files_ in (eval_files, dev_files)]
     params: list[int | None] = []
@@ -823,7 +981,7 @@ def plan_sweep(
             params.append(None)
             errors.append(check.describe(error))
 
-    return SweepPlan(config, grid, candidates, labels, params, errors, finished, train_files, eval_files, dev_files, output)
+    return SweepPlan(config, grid, candidates, labels, params, errors, finished, made_with, train_files, eval_files, dev_files, output)
 
 def describe_candidate(label: str, seed: int) -> str: return ', '.join(filter(None, (label, f'seed={seed}')))
 
@@ -865,6 +1023,9 @@ def sweep(
     rows = list(plan.finished)
     done = plan.done
     if resume:  # drops any line a stopped sweep left half written
+        if extra := len(files.read_jsonl(output / 'results.jsonl')) - len(rows):
+            callback(progress.Progress(warning = f'Removing {extra} repeated row(s) from results.jsonl'))
+
         files.write_text(output / 'results.jsonl', ''.join(json.dumps(files.nullify(row)) + '\n' for row in rows))
 
     completed, current, failures = len(rows), 0, 0
@@ -879,12 +1040,8 @@ def sweep(
             train_files, eval_files, dev_files,
             seed, updates, intervals, sampling, max_bytes,
             completed, current, start, status, error_type, error_msg,
-            name, tokenizer_hash(merges), made_with, training_options(False, time_limit)
+            name, tokenizer_hash(merges), plan.made_with, training_options(False, time_limit)
         ))
-
-    used = {key: cls for candidate in plan.candidates for key, cls in model.classes(candidate.config).items()}
-    paths = [path for each in (train_files, eval_files, dev_files) for path in each.filenames()]
-    made_with = environment.record(used, paths)
 
     def record_failure(candidate: SweepCandidate, label: str, kind: str, message: str) -> None:
         nonlocal failures

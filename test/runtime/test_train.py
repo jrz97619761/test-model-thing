@@ -32,13 +32,13 @@ def make_run(mock_workspace: helpers.MockWorkspace) -> MakeRun:
     def create(
         *, name: str = 'run', data: bytes = b'abcdef', updates: int = 3,
         intervals: tuple[int, ...] = (2, 100, 100, 100), resume: bool = False, seed: int = 11, max_bytes: int = 4,
-        callback: progress.Callback = progress.ignore, **options: Any
+        callback: progress.Callback = progress.ignore, held: str = 'held.bin', **options: Any
     ) -> runtime.TrainingRun:
         if not mock_workspace.exists('train.bin'): mock_workspace.write('train.bin', data)
         if not mock_workspace.exists('held.bin'): mock_workspace.write('held.bin', b'WXYZ')
         path = mock_workspace.get(f'{name}/model.safetensors')
         return runtime.TrainingRun(
-            path, str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')),
+            path, str(mock_workspace.get('train.bin')), str(mock_workspace.get(held)),
             None if resume else helpers.MockConfig().config,
             None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes, callback, **options
         )
@@ -469,6 +469,66 @@ def test_keep_best_across_resume(make_run: MakeRun, monkeypatch: pytest.MonkeyPa
     resumed = train(updates = 1, resume = True)
     assert (resumed.best['bpb'], resumed.best['opt_step']) == (3.0, 2)
     assert train(updates = 1, resume = True).best['opt_step'] == 6
+
+@pytest.fixture
+def keep_best(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch) -> Callable[..., runtime.TrainingRun]:
+    def train(score: float, **options: Any) -> runtime.TrainingRun:
+        monkeypatch.setattr(runtime.benchmark, 'bpb_score', lambda *args, **kwargs: {'full': {'bpb': score}})
+        run = make_run(updates = 1, intervals = (10, 100, 100, 100), **{'keep_best': True, **options})
+        run.run()
+        return run
+
+    return train
+
+def test_keep_best_follows_moved_eval_data(mock_workspace: helpers.MockWorkspace, keep_best: Callable[..., runtime.TrainingRun]):
+    keep_best(3.0)
+    mock_workspace.write('moved.bin', mock_workspace.read('held.bin', binary = True))
+
+    assert keep_best(4.0, resume = True, held = 'moved.bin').best['bpb'] == 3.0
+
+@pytest.mark.parametrize(('held', 'options'), [
+    (b'QRST', {}), (b'WXYZ', {'max_bytes': 3}),
+], ids = ['rewritten', 'budget'])
+def test_keep_best_starts_over_on_other_eval_data(
+    mock_workspace: helpers.MockWorkspace, keep_best: Callable[..., runtime.TrainingRun],
+    held: bytes, options: dict[str, Any]
+):
+    keep_best(3.0)
+    mock_workspace.write('held.bin', held)
+
+    events = []
+    resumed = keep_best(4.0, resume = True, callback = events.append, **options)
+
+    assert resumed.best['bpb'] == 4.0
+    assert len([event.warning for event in events if event.warning]) == 1
+
+def test_keep_best_replaces_a_missing_file(keep_best: Callable[..., runtime.TrainingRun]):
+    keep_best(3.0).best_path.unlink()
+    resumed = keep_best(4.0, resume = True)
+
+    assert resumed.best['bpb'] == 4.0 and resumed.best_path.is_file()
+
+@pytest.mark.parametrize('case', ['no-record', 'old-record', 'other-file', 'fresh-start', 'restarted'])
+def test_keep_best_never_replaces_another_best(
+    keep_best: Callable[..., runtime.TrainingRun], monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    case: str
+):
+    first = keep_best(3.0)
+
+    match case:
+        case 'no-record': (first.manifest_dir / 'best.json').unlink()
+        case 'old-record':  # one that does not say which file it describes
+            kept_keys = {key: value for key, value in first.best.items() if key not in ('data', 'sha256')}
+            files.write_json(first.manifest_dir / 'best.json', kept_keys)
+        case 'other-file': first.best_path.write_bytes(first.best_path.read_bytes() + b' ')
+        case 'fresh-start': first.checkpoint.unlink()
+        case 'restarted': keep_best(5.0, keep_best = False)  # a new model under the same name, without --keep-best
+
+    kept = first.best_path.read_bytes()
+    monkeypatch.setattr(runtime.model.Model, 'train_step', forbid_call)
+
+    with pytest.raises(TMTError, match = 'is not a best this run saved'): keep_best(2.0, resume = case != 'fresh-start')
+    assert first.best_path.read_bytes() == kept
 
 def test_time_limit_counts_training_steps_only(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     clock = itertools.count()

@@ -79,7 +79,7 @@ def code() -> dict[str, Any]:
         'python': platform.python_version(), 'mlx': mlx, 'device': str(mx.default_device())
     }
 
-# a run
+# hashes
 
 @functools.cache
 def source_hash(cls: type) -> str:
@@ -98,6 +98,15 @@ def data_hashes(paths: Iterable[types.FilePath]) -> dict[str, dict[str, Any]]:
         hashes[str(path)] = {'bytes': stat.st_size, 'sha256': file_hash(str(path), stat.st_size, stat.st_mtime_ns)}
 
     return hashes
+
+# data identity
+
+def data_identity(paths: list[str], hashes: dict[str, Any], max_bytes: int | None = None) -> str:
+    '''One name for data and byte budget: a moved copy keeps it and a rewritten file changes it.'''
+    described = json.dumps([[hashes[path]['sha256'] for path in paths], max_bytes])
+    return f'sha256:{hashlib.sha256(described.encode()).hexdigest()}'
+
+# a run
 
 def record(classes: dict[str, type], paths: Iterable[types.FilePath]) -> dict[str, Any]:
     '''The code, command line, blocks and data behind a result. `classes` are the blocks and loss it used.'''

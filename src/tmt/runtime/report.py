@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from tmt.runtime import runtime
 
-from tmt.util import validation, files
+from tmt.util import validation, files, configs, environment
 from tmt.util.base import types, errors
 
 import dataclasses
@@ -18,7 +18,7 @@ from typing import Any, NamedTuple
 
 class Score(NamedTuple):
     bpb: float      # NaN once the model has diverged
-    on: tuple       # the files and byte budget it was measured on, since other scores do not compare
+    on: str         # the data identity it was measured on, since other scores do not compare
 
 @dataclasses.dataclass
 class Run:
@@ -49,20 +49,6 @@ class Run:
 def number(value: Any) -> float:
     return math.nan if value is None else float(value)  # logs hold NaN as null
 
-def flatten_settings(model: dict[str, Any]) -> dict[str, Any]:
-    '''A config as dotted paths, the names --set and sweep grids use.'''
-    flat = {}
-
-    def walk(node: dict[str, Any], path: str) -> None:
-        for key, value in node.items():
-            if isinstance(value, dict): walk(value, f'{path}{key}.')
-            else: flat[path + key] = value
-
-    walk({key: value for key, value in model.items() if key != 'custom'}, '')
-    for entry in model.get('custom', []): walk(entry['data'], f'custom.{entry['type']}.')
-
-    return flat
-
 # loading
 
 def find(paths: Iterable[types.FilePath]) -> list[Path]:
@@ -84,8 +70,11 @@ def sweep_scores(sweep: Path) -> dict[tuple[str, str], Score]:
     '''Dev scores a sweep folder recorded, by run folder and checkpoint name, so a moved sweep still matches.'''
     if not (sweep / 'sweep.json').is_file(): return {}
 
-    dev = files.read_json(sweep / 'sweep.json')['data']['dev']
-    on = (tuple(dev['files']), dev['max_bytes'])
+    record = files.read_json(sweep / 'sweep.json')
+    if 'environment' not in record: return {}  # no hashes, so the dev data is unknown
+
+    dev = record['data']['dev']
+    on = environment.data_identity(dev['files'], record['environment']['data'], dev['max_bytes'])
     scores = {}
 
     for row in files.read_jsonl(sweep / 'results.jsonl'):
@@ -102,17 +91,18 @@ def load(folder: Path) -> Run:
 
         run.step = manifest['progress']['opt']['current']
         run.params = manifest.get('param_count')
-        run.settings = {**flatten_settings(manifest['model']), 'seed': manifest['training']['seed']}
+        run.settings = {**configs.flatten_settings(manifest['model']), 'seed': manifest['training']['seed']}
 
         run.sources = manifest.get('environment', {}).get('sources', {})
-        held = manifest['data']['eval']
-        scores = [row['full'] for row in files.read_jsonl(folder / 'eval.jsonl')]
-        if scores:
-            latest = scores[-1]
-            run.eval = Score(number(latest['bpb']), (tuple(held['files']), held['max_bytes']))
+        rows = files.read_jsonl(folder / 'eval.jsonl')
 
-            # a resume can change the byte budget, so only scores over as many bytes are compared
-            alike = [number(score['bpb']) for score in scores if score['scored_bytes'] == latest['scored_bytes']]
+        # a score logged without its data cannot be compared with any other
+        if rows and 'data' in rows[-1]:
+            latest = rows[-1]
+            run.eval = Score(number(latest['full']['bpb']), latest['data'])
+
+            # a resume can change the eval data or byte budget
+            alike = [number(row['full']['bpb']) for row in rows if row.get('data') == latest['data']]
             run.best = min((score for score in alike if math.isfinite(score)), default = math.nan)
 
         speeds = [row['updates_per_sec'] for row in files.read_jsonl(folder / 'loss.jsonl')]
@@ -159,7 +149,7 @@ def ordered(runs: list[Run], key: str) -> list[Run]:
 
     return sorted(runs, key = rank)
 
-def reference(scores: Iterable[Score | None]) -> tuple | None:
+def reference(scores: Iterable[Score | None]) -> str | None:
     counts = Counter(score.on for score in scores if score is not None)
     return counts.most_common(1)[0][0] if counts else None
 

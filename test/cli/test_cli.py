@@ -1,8 +1,10 @@
 from __future__ import annotations
 import base64
 import hashlib
+import io
 import json
 import math
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +17,7 @@ import helpers.util as helpers
 from tmt.model.blocks import BLOCKS, Block, TMT0Block, FwdOutput
 from tmt.util import configs
 from tmt.util.base.types import Entry
+from tmt.util.base.errors import TMTError
 
 from tmt.runtime import runtime
 
@@ -440,6 +443,7 @@ def test_train_resume_dispatch(
 
     assert args == (Path('model.safetensors'), *data, None, None, 13, 10000, INTERVALS, SAMPLE)
     assert kwargs == {'resume': True, 'max_bytes': 8192, 'keep_best': False, 'time_limit': None}
+    assert 'No manifest for model.safetensors, using the defaults' in result.stderr
 
 ## train list ##
 
@@ -779,6 +783,134 @@ def test_train_resume_reuses_recorded_settings(base_workspace: helpers.MockWorks
     assert record()['data']['eval']['max_bytes'] == 8192
     assert record()['intervals'] == first['intervals']
 
+def test_train_resume_of_a_kept_best(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    main, best = 'runs/r/model.safetensors', 'runs/r/model.best.safetensors'
+
+    def record(name: str) -> dict:
+        return json.loads(base_workspace.read(f'runs/r/manifest/{name}/manifest.json'))
+
+    def resume(path: str) -> helpers.CLIResult: return run_cli('train', 'resume', path, '11', '--steps', '1')
+
+    result = run_cli(
+        *TRAIN_START, '--run', 'r', '--steps', '1', '--keep-best',
+        '--length', '3', '--intervals', '7', '8', '9', '6', '--sample', 'a b', '5', '2'
+    )
+    assert result.zero(), result.stderr
+    first = record('model')
+
+    result = resume(best)
+    assert result.zero(), result.stderr
+    assert f'using the data and reporting settings of {main}, without --keep-best' in result.stderr
+    assert f'Resuming overwrites {best}' in result.stderr
+
+    for key in ('data', 'intervals', 'sampling'): assert record('model.best')[key] == first[key]
+    assert 'keep_best' not in record('model.best')['training']
+    assert not base_workspace.exists('runs/r/manifest/model/best.json')
+
+    # the run still keeps its best, but that file has been trained on by itself since
+    assert resume(main).error('is not a best this run saved')
+
+    # a new best takes the name, so the manifest of the weights that were there is set aside
+    base_workspace.unlink(best)
+    result = resume(main)
+    assert result.zero(), result.stderr
+    assert base_workspace.exists('runs/r/manifest/model/best.json')
+    assert not base_workspace.exists('runs/r/manifest/model.best/manifest.json')
+
+@pytest.mark.parametrize('contents', ['{', '[]'], ids = ['json', 'type'])
+def test_train_resume_damaged_manifest(
+    base_workspace: helpers.MockWorkspace, checkpoint: Path, run_cli: helpers.CLIFixture,
+    training_runs: helpers.RecordCall, contents: str
+):
+    base_workspace.mkdir('manifest/model')
+    base_workspace.write('manifest/model/manifest.json', contents)
+
+    typed = (
+        'train', 'resume', 'model.safetensors', '11', '--data', 'train.bin', '--eval-data', 'eval.bin', '--length', '3',
+        '--intervals', '1', '1', '1', '1', '--sample', 'a', '1', '1', '--no-keep-best'
+    )
+    result = run_cli(*typed)
+    assert result.zero(), result.stderr
+
+    # one setting left to the record
+    assert run_cli(*typed[:-1]).error('manifest/model/manifest.json')
+
+    with pytest.raises(TMTError) as error: runtime.recorded_settings(checkpoint)
+    assert error.value.__cause__ is None  # no traceback
+
+@pytest.fixture
+def messages(monkeypatch: pytest.MonkeyPatch) -> io.StringIO:
+    # click drops what it captured when an interrupt passes through it, so keep the console's output apart
+    from rich.console import Console
+    from tmt.cli import setup
+
+    output = io.StringIO()
+    console = Console(file = output)
+    monkeypatch.setattr(setup, 'console', lambda: console)
+
+    return output
+
+@pytest.mark.parametrize('stage', ['__init__', 'run'], ids = ['loading', 'unsaved'])
+def test_train_interrupt_before_any_save(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
+    messages: io.StringIO, stage: str
+):
+    def interrupt(*args, **kwargs): raise KeyboardInterrupt
+    monkeypatch.setattr(runtime.TrainingRun, stage, interrupt)
+
+    assert run_cli(*TRAIN_START, '--run', 'r').error('TMT interrupted')
+    assert 'saved' not in messages.getvalue()
+
+def test_train_interrupt_names_the_saved_checkpoint(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
+    messages: io.StringIO
+):
+    step = runtime.model.Model.train_step
+
+    def interrupted(*args):
+        signal.raise_signal(signal.SIGINT)
+        return step(*args)
+
+    monkeypatch.setattr(runtime.model.Model, 'train_step', interrupted)
+    saved = base_workspace.resolve('runs/r/model.safetensors')
+
+    assert run_cli(*TRAIN_START, '--run', 'r', '--steps', '3').code == 1
+    assert f'Checkpoint saved at opt step 1\nPath: {saved}' in messages.getvalue()
+
+    assert run_cli('train', 'resume', 'runs/r/model.safetensors', '11', '--steps', '3').code == 1
+    assert f'Checkpoint saved at opt step 2\nPath: {saved}' in messages.getvalue()
+
+SWEEP = (
+    'sweep', 'grid.json', 'model.json', 'out', '7', '--steps', '1',
+    '--data', 'train.bin', '--eval-data', 'eval.bin', '--dev-data', 'dev.bin'
+)
+
+def test_sweep_resume_reuses_reporting_settings(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    result = run_cli(*SWEEP, '--intervals', '7', '8', '9', '6', '--sample', 'a b', '5', '2')
+    assert result.zero(), result.stderr
+
+    base_workspace.write('out/results.jsonl', base_workspace.read('out/results.jsonl').splitlines()[0] + '\n')
+
+    result = run_cli(*SWEEP, '--resume')
+    assert result.zero(), result.stderr
+    assert "--intervals 7 8 9 6 --sample 'a b' 5 2" in result.stderr
+
+    for path in ('out/sweep.json', 'out/model_0002/manifest/model_0002/manifest.json'):
+        record = json.loads(base_workspace.read(path))
+        assert record['intervals'] == {'log': 7, 'save': 8, 'eval': 9, 'sample': 6}
+        assert record['sampling'] == {'prompt': 'a b', 'seed': 5, 'length': 2}
+
+@pytest.mark.parametrize(('stage', 'resumable'), [('sweep_run', True), ('plan_sweep', False)], ids = ['training', 'planning'])
+def test_sweep_interrupt_says_how_to_resume(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
+    messages: io.StringIO, stage: str, resumable: bool
+):
+    def interrupt(*args, **kwargs): raise KeyboardInterrupt
+    monkeypatch.setattr(runtime, stage, interrupt)
+
+    assert run_cli(*SWEEP).code == 1
+    assert (f'with --resume to finish the sweep in {base_workspace.resolve('out')}' in messages.getvalue()) is resumable
+
 ## runs ##
 
 @pytest.fixture
@@ -817,6 +949,61 @@ def test_runs_json_and_damage(trained_runs: helpers.MockWorkspace, run_cli: help
 
     one = run_cli('runs', 'runs/b/model.safetensors', '--format', 'json')
     assert [row['status'] for row in json.loads(one.stdout)] == ['complete']
+
+def test_runs_best_only_over_the_latest_eval_data(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    scores = iter([5.0, 1.0, 4.0])
+    monkeypatch.setattr(runtime.benchmark, 'bpb_score', lambda *args, **kwargs: {'full': {'bpb': next(scores), 'scored_bytes': 3}})
+    base_workspace.write('easy.bin', b'aaaa')
+
+    result = run_cli(*TRAIN_START, '--run', 'r', '--steps', '1')
+    assert result.zero(), result.stderr
+
+    for data in ('easy.bin', 'eval.bin'):
+        result = run_cli('train', 'resume', 'runs/r/model.safetensors', '11', '--steps', '1', '--eval-data', data)
+        assert result.zero(), result.stderr
+
+    row, = json.loads(run_cli('runs', '--format', 'json').stdout)
+    assert row['best_bpb'] == 4.0
+
+def marked_runs(run_cli: helpers.CLIFixture) -> list[str]:
+    rows = run_cli('runs', '--format', 'markdown').stdout.splitlines()
+    return [row.split('|')[1].strip() for row in rows if row.startswith('|') and '*' in row]
+
+def test_runs_identifies_eval_data_by_content(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    def start(name: str, data: str) -> None:
+        result = run_cli('train', 'start', 'model.json', '11', '--run', name, '--steps', '1', '--data', 'train.bin', '--eval-data', data)
+        assert result.zero(), result.stderr
+
+    base_workspace.write('copy.bin', base_workspace.read('eval.bin', binary = True))
+    start('a', 'eval.bin')
+    start('b', 'copy.bin')
+
+    assert marked_runs(run_cli) == []
+
+    base_workspace.write('eval.bin', b'mnop')
+    start('c', 'eval.bin')
+    assert marked_runs(run_cli) == ['runs/c']
+
+def test_runs_identifies_dev_data_by_content(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    base_workspace.write('copy.bin', base_workspace.read('dev.bin', binary = True))
+
+    for output, data in (('out', 'dev.bin'), ('other', 'copy.bin')):
+        result = run_cli(*SWEEP[:3], output, *SWEEP[4:-1], data)
+        assert result.zero(), result.stderr
+
+    assert marked_runs(run_cli) == []
+
+def test_runs_leaves_out_scores_that_do_not_name_their_data(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    log = 'runs/a/manifest/model/eval.jsonl'
+    rows = [json.loads(line) for line in trained_runs.read(log).splitlines()]
+    trained_runs.write(log, ''.join(json.dumps({key: row[key] for key in row if key != 'data'}) + '\n' for row in rows))
+
+    old, new = json.loads(run_cli('runs', '--format', 'json').stdout)
+
+    assert (old['status'], old['eval_bpb'], old['best_bpb']) == ('complete', None, None)
+    assert new['eval_bpb'] is not None
 
 def test_runs_empty_workspace(run_cli: helpers.CLIFixture):
     result = run_cli('runs')

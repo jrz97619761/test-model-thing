@@ -104,7 +104,8 @@ def train_start(
     setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data)
 
-    with setup.Status('Loading model config') as status:
+    training = None
+    with setup.on_interrupt(lambda: setup.saved_note(training)), setup.Status('Loading model config') as status:
         loaded_config = checkpoint_tmt.load_config(config, overrides)
         merges = setup.load_bpe(bpe)
 
@@ -143,11 +144,20 @@ def train_resume(
     '''Resume training a model.
 
     Data globs, --length, --intervals, --sample and --keep-best default to what the checkpoint's last run used.
+
+    A <name>.best checkpoint without a manifest of its own takes them from <name>, except --keep-best.
+    Resuming it overwrites that best checkpoint. With no manifest at all, the defaults shown below apply.
     '''
 
     import tmt.runtime.runtime as runtime
 
-    settings = setup.fill_recorded(ctx, runtime.recorded_settings(checkpoint))
+    def recorded() -> dict:
+        setup.report_settings_source(checkpoint, runtime.settings_source(checkpoint))
+        return runtime.recorded_settings(checkpoint)
+
+    settings = setup.fill_recorded(
+        ctx, ('data', 'eval_data', 'intervals', 'sample', 'length', 'keep_best'), recorded, 'From the last run\'s manifest'
+    )
     data, eval_data, intervals, sample, length, keep_best = (
         settings[name] for name in ('data', 'eval_data', 'intervals', 'sample', 'length', 'keep_best')
     )
@@ -155,7 +165,8 @@ def train_resume(
     setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data)
 
-    with setup.Status('Training model') as status:
+    training = None
+    with setup.on_interrupt(lambda: setup.saved_note(training)), setup.Status('Training model') as status:
         training = runtime.TrainingRun(
             checkpoint, data, eval_data, None, None,
             seed, steps, intervals, sample,
@@ -450,13 +461,22 @@ def sweep(
     it starts.
 
     With --keep-going, failed candidates are listed in failures.jsonl and the command exits 1 at the end.
-    --resume needs the same grid, config, seed, steps, time limit, data and tokenizer as the sweep it finishes.
     --time-limit applies to each candidate.
+
+    --resume needs the grid, config, --name, --steps, --time-limit, --length, tokenizer, data file contents
+    and block code of the sweep it finishes, and its SEED unless the grid lists seeds. The data and OUTPUT may
+    have moved. --intervals and --sample default to the ones that sweep used.
     '''
 
     import tmt.runtime.runtime as runtime
     import tmt.runtime.report as report
     import tmt.cli.report as view
+
+    if resume:
+        settings = setup.fill_recorded(
+            ctx, ('intervals', 'sample'), lambda: runtime.recorded_sweep_settings(output), 'From the sweep\'s record'
+        )
+        intervals, sample = settings['intervals'], settings['sample']
 
     setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data, dev = dev_data)
@@ -475,7 +495,7 @@ def sweep(
         if plan.failed: ctx.exit(1)
         return
 
-    with setup.Status('Sweeping through grid') as status:
+    with setup.on_interrupt(lambda: setup.resume_note(output)), setup.Status('Sweeping through grid') as status:
         best = runtime.sweep(
             data, eval_data, dev_data,
             grid, config, output,

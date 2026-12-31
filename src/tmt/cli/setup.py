@@ -7,7 +7,7 @@ import sys
 import time
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import Any, BinaryIO, Generator, Iterator
+from typing import Any, BinaryIO, Callable, Generator, Iterator
 
 import rich_click as click
 from click.core import ParameterSource
@@ -93,7 +93,8 @@ opt_set = functools.partial(
 
 opt_keep_best = functools.partial(
     click.option, '--keep-best/--no-keep-best', default = False,
-    help = 'Also keep the checkpoint with the lowest eval bpb, so the eval data is no longer held out for that file'
+    help = 'Also keep the checkpoint with the lowest eval bpb, so the eval data is no longer held out for that file. '
+    'A .best file the run did not write is never replaced'
 )
 
 opt_time_limit = functools.partial(
@@ -129,13 +130,16 @@ def opt_data(*roles: str):
 
 # recorded settings
 
-def fill_recorded(ctx: click.Context, recorded: dict[str, Any]) -> dict[str, Any]:
+def fill_recorded(
+    ctx: click.Context, names: tuple[str, ...], recorded: Callable[[], dict[str, Any]], source: str
+) -> dict[str, Any]:
     '''The command's parameters, with recorded values in place of the defaults the user did not override.'''
 
-    taken = {
-        name: value for name, value in recorded.items()
-        if ctx.get_parameter_source(name) is ParameterSource.DEFAULT and value != ctx.params[name]
-    }
+    # a record that nothing is taken from is not read, so a damaged one does not block a fully typed command
+    defaulted = [name for name in names if ctx.get_parameter_source(name) is ParameterSource.DEFAULT]
+    if not defaulted: return dict(ctx.params)
+
+    taken = {name: value for name, value in recorded().items() if name in defaulted and value != ctx.params[name]}
 
     if taken:
         flags = {param.name: param.opts[0] for param in ctx.command.params}
@@ -146,9 +150,15 @@ def fill_recorded(ctx: click.Context, recorded: dict[str, Any]) -> dict[str, Any
             if value is True: continue
             words.extend(shlex.quote(str(item)) for item in (value if isinstance(value, tuple) else (value, )))
 
-        console().print(f'From the last run\'s manifest: {escape(' '.join(words))}', soft_wrap = True)
+        console().print(f'{source}: {escape(' '.join(words))}', soft_wrap = True)
 
     return {**ctx.params, **taken}
+
+def report_settings_source(checkpoint: Path, source: Path | None) -> None:
+    if source == checkpoint: return
+
+    used = 'the defaults' if source is None else f'the data and reporting settings of {source}, without --keep-best'
+    console().print(escape(f'No manifest for {checkpoint}, using {used}'), soft_wrap = True, highlight = False)
 
 # command validation
 
@@ -331,6 +341,22 @@ def report_best(training) -> None:
         f'Best: {escape(str(training.best_path.resolve()))} (bpb {training.best['bpb']:.4f} at opt step {training.best['opt_step']})',
         soft_wrap = True, highlight = False
     )
+
+@contextmanager
+def on_interrupt(note: Callable[[], str | None]) -> Generator[None, None, None]:
+    # enter it before the status display, so that has stopped when the note prints
+    try: yield
+    except KeyboardInterrupt:
+        if message := note(): console().print(escape(message), soft_wrap = True, highlight = False)
+        raise
+
+def saved_note(training) -> str | None:
+    if training is None or training.saved_step is None: return None
+    return f'Checkpoint saved at opt step {training.saved_step}\nPath: {training.checkpoint.resolve()}'
+
+def resume_note(output: Path) -> str | None:
+    if not (output / 'sweep.json').is_file(): return None  # stopped before there was anything to resume
+    return f'Run the same command with --resume to finish the sweep in {output.resolve()}'
 
 def stdout_is_terminal() -> bool: return sys.stdout.isatty()
 def binary_stdout() -> BinaryIO: return sys.stdout.buffer

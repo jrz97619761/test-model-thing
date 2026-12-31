@@ -46,7 +46,7 @@ def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[lis
     dev = base.dev.on if base and base.dev else report.reference(run.dev for run in each)
     marked = False
 
-    def score(run: report.Run, value: report.Score | None, on: tuple | None, column: str) -> str:
+    def score(run: report.Run, value: report.Score | None, on: str | None, column: str) -> str:
         nonlocal marked
         if value is None: return '-'
 

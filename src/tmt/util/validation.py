@@ -27,6 +27,16 @@ def trycatch(errs: type | tuple[type, ...], msg: str, trace: bool = False) -> Ge
     except errs as e:
         raise errors.TMTError.error(texts.VAL_TRYCATCH(e, msg)) from (e if trace else None)
     
+@contextmanager
+def from_file(path: types.FilePath) -> Generator[None, None, None]:
+    '''Turns a failed check on a file's contents into a short error that names the file.'''
+    try: yield
+
+    except errors.TMTError as e:
+        message = e.format_message()
+        if str(path) not in message: message = f'{message} (in {texts.escape(path)})'
+        raise errors.TMTError.error(message) from None
+
 def expectall(fns: list[Callable[..., None]], msg: str = '', or_gate: bool = False, mute: bool = False, show_trace: bool = True) -> None:
     '''When ```or_gate``` is false (default), expect all sub-conditions to be true (and gate). Otherwise expect any sub-condition to be true (or gate). Wrap all sub-validations with lambda.'''
 
