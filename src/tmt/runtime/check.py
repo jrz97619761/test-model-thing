@@ -48,7 +48,6 @@ def captured_gradients(m: model.Model) -> Generator[list[Gradients], None, None]
     finally: m.optimizer.apply = apply
 
 def forward(m: model.Model, tokens: list[int]) -> list[mx.array]:
-    '''The logits of a frozen pass over the tokens.'''
     outputs = []
     for token in tokens:
         _, (logits, _) = m.step(mx.array(token), frozen = True)
@@ -113,7 +112,6 @@ def frozen_step_keeps_traces(m: model.Model, tokens: list[int]) -> None:
     validation.require(not changed, f'A frozen step changed {', '.join(changed)}')
 
 def restore_rewinds(m: model.Model, tokens: list[int]) -> None:
-    '''Restoring a snapshot puts the model back where it was.'''
     saved = m.snapshot()
     first = forward(m, tokens)
 

@@ -160,12 +160,10 @@ def ordered(runs: list[Run], key: str) -> list[Run]:
     return sorted(runs, key = rank)
 
 def reference(scores: Iterable[Score | None]) -> tuple | None:
-    '''The data most of the scores were measured on.'''
     counts = Counter(score.on for score in scores if score is not None)
     return counts.most_common(1)[0][0] if counts else None
 
 def differing(runs: list[Run]) -> list[str]:
-    '''Settings that are not the same in every readable run.'''
     settings = [run.settings for run in runs if run.settings]
     names = dict.fromkeys(name for each in settings for name in each)
 
