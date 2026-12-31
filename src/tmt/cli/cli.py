@@ -3,6 +3,7 @@ import tmt.cli.setup as setup
 import rich_click as click
 
 from tmt.util import validation, files, configs, progress
+from tmt.util.base import texts
 
 from tmt.model import tokenizers
 
@@ -146,6 +147,9 @@ def train_resume(
 
     A <name>.best checkpoint without a manifest of its own takes them from <name>, except --keep-best.
     Resuming it overwrites that best checkpoint. With no manifest at all, the defaults shown below apply.
+
+    Log rows past the checkpoint's step, which it does not hold, are dropped from the logs after copying them
+    to *_old_* files beside them.
     '''
 
     import tmt.runtime.runtime as runtime
@@ -179,7 +183,11 @@ def train_resume(
 @train.command('inspect')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
 def train_inspect(checkpoint: Path):
-    '''Inspect a checkpoint.'''
+    '''Inspect a checkpoint.
+
+    For a <name>.best checkpoint without a manifest of its own, kept_best_of names the run that kept it,
+    with the eval bpb and opt step it was kept at.
+    '''
 
     import json
     import tmt.runtime.runtime as runtime
@@ -370,7 +378,13 @@ def runs(
     '''List and compare training runs.
 
     Setting columns show only what differs between the listed runs. A * marks a score measured on
-    other data than the rest. The seed is the one that initialised the model.
+    other data than the rest, and sorting by a score puts those last. The seed is the one that initialised
+    the model.
+
+    Scores go up to the last saved step, except that best also counts the score of a kept .best file. A sweep
+    candidate trained further since has no dev bpb. A <name>.best checkpoint is not listed; naming one says
+    which run kept it. A table too wide for the terminal is split into several, and --format json says which
+    scores compare.
 
     --by-seed merges runs with the same settings, tokenizer, eval data and training history, meaning
     the data file contents, block and loss code and step count of each part, across resumes. A part that
@@ -386,14 +400,22 @@ def runs(
 
     if baseline is not None:
         folders = report.find([baseline])
-        validation.require(len(folders) == 1, '--baseline should name one run: its folder or checkpoint')
+        validation.require(
+            len(folders) == 1, lambda: texts.escape(report.kept_best_note(baseline) or '--baseline should name one run: its folder or checkpoint')
+        )
         paths = (*paths, baseline)
 
-    found = report.ordered(report.collect(paths), sort)
+    found = report.collect(paths, setup.warning)
+
+    notes = [note for path in dict.fromkeys(paths) if (note := report.kept_best_note(path))]
+    for note in notes: setup.console().print(texts.escape(texts.one_line(note)), soft_wrap = True, highlight = False)
 
     if baseline is not None: base = next(run for run in found if run.folder.resolve() == folders[0].resolve())
+    found = report.ordered(found, sort, base)
 
-    if not found and layout != 'json': setup.console().print('No runs found.')
+    if not found and layout != 'json':
+        if not notes: setup.console().print('No runs found.')
+
     else: view.show(found, layout, base, by_seed, curve, samples, sort)
 
 @click.command()
@@ -511,7 +533,7 @@ def sweep(
     failures = files.read_jsonl(output / 'failures.jsonl')
     setup.done('Sweep finished' if failures else 'Sweep complete', output, status)
 
-    if output.is_dir(): view.sweep_summary(report.collect([output]), best and best['run']['checkpoint'])
+    if output.is_dir(): view.sweep_summary(report.collect([output], setup.warning), best and best['run']['checkpoint'])
 
     if failures:
         from tmt.util.base import errors

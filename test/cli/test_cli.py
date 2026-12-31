@@ -8,6 +8,7 @@ import math
 import random
 import signal
 import statistics
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,11 +19,11 @@ import pytest
 import helpers.util as helpers
 
 from tmt.model.blocks import BLOCKS, Block, TMT0Block, FwdOutput
-from tmt.util import configs
+from tmt.util import configs, files
 from tmt.util.base.types import Entry
 from tmt.util.base.errors import TMTError
 
-from tmt.runtime import runtime
+from tmt.runtime import report, runtime
 
 INTERVALS = (100, 500, 1000, 500)
 SAMPLE = ('The ', 11, 256)
@@ -938,6 +939,58 @@ def test_runs_compares_what_differs(trained_runs: helpers.MockWorkspace, run_cli
     assert [row.split('|')[5].strip().endswith('*') for row in rows].count(True) == 1
     assert note.startswith('* measured on different data')
 
+def test_runs_json_says_what_the_table_marks(
+    trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    class Changed(TMT0Block): pass
+    with monkeypatch.context() as patch:
+        patch.setitem(BLOCKS, 'tmt0', Entry(Changed, ''))
+        start_run(run_cli, 'c', '11')
+
+    a, b, c = json.loads(run_cli('runs', '--baseline', 'runs/a', '--format', 'json').stdout)
+
+    # b scored another byte budget, c ran other block code
+    assert [(row['baseline'], row['eval_comparable'], row['code_changed']) for row in (a, b, c)] == [
+        (True, True, []), (False, False, []), (False, True, ['tmt0'])
+    ]
+    assert (a['vs_base'], b['vs_base']) == (0, None) and c['vs_base'] == pytest.approx(c['eval_bpb'] - a['eval_bpb'])
+    assert [row['dev_comparable'] for row in (a, b, c)] == [None] * 3
+
+    plain = json.loads(run_cli('runs', '--format', 'json').stdout)
+    assert [(row['baseline'], row['vs_base']) for row in plain] == [(False, None)] * 3
+
+def test_runs_ranks_and_marks_scores_on_other_data_apart(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    now = {}
+    monkeypatch.setattr(runtime.benchmark, 'bpb_score', lambda *args, **kwargs: {'full': {'bpb': now['bpb'], 'scored_bytes': 3}})
+    base_workspace.write('other.bin', b'mnop')
+
+    for name, data, now['bpb'] in (('a', 'eval.bin', 5.0), ('b', 'other.bin', 1.0)):
+        start_run(run_cli, name, '11', '--eval-data', data)
+
+    def listed(*args: str) -> list[tuple[str, ...]]:
+        result = run_cli('runs', *args, '--format', 'markdown')
+        assert result.zero(), result.stderr
+
+        header, _, *rows = [[cell.strip() for cell in line.split('|')] for line in result.stdout.splitlines() if line.startswith('|')]
+        columns = [header.index(name) for name in ('run', 'eval bpb', 'best', 'dev bpb') if name in header]
+        return [tuple(row[column] for column in columns) for row in rows]
+
+    # one run on each, so which data the rest are held to is a tie, which the order of the rows must not decide
+    expected = [('runs/a', '5.0000', '5.0000'), ('runs/b', '1.0000 *', '1.0000 *')]
+    for flags in ((), ('--sort', 'bpb'), ('--sort', 'best'), ('--sort', 'bpb', '--by-seed')):
+        assert listed(*flags) == expected, flags
+
+    assert listed('--sort', 'bpb', '--baseline', 'runs/b') == [('runs/b', '1.0000', '1.0000'), ('runs/a', '5.0000 *', '5.0000 *')]
+
+    for output, data, now['bpb'] in (('out', 'dev.bin', 5.0), ('z', 'other.bin', 1.0)):
+        result = run_cli(*SWEEP[:3], output, *SWEEP[4:-1], data)
+        assert result.zero(), result.stderr
+
+    rows = listed('out', 'z', '--sort', 'dev')
+    assert [(row[0].split('/')[0], row[-1]) for row in rows] == [('out', '5.0000')] * 2 + [('z', '1.0000 *')] * 2
+
 def test_runs_json_and_damage(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
     trained_runs.write('runs/a/manifest/model/manifest.json', '{')
     trained_runs.write('runs/b/manifest/model/eval.jsonl', trained_runs.read('runs/b/manifest/model/eval.jsonl') + '{"full":')
@@ -952,6 +1005,122 @@ def test_runs_json_and_damage(trained_runs: helpers.MockWorkspace, run_cli: help
 
     one = run_cli('runs', 'runs/b/model.safetensors', '--format', 'json')
     assert [row['status'] for row in json.loads(one.stdout)] == ['complete']
+
+def change_json(workspace: helpers.MockWorkspace, path: str, change: Callable[[dict], object]) -> None:
+    record = json.loads(workspace.read(path))
+    change(record)
+    workspace.write(path, json.dumps(record))
+
+def change_log(workspace: helpers.MockWorkspace, path: str, key: str, value: object) -> None:
+    rows = [{**json.loads(line), key: value} for line in workspace.read(path).splitlines()]
+    workspace.write(path, ''.join(json.dumps(row) + '\n' for row in rows))
+
+# a value of the wrong type, in the manifest or in a log, that the listing uses somewhere
+@pytest.mark.parametrize(('file', 'key', 'value'), [
+    ('manifest', 'param_count', 'many'),
+    ('manifest', 'run.status', None),
+    ('manifest', 'progress.opt.current', '60'),
+    ('manifest', 'progress.opt.current', 10 ** 30),
+    ('manifest', 'environment.sources.tmt0', [1]),
+    ('eval.jsonl', 'full', {'bpb': 'abc'}),
+    ('eval.jsonl', 'data', [1]),
+    ('eval.jsonl', 'opt_step', '1'),
+    ('loss.jsonl', 'loss_mean', 'x'),
+    ('loss.jsonl', 'updates_per_sec', 10 ** 400),
+    ('samples.jsonl', 'path', 5),
+    ('samples.jsonl', 'path', 'a\0b'),
+    ('samples.jsonl', 'opt_step', '\x1b]0;x\x07')
+])
+def test_runs_marks_only_the_run_with_a_wrong_type_unreadable(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, file: str, key: str, value: object
+):
+    for name in ('a', 'b'): start_run(run_cli, name, '11', '--intervals', '1', '1', '1', '1', '--sample', 'a', '1', '2')
+    folder = 'runs/a/manifest/model'
+
+    if file == 'manifest':
+        def change(record: dict) -> None:
+            *parents, last = key.split('.')
+            for parent in parents: record = record[parent]
+            record[last] = value
+
+        change_json(base_workspace, f'{folder}/manifest.json', change)
+
+    else: change_log(base_workspace, f'{folder}/{file}', key, value)
+
+    for flags in (('--sort', 'step'), ('--sort', 'speed'), ('--by-seed', ), ('--curve', '--samples'), ('--baseline', 'runs/b')):
+        result = run_cli('runs', *flags, '--format', 'markdown')
+        assert result.zero(), (result.stderr, result.stdout)
+
+    result = run_cli('runs', '--format', 'json', '--curve', '--samples')
+    assert result.zero(), result.stderr
+    assert [(row['run'], row['status']) for row in json.loads(result.stdout)] == [('runs/a', 'unreadable'), ('runs/b', 'complete')]
+
+@pytest.mark.parametrize('case', ['outside', 'parent', 'link'])
+def test_runs_prints_samples_only_from_the_run(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, case: str
+):
+    start_run(run_cli, 'a', '11', '--intervals', '1', '1', '1', '1', '--sample', 'a', '1', '2')
+    base_workspace.write('secret', 'PRIVATE')
+    folder = base_workspace.resolve('runs/a/manifest/model')
+
+    match case:
+        case 'outside': path = base_workspace.resolve('secret')
+        case 'parent':  # its parent is named '..', which would step out of the samples folder
+            (folder / 'secret').write_text('PRIVATE')
+            path = Path('x') / '..' / 'secret'
+        case 'link':
+            path = folder / 'samples' / 'x' / 'step.bin'
+            path.parent.mkdir()
+            path.symlink_to(base_workspace.resolve('secret'))
+
+    change_log(base_workspace, 'runs/a/manifest/model/samples.jsonl', 'path', str(path))
+
+    for layout in ('markdown', 'json'):
+        result = run_cli('runs', '--samples', '--format', layout)
+        assert result.zero(), result.stderr
+        assert 'PRIVATE' not in result.stdout
+
+@pytest.mark.parametrize(('change', 'warned'), [
+    (lambda record: record['data'].pop('dev'), True),
+    (lambda record: record['environment'].update(data = [1]), True),
+    (lambda record: record.pop('environment'), False)
+], ids = ['missing', 'type', 'no-hashes'])
+def test_runs_survives_a_damaged_sweep_record(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[dict], object], warned: bool
+):
+    assert run_cli(*SWEEP).zero()
+    change_json(base_workspace, 'out/sweep.json', change)
+
+    reads = []
+    original = files.read_json
+    monkeypatch.setattr(files, 'read_json', lambda path: reads.append(Path(path).name) or original(path))
+
+    result = run_cli('runs', '--format', 'json')
+    assert result.zero(), result.stderr
+    assert [(row['status'], row['dev_bpb']) for row in json.loads(result.stdout)] == [('complete', None)] * 2
+    assert ('damaged' in result.stderr) is warned
+    assert reads.count('sweep.json') == 1  # once for the sweep, not once for each candidate
+
+def test_runs_leaves_out_a_damaged_sweep_result_alone(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    assert run_cli(*SWEEP).zero()
+    first, second = map(json.loads, base_workspace.read('out/results.jsonl').splitlines())
+    base_workspace.write('out/results.jsonl', json.dumps({**first, 'eval': 5}) + '\n' + json.dumps(second) + '\n')
+
+    result = run_cli('runs', '--format', 'json')
+    assert result.zero(), result.stderr
+    assert [(row['status'], row['dev_bpb'] is None) for row in json.loads(result.stdout)] == [('complete', True), ('complete', False)]
+    assert '1 damaged row' in result.stderr
+
+def test_runs_hides_the_dev_score_of_a_candidate_trained_further(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture
+):
+    assert run_cli(*SWEEP).zero()
+    result = run_cli('train', 'resume', 'out/model_0001/model_0001.safetensors', '7', '--steps', '1')
+    assert result.zero(), result.stderr
+
+    rows = json.loads(run_cli('runs', '--format', 'json').stdout)
+    assert [(row['step'], row['dev_bpb'] is None) for row in rows] == [(2, True), (1, False)]
 
 def test_runs_best_only_over_the_latest_eval_data(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
@@ -998,6 +1167,15 @@ def test_runs_identifies_dev_data_by_content(base_workspace: helpers.MockWorkspa
 
     assert marked_runs(run_cli) == []
 
+    base_workspace.write('dev.bin', b'mnop')
+    result = run_cli(*SWEEP[:3], 'third', *SWEEP[4:])
+    assert result.zero(), result.stderr
+
+    rows = json.loads(run_cli('runs', '--format', 'json').stdout)
+    assert {row['run']: row['dev_comparable'] for row in rows} == {
+        name: not name.startswith('third') for name in (row['run'] for row in rows)
+    }
+
 def test_runs_leaves_out_scores_that_do_not_name_their_data(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
     log = 'runs/a/manifest/model/eval.jsonl'
     rows = [json.loads(line) for line in trained_runs.read(log).splitlines()]
@@ -1007,6 +1185,124 @@ def test_runs_leaves_out_scores_that_do_not_name_their_data(trained_runs: helper
 
     assert (old['status'], old['eval_bpb'], old['best_bpb']) == ('complete', None, None)
     assert new['eval_bpb'] is not None
+
+def test_runs_and_inspect_point_from_a_kept_best_to_its_run(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture
+):
+    start_run(run_cli, 'r', '11', '--keep-best', '--intervals', '1', '1', '1', '9')
+    main, best = 'runs/r/model.safetensors', 'runs/r/model.best.safetensors'
+    record = json.loads(base_workspace.read('runs/r/manifest/model/best.json'))
+
+    def inspected() -> dict:
+        result = run_cli('train', 'inspect', best)
+        assert result.zero(), result.stderr
+        summary = json.loads(result.stdout)
+        assert summary['run'] is None
+        return summary['kept_best_of']
+
+    result = run_cli('runs', best)
+    assert result.zero() and result.stdout == '', result.stderr
+    note = f'{best} is the best checkpoint kept by {main}: eval bpb {record['bpb']:.4f} at opt step {record['opt_step']}'
+    assert note in result.stderr and 'No runs found' not in result.stderr
+    assert inspected() == {'checkpoint': main, 'bpb': record['bpb'], 'opt_step': record['opt_step']}
+    assert run_cli('runs', '--baseline', best).error(f'kept by {main}')
+
+    # nor with one holding a number no score can be
+    change_json(base_workspace, 'runs/r/manifest/model/best.json', lambda record: record.update(bpb = 10 ** 400))
+    result = run_cli('runs', best)
+    assert result.zero() and 'bpb' not in result.stderr and main in result.stderr, result.stderr
+    assert run_cli('train', 'resume', main, '11', '--steps', '1').error('best.json bpb')
+    assert [row['status'] for row in json.loads(run_cli('runs', '--format', 'json').stdout)] == ['complete']
+
+    # without a record that describes the file, no score is claimed for it
+    base_workspace.unlink('runs/r/manifest/model/best.json')
+    result = run_cli('runs', best)
+    assert result.zero() and 'bpb' not in result.stderr and main in result.stderr, result.stderr
+    assert inspected() == {'checkpoint': main, 'bpb': None, 'opt_step': None}
+
+def test_runs_keeps_a_name_with_control_characters_on_its_row(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture
+):
+    start_run(run_cli, 'a\nb\x1b', '11')
+
+    result = run_cli('runs', '--format', 'markdown', '--curve')
+    _, _, row, *_ = result.stdout.splitlines()
+    assert row.startswith('| runs/a\\nb\\x1b |') and row.endswith('|')
+    assert '\nruns/a\\nb\\x1b\n' in result.stdout and '\x1b' not in result.stdout
+
+@pytest.fixture
+def narrow(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    from rich.console import Console
+    from tmt.cli import report as view
+
+    return lambda width: monkeypatch.setattr(view, 'stdout', lambda: Console(soft_wrap = True, width = width))
+
+# the last has no room for the run name beside another column
+@pytest.mark.parametrize(('width', 'name'), [(80, 'c'), (44, 'c'), (44, 'a-name-as-long-as-timestamped-ones')])
+def test_runs_table_never_splits_a_name_or_a_number(
+    trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture, narrow: Callable[[int], None],
+    width: int, name: str
+):
+    start_run(run_cli, name, '123456789', '--set', 'core.dim=8', '--set', 'custom.tmt0.spread=8')
+    args = ('runs', '--baseline', 'runs/a')
+
+    markdown = run_cli(*args, '--format', 'markdown').stdout
+    cells = {cell.strip() for line in markdown.splitlines() if line.startswith('| ') for cell in line.split('|')[1:-1]} - {'---'}
+    assert {'custom.tmt0.spread', '123456789', f'runs/{name}'} <= cells
+
+    narrow(width)
+    result = run_cli(*args)
+    assert result.zero(), result.stderr
+    lines = [line for line in result.stdout.splitlines() if not line.startswith('* ')]
+
+    assert max(map(len, lines)) <= width
+    assert [cell for cell in cells if not any(cell in line for line in lines)] == []
+
+def test_table_moves_the_least_telling_columns_to_a_later_part(narrow: Callable[[int], None], capsys: pytest.CaptureFixture):
+    from tmt.cli import report as view
+
+    narrow(44)
+    view.table(['run', 'params', 'upd/s', 'core.dim', 'custom.tmt0.spread'], [['runs/a', '17,352,961', '649', '1024', '16']])
+
+    first, _, _, later, _ = capsys.readouterr().out.splitlines()
+    assert (first.split(), later.split()) == (['run', 'core.dim', 'custom.tmt0.spread'], ['run', 'params', 'upd/s'])
+
+def test_sweep_plan_table_wraps_sentences_between_words(narrow: Callable[[int], None], capsys: pytest.CaptureFixture):
+    from tmt.cli import report as view
+
+    settings = 'core.dim=512, custom.tmt0.spread=16, hparams.opt.rate=0.001'
+    error = 'FAIL: something went badly wrong while the block was building its weights'
+
+    narrow(60)
+    view.table(['#', 'settings', 'params', 'preflight'], [['1', settings, '4,482,305', error]])
+    output = capsys.readouterr().out
+
+    assert max(map(len, output.splitlines())) <= 60
+    assert set(f'{settings} {error} 4,482,305'.split()) <= set(output.split())
+
+def test_runs_follows_symlinked_folders(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    trained_runs.get('runs').rename(trained_runs.get('store'))
+    trained_runs.symlink('runs', 'store')
+    trained_runs.symlink('store/loop', 'store')  # a link back up is walked once
+    trained_runs.mkdir('cwd')
+    trained_runs.symlink('cwd/runs', 'store')
+
+    def listed(path: str) -> list[str]:
+        result = run_cli('runs', path, '--format', 'json')
+        assert result.zero(), result.stderr
+        return [row['run'] for row in json.loads(result.stdout)]
+
+    assert listed('cwd') == ['cwd/runs/a', 'cwd/runs/b']
+    assert len(listed('.')) == 2  # found under several names, listed once
+    assert len(list(report.manifest_folders(trained_runs.get('store')))) == 2  # not once for every turn of the loop
+
+def test_runs_names_a_run_by_its_folder_rather_than_a_link_to_it(
+    trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture
+):
+    trained_runs.symlink('latest', 'runs/a')  # sorts before the folder it points to
+
+    rows = json.loads(run_cli('runs', '--format', 'json').stdout)
+    assert [row['run'] for row in rows] == ['runs/a', 'runs/b']
 
 def test_runs_empty_workspace(run_cli: helpers.CLIFixture):
     result = run_cli('runs')

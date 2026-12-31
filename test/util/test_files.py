@@ -134,3 +134,12 @@ def test_write_bytes_replaces_the_whole_file(mock_workspace: helpers.MockWorkspa
     assert files.write_bytes(path, b'\0\xff') == 2
     assert path.read_bytes() == b'\0\xff'
     assert list(mock_workspace.iterdir()) == [path]
+
+def test_append_jsonl_starts_after_a_half_written_line(mock_workspace: helpers.MockWorkspace):
+    path = mock_workspace.get('log.jsonl')
+    for row in ({'step': 1}, {'step': 2}): files.append_jsonl(path, row)
+    path.write_text(path.read_text() + '{"ste')
+    files.append_jsonl(path, {'step': 3})
+
+    assert files.read_jsonl(path) == [{'step': 1}, {'step': 2}, {'step': 3}]
+    assert path.read_text().count('\n') == 4  # no blank lines between whole ones

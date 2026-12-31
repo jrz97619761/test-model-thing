@@ -82,8 +82,20 @@ def write_json(path: types.FilePath, obj: Any, exclusive: bool = False) -> Any:
     write_text(path, json.dumps(nullify(obj), indent = 4) + '\n', exclusive)
     return obj
 
+def jsonl(row: Any) -> str: return json.dumps(nullify(row)) + '\n'
+
+def write_jsonl(path: types.FilePath, rows: list[Any]) -> None:
+    write_text(path, ''.join(map(jsonl, rows)))
+
 def append_jsonl(path: types.FilePath, row: Any) -> Any:
-    with open(path, 'a') as file: file.write(json.dumps(nullify(row)) + '\n')
+    with open(path, 'a+b') as file:
+        # a stopped process can leave half a line, which this row must not run on from
+        if file.tell():
+            file.seek(-1, os.SEEK_END)
+            if file.read(1) != b'\n': file.write(b'\n')
+
+        file.write(jsonl(row).encode())
+
     return row
 
 # folders

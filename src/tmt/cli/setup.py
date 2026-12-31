@@ -207,6 +207,9 @@ def check_generate(prompt: str, seed: int, length: int, temp: float) -> None:
 
 # status display
 
+def warning(message: str, run: str = '') -> None:
+    console().print(f'[yellow]Warning{run}: {escape(message)}[/yellow]', soft_wrap = True)
+
 class Status:
     '''Shows elapsed time, and a bar while the work is countable. Only draws when stderr is a terminal.'''
 
@@ -243,7 +246,7 @@ class Status:
     def report(self, event: progress.Progress) -> None:
         if event.warning:
             run = f' (run {event.run.done} / {event.run.total})' if event.run else ''
-            console().print(f'[yellow]Warning{run}: {escape(event.warning)}[/yellow]', soft_wrap = True)
+            warning(event.warning, run)
             return
 
         now = time.perf_counter()

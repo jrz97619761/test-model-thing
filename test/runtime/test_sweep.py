@@ -473,6 +473,41 @@ def test_sweep_resume_refuses_an_older_record(
     with pytest.raises(TMTError, match = 'made by an older tmt'):
         run_sweep(paths, grid, config, output, resume = True)
 
+# a value of the wrong type nested inside a record that a resume reads
+@pytest.mark.parametrize(('file', 'keys', 'value'), [
+    ('sweep.json', ('model', 'custom'), [1]),
+    ('sweep.json', ('model', 'custom'), 1),
+    ('sweep.json', ('environment',), []),
+    ('sweep.json', ('environment', 'sources'), [1]),
+    ('sweep.json', ('environment', 'data'), [1]),
+    ('sweep.json', ('data', 'train', 'files'), [1]),
+    ('sweep.json', ('data', 'dev', 'files'), ['unhashed']),
+    ('sweep.json', ('intervals', 'log'), 'often'),
+    ('sweep.json', ('sampling', 'prompt'), ['a']),
+    ('results.jsonl', ('eval',), 5),
+    ('results.jsonl', ('eval', 'full'), [1]),
+    ('results.jsonl', ('eval', 'full', 'bpb'), '8'),
+    ('results.jsonl', ('run', 'index'), 0)
+])
+def test_sweep_resume_names_a_record_with_a_wrong_type(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    file: str, keys: tuple[str, ...], value: Any
+):
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig().seeds([11]))
+    output = mock_workspace.get('out')
+    run_sweep(paths, grid, config, output)
+
+    record = json.loads((output / file).read_text())
+    node = record
+    for key in keys[:-1]: node = node[key]
+    node[keys[-1]] = value
+    (output / file).write_text(json.dumps(record) + '\n')
+    monkeypatch.setattr(runtime, 'sweep_run', forbid_call)
+
+    with pytest.raises(TMTError, match = file):
+        runtime.recorded_sweep_settings(output)
+        run_sweep(paths, grid, config, output, resume = True)
+
 @pytest.mark.parametrize('contents', ['{', '{}'], ids = ['json', 'keys'])
 def test_sweep_resume_damaged_record(mock_workspace: helpers.MockWorkspace, contents: str):
     paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig().seeds([11]))

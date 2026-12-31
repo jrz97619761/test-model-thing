@@ -19,6 +19,8 @@ import math
 import time
 import threading
 import signal
+import sys
+import typing
 
 # util
 
@@ -127,6 +129,7 @@ def recorded_reporting(record: dict[str, Any], name: str) -> dict[str, Any]:
 
         validation.instance(values, dict, f'{name}.{key}')
         validation.key_difference(values, cls._fields, f'{name}.{key}')
+        for field, tp in typing.get_type_hints(cls).items(): validation.instance(values[field], tp, f'{name}.{key}.{field}')
         settings[option] = cls(**values)
 
     return settings
@@ -164,7 +167,17 @@ def read_best(path: types.FilePath) -> dict[str, Any] | None:
     with validation.from_file(record):
         best = files.read_json(record)
         validation.instance(best, dict, 'best.json')
-        validation.number(best.get('bpb'), 'best.json bpb')
+        # bounded, so that a number too large for a float is refused here rather than fail where it is printed
+        validation.bounded(best.get('bpb'), 'ge', 0, 'best.json bpb')
+        validation.bounded(best['bpb'], 'le', sys.float_info.max, 'best.json bpb')
+        validation.number(best.get('opt_step'), 'best.json opt_step', floats = False)
+
+    return best
+
+def kept_record(owner: Path) -> dict[str, Any] | None:
+    '''The record of the best a checkpoint kept, if its .best file still holds the weights it describes.'''
+    best, path = read_best(owner), best_path(owner)
+    if best is None or not path.is_file() or best.get('sha256') != environment.data_hashes([path])[str(path)]['sha256']: return None
 
     return best
 
@@ -223,6 +236,18 @@ def inherited(path: types.FilePath, opt_step: int) -> Inherited:
     return Inherited(seed, lineage)
 
 # training run
+
+def drop_unsaved(log: Path, opt_step: int, stamp: str) -> int:
+    '''Removes the rows past opt_step, which the checkpoint does not hold, and says how many. The log is
+    copied aside first, since the checkpoint may be an older copy put back by hand.'''
+    rows = files.read_jsonl(log)
+    kept = [row for row in rows if not (isinstance(step := row.get('opt_step'), int) and step > opt_step)]
+
+    if dropped := len(rows) - len(kept):
+        files.write_bytes(log.with_name(f'{log.stem}_old_{stamp}.jsonl'), log.read_bytes())
+        files.write_jsonl(log, kept)
+
+    return dropped
 
 def training_options(keep_best: bool, time_limit: float | None) -> dict[str, Any]:
     '''The optional settings a manifest records, only when they are on.'''
@@ -491,9 +516,9 @@ class TrainingRun:
         '''The best an earlier run kept, unless it was scored on other data. Refuses to replace any other file.'''
         if not self.best_path.exists(): return None
 
-        best = read_best(self.checkpoint) if self.resume else None
+        best = kept_record(self.checkpoint) if self.resume else None
         validation.require(
-            best is not None and best.get('sha256') == environment.data_hashes([self.best_path])[str(self.best_path)]['sha256'],
+            best is not None,
             lambda: f'--keep-best would replace {texts.escape(self.best_path)}, which is not a best this run saved. '
             'Move that file or pass --no-keep-best'
         )
@@ -538,14 +563,18 @@ class TrainingRun:
 
         return extend_lineage(self.inherited.lineage, self.train_identity, self.environment['sources'], opt_step, asked)
 
-    def write_manifest(self, saved: bool = True) -> None:
+    def write_manifest(self) -> None:
+        # it describes the checkpoint on disk, so it names no step or file that was never saved
+        step = self.initial_opt_step if self.saved_step is None else self.saved_step
+        saved = self.resume or self.saved_step is not None
+
         files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
             self.config, self.files, self.eval_files,
-            self.seed, self.inherited.init_seed, self.lineage(self.opt_step), self.updates, self.resume,
+            self.seed, self.inherited.init_seed, self.lineage(step), self.updates, self.resume,
 
             self.intervals, self.sampling,
 
-            self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
+            self.max_bytes, step - self.initial_opt_step, self.initial_opt_step, step,
             self.stamp.iso, str(self.checkpoint.resolve()) if saved else None,
             self.status, self.error_type, self.error_msg, self.model.count(), self.tokenizer, self.environment,
             training_options(self.keep_best, self.time_limit)
@@ -629,20 +658,29 @@ class TrainingRun:
         # training run
 
         try:
-            if self.resume and (self.manifest_dir / 'manifest.json').exists():
-                (self.manifest_dir / 'manifest.json').rename(self.manifest_dir / f'manifest_old_{self.stamp.file}.json')
+            # archived as a copy, so that a kill before the rewrite does not hide the run
+            if self.resume and (current := self.manifest_dir / 'manifest.json').exists():
+                files.write_bytes(self.manifest_dir / f'manifest_old_{self.stamp.file}.json', current.read_bytes())
+
+            dropped = 0
 
             for name in ('loss.jsonl', 'samples.jsonl', 'eval.jsonl'):
                 log = self.manifest_dir / name
                 if self.resume:
+                    dropped += drop_unsaved(log, self.initial_opt_step, self.stamp.file)
                     with log.open('a'): pass
                 else:
                     files.write_text(log, '')
 
+            if dropped: self.callback(progress.Progress(warning =
+                f'Set aside {dropped} log row(s) past opt step {self.initial_opt_step}, which the checkpoint does not hold. '
+                f'The logs as they were are the *_old_{self.stamp.file}.jsonl files in {self.manifest_dir}'
+            ))
+
             # a record left by an earlier run of this name would let a resume replace that run's best
             if not self.resume: (self.manifest_dir / 'best.json').unlink(missing_ok = True)
 
-            self.write_manifest(saved = self.resume)
+            self.write_manifest()
 
             self.notify()
             while not self.finished: self.single_pass()
@@ -693,6 +731,13 @@ def inspect(path: types.FilePath) -> dict[str, Any]:
             'seed': data['training'].get('init_seed'),
             'completed': data['progress'].get('completed')
         }
+
+    # a kept best has no manifest, and what its owner's last scores say is not about these weights
+    elif owner := kept_by(path):
+        try: best = kept_record(owner) or {}
+        except errors.TMTError: best = {}
+
+        summary['kept_best_of'] = {'checkpoint': str(owner), 'bpb': best.get('bpb'), 'opt_step': best.get('opt_step')}
 
     return summary
 
@@ -769,6 +814,7 @@ class SweepRun(NamedTuple):
     model: model.Model
     checkpoint: Path
     score: dict[str, Any]
+    opt_step: int | None = None  # of the weights that were scored
 
 def sweep_candidate(
     index: int, seed: int, paths: list[configs.SettingPath], values: tuple[Any, ...], config: configs.Config
@@ -808,7 +854,7 @@ def sweep_run(
         model, list(dev_data.get(max_bytes)),
         callback = lambda event: callback(progress.Progress('scoring', trained, event.count))
     )
-    return SweepRun(model, checkpoint_dir, score)
+    return SweepRun(model, checkpoint_dir, score, training.opt_step)
 
 def sweep_result(
     candidate: SweepCandidate, run: SweepRun,
@@ -829,7 +875,8 @@ def sweep_result(
         'eval': run.score,
         'run': {
             'index': candidate.index,
-            'checkpoint': str(run.checkpoint.resolve())
+            'checkpoint': str(run.checkpoint.resolve()),
+            'opt_step': run.opt_step
         }
     }
 
@@ -848,16 +895,37 @@ def read_sweep(output: Path) -> dict[str, Any]:
         validation.instance(recorded, dict, 'sweep.json')
         for key in ('model', 'training', 'data'): validation.instance(recorded.get(key), dict, f'sweep.json {key}')
 
-        for role in ('train', 'eval', 'dev'):
-            validation.instance(recorded['data'].get(role), dict, f'sweep.json data.{role}')
-            validation.instance(recorded['data'][role].get('files'), list, f'sweep.json data.{role}.files')
-
     validation.require(
         'name' in recorded and 'environment' in recorded,
         f'The sweep in {texts.escape(output)} was made by an older tmt and cannot be resumed'
     )
 
+    with validation.from_file(output / 'sweep.json'): check_sweep_contents(recorded)
+
     return recorded
+
+def check_sweep_contents(recorded: dict[str, Any]) -> None:
+    '''The nested values a resume reads, each checked so that a damaged one is named rather than crashed on.'''
+    custom = recorded['model'].get('custom', [])
+    validation.instance(custom, list, 'sweep.json model.custom')
+
+    for entry in custom:
+        validation.instance(entry, dict, 'sweep.json model.custom')
+        validation.instance(entry.get('type'), str, 'sweep.json model.custom.type')
+        validation.instance(entry.get('data'), dict, 'sweep.json model.custom.data')
+
+    made = recorded['environment']
+    validation.instance(made, dict, 'sweep.json environment')
+    for key in ('data', 'sources'): validation.instance(made.get(key), dict, f'sweep.json environment.{key}')
+
+    for role in ('train', 'eval', 'dev'):
+        validation.instance(recorded['data'].get(role), dict, f'sweep.json data.{role}')
+        validation.instance(recorded['data'][role].get('files'), list, f'sweep.json data.{role}.files')
+
+        for path in recorded['data'][role]['files']:
+            validation.instance(path, str, f'sweep.json data.{role}.files')
+            validation.instance(made['data'].get(path), dict, f'sweep.json environment.data.{path}')
+            validation.instance(made['data'][path].get('sha256'), str, f'sweep.json environment.data.{path}.sha256')
 
 def recorded_sweep_settings(output: types.FilePath) -> dict[str, Any]:
     output = Path(output)
@@ -911,8 +979,10 @@ def finished_rows(output: Path, expected: dict[str, Any]) -> list[dict[str, Any]
     rows = files.read_jsonl(output / 'results.jsonl')
     validation.require(
         all(
-            isinstance(row.get('run'), dict) and isinstance(row['run'].get('index'), int)
-            and isinstance(row.get('training'), dict) and 'model' in row and 'eval' in row
+            isinstance(row.get('run'), dict) and isinstance(row['run'].get('index'), int) and row['run']['index'] > 0
+            and isinstance(row.get('training'), dict) and 'model' in row
+            and isinstance(score := row.get('eval'), dict) and isinstance(score.get('full'), dict)
+            and isinstance(score['full'].get('bpb', ''), float | int | None)
             for row in rows
         ),
         f'results.jsonl in {texts.escape(output)} has rows that are not sweep results'
@@ -1104,7 +1174,7 @@ def sweep(
         if extra := len(files.read_jsonl(output / 'results.jsonl')) - len(rows):
             callback(progress.Progress(warning = f'Removing {extra} repeated row(s) from results.jsonl'))
 
-        files.write_text(output / 'results.jsonl', ''.join(json.dumps(files.nullify(row)) + '\n' for row in rows))
+        files.write_jsonl(output / 'results.jsonl', rows)
 
     completed, current, failures = len(rows), 0, 0
 

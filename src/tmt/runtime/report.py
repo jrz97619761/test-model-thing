@@ -3,7 +3,7 @@ from __future__ import annotations
 from tmt.runtime import runtime
 
 from tmt.util import validation, files, configs, environment
-from tmt.util.base import types, errors
+from tmt.util.base import types, errors, texts
 
 import dataclasses
 import json
@@ -11,7 +11,7 @@ import math
 import os
 import statistics
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -37,7 +37,7 @@ class Run:
     speed: float | None = None
 
     eval: Score | None = None
-    best: float | None = None
+    best: Score | None = None
     dev: Score | None = None
 
     settings: dict[str, Any] = dataclasses.field(default_factory = dict)
@@ -48,13 +48,78 @@ class Run:
     seeds: int = 1  # how many different seeds those runs were built with
     spread: dict[str, float] = dataclasses.field(default_factory = dict)  # the standard deviations over seeds, by column
 
+    history: dict[str, list[float]] = dataclasses.field(default_factory = dict)  # by column, oldest first
+    sample: tuple[int, Path] | None = None  # the latest training sample, as its opt step and file
+
     @property
     def checkpoint(self) -> Path: return self.folder.parent.parent / f'{self.folder.name}.safetensors'
 
+class SweepScore(NamedTuple):
+    dev: Score
+    opt_step: int | None  # of the weights it was measured on
+
+class Comparison(NamedTuple):
+    '''How a row stands against the rest of a listing.'''
+    eval_comparable: bool | None  # measured on the same data as the rest, None without a score
+    best_comparable: bool | None
+    dev_comparable: bool | None
+    vs_base: float | None         # eval bpb minus the baseline's, where the two compare
+    code_changed: list[str]       # the blocks and losses whose code is not the usual
+
+# reading records, which anything can have edited, so every value is checked before it is used
+
+DAMAGE = (errors.TMTError, OSError, KeyError, TypeError, ValueError, AttributeError, ArithmeticError, RecursionError)
+
 def number(value: Any) -> float:
-    return math.nan if value is None else float(value)  # logs hold NaN as null
+    if value is None: return math.nan  # logs hold NaN as null
+
+    validation.number(value)
+    return float(value)
+
+def whole(value: Any) -> int:
+    validation.number(value, floats = False)
+    validation.bounded(value, 'ge', 0)
+    validation.bounded(value, 'lt', 2 ** 63)
+
+    return value
+
+def logged(folder: Path, name: str, opt_step: int) -> list[dict[str, Any]]:
+    '''A log's rows up to opt_step. Later ones describe weights that were never saved.'''
+    return [row for row in files.read_jsonl(folder / name) if whole(row.get('opt_step')) <= opt_step]
+
+def recorded_sample(folder: Path, row: dict[str, Any]) -> tuple[int, Path] | None:
+    validation.string(row.get('path'), 'samples.jsonl path')
+    recorded = Path(row['path'])
+
+    # found by name in this run's own folder, so a moved workspace works and no other file is ever read
+    samples = folder.resolve() / 'samples'
+    path = (samples / recorded.parent.name / recorded.name).resolve()
+
+    return (row['opt_step'], path) if path.is_relative_to(samples) and path.is_file() else None
 
 # loading
+
+def manifest_folders(root: Path) -> Iterator[Path]:
+    '''Every manifest folder under root. Symlinked folders are followed, but only after the real ones, so that
+    a link to a run does not rename it.'''
+    walked = set()
+    starts: list[types.FilePath] = [root]
+
+    while starts:
+        links = []
+
+        for start in starts:
+            for folder, subfolders, names in os.walk(start):
+                real = os.path.realpath(folder)
+
+                if real in walked: subfolders.clear()  # links can form a loop
+                else:
+                    walked.add(real)
+                    subfolders.sort()
+                    links += [link for name in subfolders if os.path.islink(link := os.path.join(folder, name))]
+                    if 'manifest.json' in names and Path(folder).parent.name == 'manifest': yield Path(folder)
+
+        starts = links
 
 def find(paths: Iterable[types.FilePath]) -> list[Path]:
     '''The manifest folder of every run under each path, or of each checkpoint given.'''
@@ -63,28 +128,52 @@ def find(paths: Iterable[types.FilePath]) -> list[Path]:
     for path in map(Path, paths):
         validation.path_exists(path)
 
-        if path.is_file(): folders = [runtime.manifest_dir(path)]
-        else: folders = sorted(manifest.parent for manifest in path.rglob('manifest/*/manifest.json'))
+        folders = [runtime.manifest_dir(path)] if path.is_file() else sorted(manifest_folders(path))
 
         for folder in folders:
             if (folder / 'manifest.json').is_file(): found.setdefault(folder.resolve(), folder)
 
     return list(found.values())
 
-def sweep_scores(sweep: Path) -> dict[tuple[str, str], Score]:
+def kept_best_note(path: Path) -> str | None:
+    '''Where to look for a kept best, which is listed as no run of its own.'''
+    if not path.is_file() or (runtime.manifest_dir(path) / 'manifest.json').is_file(): return None
+    if (owner := runtime.kept_by(path)) is None: return None
+
+    try: best = runtime.kept_record(owner)
+    except DAMAGE: best = None
+
+    if best is None: return f'{path} has no record of its own, and {owner} has none that describes it'
+    return f'{path} is the best checkpoint kept by {owner}: eval bpb {best['bpb']:.4f} at opt step {best.get('opt_step')}'
+
+def sweep_scores(sweep: Path, warn: Callable[[str], None]) -> dict[tuple[str, str], SweepScore]:
     '''Dev scores a sweep folder recorded, by run folder and checkpoint name, so a moved sweep still matches.'''
     if not (sweep / 'sweep.json').is_file(): return {}
 
-    record = files.read_json(sweep / 'sweep.json')
-    if 'environment' not in record: return {}  # no hashes, so the dev data is unknown
+    try:
+        record = files.read_json(sweep / 'sweep.json')
+        if 'environment' not in record: return {}  # no hashes, so the dev data is unknown
 
-    dev = record['data']['dev']
-    on = environment.data_identity(dev['files'], record['environment']['data'], dev['max_bytes'])
+        dev = record['data']['dev']
+        on = environment.data_identity(dev['files'], record['environment']['data'], dev['max_bytes'])
+        rows = files.read_jsonl(sweep / 'results.jsonl')
+
+    except DAMAGE:
+        warn(f'The record of the sweep in {texts.one_line(str(sweep))} is damaged, its dev scores are left out')
+        return {}
+
     scores = {}
+    damaged = 0
 
-    for row in files.read_jsonl(sweep / 'results.jsonl'):
-        checkpoint = Path(row['run']['checkpoint'])
-        scores[checkpoint.parent.name, checkpoint.name] = Score(number(row['eval']['full']['bpb']), on)
+    for row in rows:
+        try:
+            checkpoint = Path(row['run']['checkpoint'])
+            score = Score(number(row['eval']['full']['bpb']), on)
+            scores[checkpoint.parent.name, checkpoint.name] = SweepScore(score, row['run'].get('opt_step'))
+
+        except DAMAGE: damaged += 1
+
+    if damaged: warn(f'results.jsonl in {texts.one_line(str(sweep))} has {damaged} damaged row(s), left out of the dev scores')
 
     return scores
 
@@ -101,47 +190,88 @@ def origin(manifest: dict[str, Any]) -> Origin | None:
 
     return Origin(json.dumps(segments, sort_keys = True), manifest['tokenizer'])
 
+def kept_score(run: Run, manifest: dict[str, Any]) -> Score | None:
+    '''The run's best, or its kept best's if that is lower. The .best file holds it even where the run was
+    stopped before it saved that step.'''
+    try:
+        if (kept := runtime.kept_record(run.checkpoint)) is None: return run.best
+
+        if run.eval: on = run.eval.on
+        else:
+            data = manifest['data']['eval']
+            on = environment.data_identity(data['files'], manifest['environment']['data'], data['max_bytes'])
+
+        score = number(kept['bpb'])
+        if kept.get('data') != on or (run.best and run.best.bpb <= score): return run.best
+
+        return Score(score, on)
+
+    except DAMAGE: return run.best  # the run reads without it
+
 def load(folder: Path) -> Run:
     run = Run(folder, 'unreadable')
 
     try:
         manifest = runtime.read_manifest(run.checkpoint)
 
-        run.step = manifest['progress']['opt']['current']
-        run.params = manifest.get('param_count')
-        run.settings = {**configs.flatten_settings(manifest['model']), 'seed': manifest['training'].get('init_seed')}
+        run.step = whole(manifest['progress']['opt']['current'])
+        if (params := manifest.get('param_count')) is not None: run.params = whole(params)
 
-        run.sources = manifest.get('environment', {}).get('sources', {})
+        if (seed := manifest['training'].get('init_seed')) is not None: validation.seed(seed)
+        run.settings = {**configs.flatten_settings(manifest['model']), 'seed': seed}
+
+        sources = manifest.get('environment', {}).get('sources', {})
+        validation.instance(sources, dict, 'manifest.environment.sources')
+        for value in sources.values(): validation.string(value, 'manifest.environment.sources')
+        run.sources = sources
+
         run.origin = origin(manifest)
-        rows = files.read_jsonl(folder / 'eval.jsonl')
+
+        rows = logged(folder, 'eval.jsonl', run.step)
+        scores = [number(row.get('full', {}).get('bpb')) for row in rows]
 
         # a score logged without its data cannot be compared with any other
         if rows and 'data' in rows[-1]:
-            latest = rows[-1]
-            run.eval = Score(number(latest['full']['bpb']), latest['data'])
+            on = rows[-1]['data']
+            validation.string(on, 'eval.jsonl data')
+            run.eval = Score(scores[-1], on)
 
             # a resume can change the eval data or byte budget
-            alike = [number(row['full']['bpb']) for row in rows if row.get('data') == latest['data']]
-            run.best = min((score for score in alike if math.isfinite(score)), default = math.nan)
+            alike = [score for row, score in zip(rows, scores) if row.get('data') == on]
+            run.best = Score(min((score for score in alike if math.isfinite(score)), default = math.nan), on)
 
-        speeds = [row['updates_per_sec'] for row in files.read_jsonl(folder / 'loss.jsonl')]
-        if speeds: run.speed = statistics.median(speeds)
+        run.best = kept_score(run, manifest)
 
-        run.dev = sweep_scores(run.checkpoint.parent.parent).get((run.checkpoint.parent.name, run.checkpoint.name))
-        run.status = manifest['run']['status']
+        losses = logged(folder, 'loss.jsonl', run.step)
+        if losses: run.speed = statistics.median(number(row['updates_per_sec']) for row in losses)
+
+        run.history = {'loss': [number(row.get('loss_mean')) for row in losses], 'bpb': scores}
+
+        if samples := logged(folder, 'samples.jsonl', run.step): run.sample = recorded_sample(folder, samples[-1])
+
+        status = manifest['run']['status']
+        validation.string(status, 'manifest.run.status')
+        run.status = status
 
     # one damaged run should not hide the others
-    except (errors.TMTError, OSError, KeyError, TypeError, ValueError, AttributeError): run.status = 'unreadable'
+    except DAMAGE: run.status = 'unreadable'
 
     return run
 
-def collect(paths: Iterable[types.FilePath]) -> list[Run]:
+def collect(paths: Iterable[types.FilePath], warn: Callable[[str], None] = lambda _: None) -> list[Run]:
     runs = [load(folder) for folder in find(paths)]
     shared = Counter(run.folder.parent.parent for run in runs)
+
+    # each sweep is read once, however many of its candidates are listed
+    sweeps = {sweep: sweep_scores(sweep, warn) for sweep in dict.fromkeys(run.checkpoint.parent.parent for run in runs)}
 
     for run in runs:
         folder = run.folder.parent.parent
         run.name = os.path.relpath(run.checkpoint if shared[folder] > 1 else folder).removesuffix('.safetensors')
+
+        # a candidate trained since its sweep has other weights than the ones its dev score was measured on
+        found = sweeps[run.checkpoint.parent.parent].get((run.checkpoint.parent.name, run.checkpoint.name))
+        if found and found.opt_step == run.step: run.dev = found.dev
 
     return runs
 
@@ -152,19 +282,25 @@ SORTS: dict[str, tuple] = {
     'step': lambda run: run.step,
     'params': lambda run: run.params,
     'bpb': lambda run: run.eval and run.eval.bpb,
-    'best': lambda run: run.best,
+    'best': lambda run: run.best and run.best.bpb,
     'dev': lambda run: run.dev and run.dev.bpb,
     'speed': lambda run: run.speed and -run.speed,  # fastest first
 }
 
-def ordered(runs: list[Run], key: str) -> list[Run]:
-    '''Lowest first, with runs that have no value, or NaN, at the end.'''
+# the sorts by a score, and what says whether that score compares
+SCORE_SORTS = {'bpb': 'eval_comparable', 'best': 'best_comparable', 'dev': 'dev_comparable'}
+
+def ordered(runs: list[Run], key: str, base: Run | None = None) -> list[Run]:
+    '''Lowest first. Scores measured on other data than the rest follow those that compare, and runs with no
+    value, or NaN, come at the end.'''
+    compared = compare(runs, base)
 
     def rank(run: Run) -> tuple:
         value = SORTS[key](run)
         missing = value is None or (isinstance(value, float) and math.isnan(value))
+        apart = key in SCORE_SORTS and getattr(compared[run.folder], SCORE_SORTS[key]) is False
 
-        return (missing, 0 if missing else value, run.name)
+        return (missing, apart, 0 if missing else value, run.name)
 
     return sorted(runs, key = rank)
 
@@ -179,8 +315,10 @@ def differing(runs: list[Run]) -> list[str]:
     return [name for name in names if len({repr(each.get(name)) for each in settings}) > 1]
 
 def weighted(runs: list[Run]) -> list[Run]:
-    '''Each row once for every run it stands for, so that a merged row counts as all of them.'''
-    return [run for run in runs for _ in run.members or (run.folder, )]
+    '''Each row once for every run it stands for, so that a merged row counts as all of them. In the order of
+    those runs' folders, so that a tie for the usual data or code goes the same way however the rows are sorted.'''
+    each = [(folder, run) for run in runs for folder in run.members or (run.folder, )]
+    return [run for _, run in sorted(each, key = lambda pair: pair[0])]
 
 def by_seed(runs: list[Run]) -> list[Run]:
     '''One row for each set of runs that differ only in seed, holding the mean and spread of their scores over seeds.'''
@@ -206,7 +344,7 @@ def by_seed(runs: list[Run]) -> list[Run]:
         def over_seeds(score: Callable[[Run], float]) -> list[float]:
             return [statistics.fmean(map(score, repeats)) for repeats in seeds.values()]
 
-        values = {'bpb': over_seeds(lambda run: run.eval.bpb), 'best': over_seeds(lambda run: run.best)}
+        values = {'bpb': over_seeds(lambda run: run.eval.bpb), 'best': over_seeds(lambda run: run.best.bpb)}
         if first.dev: values['dev'] = over_seeds(lambda run: run.dev.bpb)
 
         means = {name: statistics.fmean(each) for name, each in values.items()}
@@ -218,7 +356,7 @@ def by_seed(runs: list[Run]) -> list[Run]:
             name = first.name if len(group) == 1 else f'{first.name} +{len(group) - 1}',
             step = first.step if len(set(steps)) == 1 else round(statistics.fmean(steps)),
             speed = statistics.median(speeds) if speeds else None,
-            eval = Score(means['bpb'], first.eval.on), best = means['best'],
+            eval = Score(means['bpb'], first.eval.on), best = Score(means['best'], first.best.on),
             dev = first.dev and Score(means['dev'], first.dev.on),
             settings = {name: value for name, value in first.settings.items() if name != 'seed'},
             members = tuple(run.folder for run in group), seeds = len(seeds),
@@ -229,22 +367,11 @@ def by_seed(runs: list[Run]) -> list[Run]:
 
 # history
 
-def history(run: Run) -> dict[str, list[float]]:
-    '''The mean training loss of each log interval and every eval score, in the order they happened.'''
-    return {
-        'loss': [number(row.get('loss_mean')) for row in files.read_jsonl(run.folder / 'loss.jsonl')],
-        'bpb': [number(row.get('full', {}).get('bpb')) for row in files.read_jsonl(run.folder / 'eval.jsonl')]
-    }
-
 def latest_sample(run: Run) -> tuple[int, bytes] | None:
-    rows = files.read_jsonl(run.folder / 'samples.jsonl')
-    if not rows or not isinstance(rows[-1].get('path'), str): return None
+    if run.sample is None: return None
 
-    path = Path(rows[-1]['path'])
-    if not path.is_file(): path = run.folder / 'samples' / path.parent.name / path.name  # the workspace moved
-    if not path.is_file(): return None
-
-    return rows[-1].get('opt_step'), path.read_bytes()
+    step, path = run.sample
+    return step, path.read_bytes()
 
 def by_setting(runs: list[Run]) -> list[tuple[str, list[tuple[Any, float, int]]]]:
     '''The mean dev score at each value of each varied setting, where some value was tried more than once.'''
@@ -273,5 +400,27 @@ def changed_code(runs: list[Run], base: Run | None = None) -> dict[Path, list[st
 
     if base is not None: usual.update(base.sources)
 
-    changed = {run.folder: [name for name, value in run.sources.items() if value != usual.get(name, value)] for run in runs}
-    return {folder: names for folder, names in changed.items() if names}
+    return {run.folder: [name for name, value in run.sources.items() if value != usual.get(name, value)] for run in runs}
+
+def compare(runs: list[Run], base: Run | None = None) -> dict[Path, Comparison]:
+    '''Each row by its folder. The rest are held to the baseline's data and code, or else to what most runs used.'''
+    def measured(run: Run) -> Score | None: return run.eval or run.best  # a kept best can be all there is
+
+    each = weighted(runs)
+    against = base and measured(base)
+    held = against.on if against else reference(map(measured, each))
+    dev = base.dev.on if base and base.dev else reference(run.dev for run in each)
+    changed = changed_code(runs, base)
+
+    def alike(score: Score | None, on: str | None) -> bool | None: return None if score is None else score.on == on
+
+    def delta(run: Run) -> float | None:
+        if not (run.eval and base and base.eval and run.eval.on == base.eval.on): return None
+
+        difference = run.eval.bpb - base.eval.bpb
+        return difference if math.isfinite(difference) else None
+
+    return {
+        run.folder: Comparison(alike(run.eval, held), alike(run.best, held), alike(run.dev, dev), delta(run), changed[run.folder])
+        for run in runs
+    }
