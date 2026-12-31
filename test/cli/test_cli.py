@@ -946,7 +946,7 @@ def test_check_passes(base_workspace: helpers.MockWorkspace, run_cli: helpers.CL
     assert min(report['traces'].values()) > 0.999
 
     text = run_cli('check', 'model.json', '--traces', '--steps', '2').stdout
-    assert 'stack: tmt0, loss: tmt0' in text and 'trace vs full BPTT (cosine): all 1.00' in text
+    assert 'stack: tmt0 x1, loss: tmt0' in text and 'trace vs full BPTT (cosine): all 1.00' in text
 
 @pytest.mark.parametrize(('block', 'message'), [
     (DeadWeight, 'no gradient: blocks.0.unused.bias, blocks.0.unused.weight'),

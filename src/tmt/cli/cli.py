@@ -191,7 +191,7 @@ def train_list(module: str):
 @setup.arg_path(folder = False, exists = True)('config', help = 'Model config path')
 @setup.opt_set()
 @setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path')
-@click.option('--steps', type = int, default = 64, help = 'Training steps to time')
+@click.option('--steps', type = int, default = 256, help = 'Training steps to time')
 @click.option('--traces', is_flag = True, help = 'Compare trace gradients with full backpropagation through time')
 @click.option('--format', 'layout', type = click.Choice(['text', 'json']), default = 'text', help = 'Output format')
 @click.pass_context

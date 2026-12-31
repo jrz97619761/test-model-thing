@@ -226,26 +226,30 @@ def sources(config: configs.Config) -> dict[str, str]:
     return files
 
 def speed(m: model.Model, tokens: list[int], steps: int, callback: progress.Callback) -> float:
-    '''Training updates per second, after a few steps that pay for compilation.'''
-    pairs = [model.ModelInputs(tokens[i % (len(tokens) - 1)], tokens[i % (len(tokens) - 1) + 1], False) for i in range(steps + 3)]
+    '''Training updates per second, after untimed steps that pay for compilation and warm up the device.'''
+    warmup = steps // 4 + 3
+    last = len(tokens) - 1
+    pairs = [model.ModelInputs(tokens[i % last], tokens[i % last + 1], False) for i in range(warmup + steps)]
 
     m.reset()
-    for pair in pairs[:3]: m.train_step(pair)[0].item()
+    for pair in pairs[:warmup]: m.train_step(pair)[0].item()
 
     start = time.perf_counter()
-    for done, pair in enumerate(pairs[3:], 1):
+    for done, pair in enumerate(pairs[warmup:], 1):
         m.train_step(pair)[0].item()
         callback(progress.Progress(count = progress.Count('step', done, steps)))
 
     return steps / (time.perf_counter() - start)
 
 def check(
-    config: configs.Config, merges: tokenizers.Merges | None = None, steps: int = 64, traces: bool = False,
+    config: configs.Config, merges: tokenizers.Merges | None = None, steps: int = 256, traces: bool = False,
     callback: progress.Callback = progress.ignore
 ) -> dict[str, Any]:
     validation.positive(steps, 'Check steps')
 
-    result: dict[str, Any] = {'stack': list(config.stack), 'loss': config.modules.loss, 'findings': []}
+    result: dict[str, Any] = {
+        'stack': list(config.stack), 'pattern': list(config.modules.block), 'loss': config.modules.loss, 'findings': []
+    }
     findings: list[Finding] = result['findings']
 
     def attempt(name: str, contract) -> Any:

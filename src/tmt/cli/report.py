@@ -154,7 +154,8 @@ def sweep_summary(runs: list[report.Run], best: str | None) -> None:
 
 def check_result(result: dict, loaded: str) -> None:
     '''What tmt check found, one line per fact. `loaded` says which files the code came from.'''
-    print(texts.printable(f'stack: {', '.join(result['stack'])}, loss: {result['loss']}    from {loaded}'))
+    stack = f'{', '.join(result['pattern'])} x{len(result['stack']) // len(result['pattern'])}'
+    print(texts.printable(f'stack: {stack}, loss: {result['loss']}    from {loaded}'))
 
     if params := result.get('params'):
         parts = ', '.join(f'{name} {params[name]:,}' for name in ('encoder', 'blocks', 'decoder'))
