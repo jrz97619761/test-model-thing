@@ -40,8 +40,10 @@ def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[lis
     grouped = any(run.count > 1 for run in runs)
     settings = report.differing(runs)
 
-    held = base.eval.on if base and base.eval else report.reference(run.eval for run in runs)
-    dev = base.dev.on if base and base.dev else report.reference(run.dev for run in runs)
+    each = [run for run in runs for _ in range(run.count)]  # a row of several seeds counts as all of them
+
+    held = base.eval.on if base and base.eval else report.reference(run.eval for run in each)
+    dev = base.dev.on if base and base.dev else report.reference(run.dev for run in each)
     marked = False
 
     def score(run: report.Run, value: report.Score | None, on: tuple | None, column: str) -> str:
