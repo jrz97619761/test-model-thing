@@ -485,11 +485,12 @@ def sweep(
             time_limit = time_limit
         )
 
-    setup.done('Sweep complete', output, status)
+    failures = files.read_jsonl(output / 'failures.jsonl')
+    setup.done('Sweep finished' if failures else 'Sweep complete', output, status)
 
     if output.is_dir(): view.sweep_summary(report.collect([output]), best and best['run']['checkpoint'])
 
-    if failures := files.read_jsonl(output / 'failures.jsonl'):
+    if failures:
         from tmt.util.base import errors
         raise errors.TMTError.error(f'Sweep finished with {len(failures)} failed candidate(s). Retry them with --resume.')
 

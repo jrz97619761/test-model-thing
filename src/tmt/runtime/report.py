@@ -178,8 +178,9 @@ def by_seed(runs: list[Run]) -> list[Run]:
     for run in runs:
         if run.eval is None: continue
 
+        # settings, step, status and data must all match
         settings = {name: value for name, value in run.settings.items() if name != 'seed'}
-        key = repr((settings, run.step, run.eval.on, run.dev and run.dev.on))
+        key = repr((settings, run.step, run.status, run.eval.on, run.dev and run.dev.on))
         groups.setdefault(key, []).append(run)
 
     rows = []
@@ -205,7 +206,7 @@ def by_seed(runs: list[Run]) -> list[Run]:
             spread = {name: statistics.stdev(each) for name, each in values.items() if len(each) > 1 and all(map(math.isfinite, each))}
         ))
 
-    return rows
+    return rows + [run for run in runs if run.eval is None]  # nothing to average, but still a run
 
 # history
 

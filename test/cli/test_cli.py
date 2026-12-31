@@ -1036,3 +1036,18 @@ def test_generate_to_stdout(
     assert (result.stdout.encode() if terminal else b''.join(written)) == expected
 
     assert not base_workspace.exists('-') and 'Path:' not in result.stderr
+
+def test_sweep_keep_going_exits_with_failures(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setitem(BLOCKS, 'broken', Entry(WrongShape, ''))
+    base_workspace.write('grid.json', json.dumps({'modules': {'block': [['broken'], ['tmt0']]}}))
+
+    result = run_cli(
+        'sweep', 'grid.json', 'model.json', 'out', '5', '--keep-going', '--steps', '1',
+        '--data', 'train.bin', '--eval-data', 'eval.bin', '--dev-data', 'dev.bin'
+    )
+
+    assert result.code == 1, result.stderr
+    assert 'Sweep finished in' in result.stderr and 'Sweep finished with 1 failed candidate(s)' in result.stderr
+    assert result.stdout.splitlines()[-1].endswith('model_0002.safetensors')
