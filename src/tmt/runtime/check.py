@@ -17,9 +17,9 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator, Literal, NamedTuple
+from typing import Any, Callable, Generator, Literal, NamedTuple
 
-SEED = 0
+SEED = 1  # not the 0 checkpoint.load builds with, which would redraw random state a checkpoint left out
 SEQUENCE = b'abcabd abcabd xyz abc'
 
 type Gradients = dict[str, mx.array]
@@ -59,25 +59,60 @@ def forward(m: model.Model, tokens: list[int]) -> list[mx.array]:
 def require_close(actual: list[mx.array], expected: list[mx.array], message: str) -> None:
     validation.require(all(mx.allclose(a, e, rtol = 1e-5, atol = 1e-6).item() for a, e in zip(actual, expected)), message)
 
+def block_arrays(m: model.Model, traces_only: bool = False) -> dict[str, mx.array]:
+    '''A copy of each field the blocks hold, by name.'''
+    return {
+        f'blocks.{index}.{name}': mx.array(getattr(block, name))
+        for index, block in enumerate(m.blocks) for name in (block.tracefields if traces_only else block.fields())
+    }
+
+def parameters(m: model.Model) -> dict[str, mx.array]:
+    return {f'parameters.{name}': mx.array(value) for name, value in util.tree_flatten(m.trainable_parameters())}
+
+def differing(actual: dict[str, mx.array], expected: dict[str, mx.array], exact: bool = True) -> list[str]:
+    def same(a: mx.array, e: mx.array) -> bool:
+        if a.shape != e.shape: return False
+        # a block may mark a field as unset with NaN
+        if exact: return mx.array_equal(a, e, equal_nan = True).item()
+        return mx.allclose(a, e, rtol = 1e-5, atol = 1e-6, equal_nan = True).item()
+
+    return [name for name, value in expected.items() if not same(actual[name], value)]
+
+def pair_at(tokens: list[int], position: int) -> model.ModelInputs:
+    '''The training step at a position, going round the tokens again past their end.'''
+    index = position % (len(tokens) - 1)
+    return model.ModelInputs(tokens[index], tokens[index + 1], False)
+
+def train_part(m: model.Model, tokens: list[int]) -> int:
+    '''Resets and trains part way into a document, so states and traces hold something. Returns where it stopped.'''
+    stop = len(tokens) // 2
+
+    m.reset()
+    for position in range(stop): m.train_step(pair_at(tokens, position))
+
+    return stop
+
 # contracts
 
-def train(m: model.Model, tokens: list[int]) -> list[str]:
-    '''Trains on each pair of tokens and requires finite outputs, losses and gradients.
+def train(m: model.Model, tokens: list[int], warn: Callable[[str], None] | None = None) -> list[str]:
+    '''Trains on each pair of tokens and requires finite losses and gradients, or with `warn` only reports them.
 
     Returns the parameters that never had a nonzero gradient.'''
+
+    def finite(holds: bool, message: str) -> None:
+        if warn is None: validation.require(holds, message)
+        elif not holds: warn(message)
 
     unused: set[str] | None = None
 
     with captured_gradients(m) as captured:
         for current, target in zip(tokens, tokens[1:]):
-            loss, (output, _) = m.train_step(model.ModelInputs(current, target, False))
-
-            validation.array_shape(output, (m.config.core.vocab, ), output.dtype, 'Model output')
-            validation.require(math.isfinite(loss.item()), f'Loss is {loss.item()}')
+            loss, _ = m.train_step(model.ModelInputs(current, target, False))
+            finite(math.isfinite(loss.item()), f'Loss is {loss.item()}')
 
             grads = captured.pop()
             for name, value in grads.items():
-                validation.require(mx.all(mx.isfinite(value)).item(), f'Gradient of {name} is not finite')
+                finite(mx.all(mx.isfinite(value)).item(), f'Gradient of {name} is not finite')
 
             zero = {name for name, value in grads.items() if not mx.any(value != 0).item()}
             unused = zero if unused is None else unused & zero
@@ -95,48 +130,50 @@ def reset_repeats(m: model.Model, tokens: list[int]) -> None:
 
 def frozen_step_keeps_traces(m: model.Model, tokens: list[int]) -> None:
     '''A frozen step moves states only: no parameters and no traces.'''
-    def fixed() -> dict[str, mx.array]:
-        kept = {f'parameters.{name}': mx.array(value) for name, value in util.tree_flatten(m.trainable_parameters())}
-        for index, block in enumerate(m.blocks):
-            for name in block.tracefields: kept[f'blocks.{index}.{name}'] = mx.array(getattr(block, name))
+    def fixed() -> dict[str, mx.array]: return {**parameters(m), **block_arrays(m, traces_only = True)}
 
-        return kept
-
+    train_part(m, tokens)
     before = fixed()
     forward(m, tokens)
 
-    changed = [
-        name for name, value in fixed().items()
-        if value.shape != before[name].shape or not mx.array_equal(value, before[name]).item()
-    ]
+    changed = differing(fixed(), before)
     validation.require(not changed, f'A frozen step changed {', '.join(changed)}')
 
 def restore_rewinds(m: model.Model, tokens: list[int]) -> None:
-    saved = m.snapshot()
+    '''A snapshot taken mid-document comes back after a reset and other input, as after a training sample.'''
+    train_part(m, tokens)
+    saved, held = m.snapshot(), block_arrays(m)
     first = forward(m, tokens)
 
-    m.restore(saved)
-    again = forward(m, tokens)
+    m.reset()
+    forward(m, tokens)
     m.restore(saved)
 
-    require_close(again, first, 'Output after restoring a snapshot differs from the first pass')
+    changed = differing(block_arrays(m), held)
+    validation.require(not changed, f'Restoring a snapshot does not bring back {', '.join(changed)}')
+    require_close(forward(m, tokens), first, 'Output after restoring a snapshot differs from the first pass')
 
 def checkpoint_round_trip(m: model.Model, tokens: list[int]) -> None:
-    '''A saved and loaded model gives the same output and trains the same.'''
+    '''A model saved and loaded mid-document gives the same output and trains the same.'''
+    stop = train_part(m, tokens)
+
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / 'check.safetensors'
         checkpoint.save(path, m, m.config, m.tokenizer.mergelist())
         loaded, _ = checkpoint.load(path)
 
-    saved = m.snapshot()
     require_close(forward(loaded, tokens), forward(m, tokens), 'Output differs after saving and loading')
 
-    m.restore(saved)
-    loaded.restore(saved)
+    # state that is not saved can first show on the second step, once an update or a commit has used it
+    for position in (stop, stop + 1):
+        pair = pair_at(tokens, position)
 
-    pair = model.ModelInputs(tokens[0], tokens[1], False)
-    actual, expected = loaded.train_step(pair)[0].item(), m.train_step(pair)[0].item()
-    validation.require(math.isclose(actual, expected, rel_tol = 1e-5), f'Loss after loading is {actual}, expected {expected}')
+        # both draw the same random numbers, so a block that adds noise still trains the same
+        with checkpoint.preserve_seed(): loaded.train_step(pair)
+        m.train_step(pair)
+
+    changed = differing({**parameters(loaded), **block_arrays(loaded)}, {**parameters(m), **block_arrays(m)}, exact = False)
+    validation.require(not changed, f'Training after loading leaves different {', '.join(changed)}')
 
 # traces
 
@@ -205,10 +242,12 @@ def describe(error: Exception) -> str:
     return ' '.join(texts.unwrap(' '.join([text, *getattr(error, '__notes__', [])])).split())
 
 def preflight(
-    config: configs.Config, merges: tokenizers.Merges | None, seed: int, held: list[list[bytes]] = []
+    config: configs.Config, merges: tokenizers.Merges | None, seed: int, held: list[list[bytes]] = [],
+    warn: Callable[[str], None] = lambda _: None
 ) -> int:
     '''Builds a sweep candidate, trains two steps and returns its parameter count.
 
+    A non-finite loss or gradient goes to `warn`, as training only warns about one.
     Each held-out set also has to keep a target to score once the candidate's tokenizer has read it.'''
 
     m = build(config, merges, seed)
@@ -216,7 +255,7 @@ def preflight(
         encoded = [m.tokenizer.encode(document) for document in documents]
         validation.require(benchmark.bpb_targets(m, documents, encoded), 'Held-out data has no next-token target after tokenization')
 
-    train(m, list(m.tokenizer.encode(SEQUENCE))[:3])
+    train(m, list(m.tokenizer.encode(SEQUENCE))[:3], warn)
 
     return m.count()
 
@@ -232,8 +271,7 @@ def sources(config: configs.Config) -> dict[str, str]:
 def speed(m: model.Model, tokens: list[int], steps: int, callback: progress.Callback) -> float:
     '''Training updates per second, after untimed steps that pay for compilation and warm up the device.'''
     warmup = steps // 4 + 3
-    last = len(tokens) - 1
-    pairs = [model.ModelInputs(tokens[i % last], tokens[i % last + 1], False) for i in range(warmup + steps)]
+    pairs = [pair_at(tokens, position) for position in range(warmup + steps)]
 
     m.reset()
     for pair in pairs[:warmup]: m.train_step(pair)[0].item()

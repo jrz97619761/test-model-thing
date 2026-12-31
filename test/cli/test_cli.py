@@ -2,9 +2,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import itertools
 import json
 import math
+import random
 import signal
+import statistics
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -487,7 +490,7 @@ def test_inspect_checkpoint_manifest(
 
     manifest = base_workspace.set_cwd('manifest/model')
     manifest.mkdir('')
-    manifest.write('manifest.json', json.dumps({'run': {'status': 'complete'}, 'training': {'seed': 17}, 'progress': {'completed': 23}}))
+    manifest.write('manifest.json', json.dumps({'run': {'status': 'complete'}, 'training': {'seed': 5, 'init_seed': 17}, 'progress': {'completed': 23}}))
     
     result = run_cli('train', 'inspect', str(checkpoint))
     assert result.zero(), result.stderr
@@ -1035,19 +1038,151 @@ def test_runs_baseline_curve_and_samples(trained_runs: helpers.MockWorkspace, ru
 
     assert run_cli('runs', '--baseline', 'runs').error('--baseline should name one run')
 
-def test_runs_by_seed(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+def start_run(run_cli: helpers.CLIFixture, name: str, seed: str, *extra: str) -> helpers.CLIResult:
     result = run_cli(
-        'train', 'start', 'model.json', '12', '--run', 'c', '--data', 'train.bin', '--eval-data', 'eval.bin', '--steps', '2'
+        'train', 'start', 'model.json', seed, '--run', name, '--data', 'train.bin', '--eval-data', 'eval.bin', '--steps', '2', *extra
     )
     assert result.zero(), result.stderr
+
+    return result
+
+def test_runs_by_seed(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    trained_runs.write('copy.bin', trained_runs.read('train.bin', binary = True))
+
+    # the same training data somewhere else, in two commands
+    start_run(run_cli, 'c', '12', '--data', 'copy.bin', '--steps', '1')
+    result = run_cli('train', 'resume', 'runs/c/model.safetensors', '12', '--steps', '1')
+    assert result.zero(), result.stderr
+    start_run(run_cli, 'd', '11')                        # run a again
 
     scores = {row['run']: row['eval_bpb'] for row in json.loads(run_cli('runs', '--format', 'json').stdout)}
     merged, alone = json.loads(run_cli('runs', '--by-seed', '--format', 'json').stdout)
 
-    assert (merged['run'], merged['seeds'], alone['run'], alone['seeds']) == ('runs/a +1', 2, 'runs/b', 1)
-    assert merged['eval_bpb'] == pytest.approx((scores['runs/a'] + scores['runs/c']) / 2)
-    assert merged['spread']['bpb'] == pytest.approx(abs(scores['runs/a'] - scores['runs/c']) / math.sqrt(2))
+    assert (merged['run'], merged['seeds'], alone['run'], alone['seeds']) == ('runs/a +2', 2, 'runs/b', 1)
+
+    once, other = statistics.fmean((scores['runs/a'], scores['runs/d'])), scores['runs/c']
+    assert merged['eval_bpb'] == pytest.approx((once + other) / 2)
+    assert merged['spread']['bpb'] == pytest.approx(abs(once - other) / math.sqrt(2))
     assert 'seed' not in merged['settings'] and alone['spread'] == {}
+
+@pytest.mark.parametrize('change', [
+    'data', 'history', 'code', 'tokenizer', 'eval', 'status', 'no-tokenizer', 'no-init-seed', 'no-lineage'
+])
+def test_runs_by_seed_keeps_other_runs_apart(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
+    change: str
+):
+    for name, pair in (('a', [97, 98]), ('b', [99, 100])): base_workspace.write(f'{name}.json', json.dumps({'merges': [pair]}))
+    bpe = lambda name: ('--bpe', f'{name}.json') if change == 'tokenizer' else ()
+    base_workspace.write('other.bin', b'mnop')
+
+    if change == 'history':  # both reach step 2 and end on the same data, but one began on other data
+        start_run(run_cli, 'a', '11', '--data', 'other.bin', '--steps', '1')
+        result = run_cli('train', 'resume', 'runs/a/model.safetensors', '11', '--steps', '1', '--data', 'train.bin')
+        assert result.zero(), result.stderr
+
+    else: start_run(run_cli, 'a', '11', *bpe('a'))
+
+    if change == 'data': base_workspace.write('train.bin', b'dcba')
+    if change == 'code':
+        class Changed(TMT0Block): pass
+        monkeypatch.setitem(BLOCKS, 'tmt0', Entry(Changed, ''))
+
+    start_run(run_cli, 'b', '12', *bpe('b'), *(('--eval-data', 'other.bin') if change == 'eval' else ()))
+
+    for name in ('a', 'b'):
+        manifest = f'runs/{name}/manifest/model/manifest.json'
+        record = json.loads(base_workspace.read(manifest))
+
+        # manifests of older versions cannot show that two runs are repeats
+        if change == 'no-tokenizer': del record['tokenizer']
+        if change == 'no-init-seed': del record['training']['init_seed']
+        if change == 'no-lineage': del record['training']['lineage']
+        if change == 'status' and name == 'b': record['run']['status'] = 'interrupted'
+
+        base_workspace.write(manifest, json.dumps(record))
+
+    result = run_cli('runs', '--by-seed', '--format', 'json')
+    assert result.zero(), result.stderr
+
+    rows = [(row['run'], row['status'], row['seeds']) for row in json.loads(result.stdout)]
+    assert rows == [('runs/a', 'complete', 1), ('runs/b', 'interrupted' if change == 'status' else 'complete', 1)]
+
+def test_runs_by_seed_keeps_other_dev_data_apart(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    base_workspace.write('other.bin', b'mnop')
+
+    for output, data in (('out', 'dev.bin'), ('other', 'other.bin')):
+        result = run_cli(*SWEEP[:3], output, *SWEEP[4:-1], data)
+        assert result.zero(), result.stderr
+
+    rows = json.loads(run_cli('runs', '--by-seed', '--format', 'json').stdout)
+    assert [row['seeds'] for row in rows] == [2, 2]
+
+def test_runs_by_seed_counts_every_merged_run_towards_the_usual_code(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    class Changed(TMT0Block): pass
+
+    with monkeypatch.context() as patch:
+        patch.setitem(BLOCKS, 'tmt0', Entry(Changed, ''))
+        start_run(run_cli, 'a', '11')
+
+    for name, seed in (('b', '12'), ('c', '13')): start_run(run_cli, name, seed)
+
+    header, _, *rows = run_cli('runs', '--by-seed', '--format', 'markdown').stdout.splitlines()
+    column = [cell.strip() for cell in header.split('|')].index('code changed')
+
+    assert {row.split('|')[1].strip(): row.split('|')[column].strip() for row in rows} == {'runs/a': 'tmt0', 'runs/b +1': '-'}
+
+def test_runs_by_seed_ignores_the_order_a_seed_reads_files_in(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture
+):
+    base_workspace.write('train2.bin', b'mnop')
+    for seed in ('11', '12', '13', '14'): start_run(run_cli, f's{seed}', seed, '--data', 'train*.bin')
+
+    row, = json.loads(run_cli('runs', '--by-seed', '--format', 'json').stdout)
+    assert row['seeds'] == 4
+
+def test_train_resume_keeps_the_initial_seed(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    start_run(run_cli, 'a', '11', '--keep-best')
+
+    def seeds(*paths: str) -> list[int | None]:
+        return [row['settings']['seed'] for row in json.loads(run_cli('runs', *paths, '--format', 'json').stdout)]
+
+    for path, seed in (('runs/a/model.safetensors', '5'), ('runs/a/model.best.safetensors', '6')):
+        result = run_cli('train', 'resume', path, seed, '--steps', '1')
+        assert result.zero(), result.stderr
+
+    assert seeds() == [11, 11]
+    assert json.loads(run_cli('train', 'inspect', 'runs/a/model.safetensors').stdout)['run']['seed'] == 11
+
+    # a damaged manifest that nothing is taken from does not stop a resume, but the seed is lost with it
+    base_workspace.write('runs/a/manifest/model/manifest.json', '{')
+    result = run_cli(
+        'train', 'resume', 'runs/a/model.safetensors', '7', '--steps', '1', '--data', 'train.bin', '--eval-data', 'eval.bin',
+        '--intervals', '1', '1', '1', '1', '--sample', 'a', '1', '1', '--length', '4', '--no-keep-best'
+    )
+    assert result.zero(), result.stderr
+    assert seeds('runs/a/model.safetensors') == [None]
+
+def test_runs_by_seed_groups_time_limited_runs_by_what_was_asked(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    def start(name: str, seed: str, step_seconds: int, *extra: str) -> str:
+        # each reading of the clock moves it on, so every step measures this long
+        clock = itertools.count(step = step_seconds)
+        monkeypatch.setattr(runtime, 'time', SimpleNamespace(perf_counter = lambda: next(clock)))
+
+        return start_run(run_cli, name, seed, *extra).stderr
+
+    limited = ('--steps', '100', '--time-limit', '3')
+    assert 'Training stopped at the time limit after 3 of 100 steps' in start('a', '11', 1, *limited)
+    assert 'Training stopped at the time limit after 1 of 100 steps' in start('b', '12', 3, *limited)
+    assert 'Training for 3 steps complete' in start('c', '13', 1, '--steps', '3', '--time-limit', '100')
+
+    merged, other = json.loads(run_cli('runs', '--by-seed', '--format', 'json').stdout)
+    assert (merged['run'], merged['seeds'], merged['step']) == ('runs/a +1', 2, 2)
+    assert (other['run'], other['seeds'], other['step']) == ('runs/c', 1, 3)
 
 def test_sweep_prints_ranking(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
     base_workspace.write('grid.json', json.dumps({'core': {'dim': [4, 8]}, 'seed': [11, 22]}))
@@ -1112,6 +1247,98 @@ class WrongShape(TMT0Block):
         x, states, saved = super().__call__(inputs, probe)
         return FwdOutput(x[:2], states, saved)
 
+class FadesTrace(TMT0Block):
+    def commit(self, states, traces):
+        super().commit(states, traces)
+        if not traces: self.decaytrace = self.decaytrace * 0.5
+
+class CallCounter(TMT0Block):
+    '''Keeps state outside its fields, which a snapshot cannot hold.'''
+
+    def __init__(self, config: configs.Config) -> None:
+        super().__init__(config)
+        self._calls = [0]
+
+    def reset(self) -> None:
+        super().reset()
+        self._calls[0] = 0
+
+    def __call__(self, inputs, probe):
+        x, states, saved = super().__call__(inputs, probe)
+        self._calls[0] += 1
+        return FwdOutput(x + 0.01 * self._calls[0], states, saved)
+
+class StaleTraces(TMT0Block):
+    def restore(self, fields):
+        for name in self.statefields: setattr(self, name, fields[name])
+
+class UnsavedOrder(TMT0Block):
+    '''Draws an order at construction and leaves it out of the checkpoint.'''
+
+    def __init__(self, config: configs.Config) -> None:
+        super().__init__(config)
+        self._order = random.sample(range(config.core.dim), config.core.dim)
+
+    def __call__(self, inputs, probe):
+        x, states, saved = super().__call__(inputs, probe)
+        return FwdOutput(x[mx.array(self._order)], states, saved)
+
+class UnsavedCount(TMT0Block):
+    '''Halves a gradient on its second training step, by a count that is not saved.'''
+
+    def __init__(self, config: configs.Config) -> None:
+        super().__init__(config)
+        self._steps = [0]
+
+    def grads(self, inputs, grads, probegrad):
+        output = super().grads(inputs, grads, probegrad)
+        self._steps[0] += 1
+        if self._steps[0] == 2: output.grads['decay'] = output.grads['decay'] / 2
+        return output
+
+class NaNGradient(TMT0Block):
+    def __init__(self, config: configs.Config) -> None:
+        super().__init__(config)
+        self.side = nn.Linear(config.core.dim, 1, bias = False)
+
+    def grads(self, inputs, grads, probegrad):
+        output = super().grads(inputs, grads, probegrad)
+        output.grads['side']['weight'] = output.grads['side']['weight'] + mx.nan
+        return output
+
+class NoisyGradient(TMT0Block):
+    def grads(self, inputs, grads, probegrad):
+        output = super().grads(inputs, grads, probegrad)
+        output.grads['decay'] = output.grads['decay'] + mx.random.normal(output.grads['decay'].shape) * random.random()
+        return output
+
+class UnsetMarkers(TMT0Block):
+    '''Marks a state and a trace it has not set with NaN.'''
+
+    def __init__(self, config: configs.Config) -> None:
+        super().__init__(config)
+        self.unset = self.never = mx.array(mx.nan)
+        self.freeze(keys = ['unset', 'never'], recurse = False)
+
+    @property
+    def statefields(self): return (*super().statefields, 'unset')
+
+    @property
+    def tracefields(self): return (*super().tracefields, 'never')
+
+    def reset(self) -> None:
+        super().reset()
+        self.unset = self.never = mx.array(mx.nan)
+
+    def __call__(self, inputs, probe):
+        x, states, saved = super().__call__(inputs, probe)
+        return FwdOutput(x, {**states, 'unset': self.unset}, saved)
+
+    def grads(self, inputs, grads, probegrad):
+        output = super().grads(inputs, grads, probegrad)
+        output.traces['never'] = self.never
+        return output
+
 class Forgetful(Block):
     '''Counts its calls in a field that reset leaves alone.'''
 
@@ -1141,12 +1368,32 @@ def test_check_passes(base_workspace: helpers.MockWorkspace, run_cli: helpers.CL
     text = run_cli('check', 'model.json', '--traces', '--steps', '2').stdout
     assert 'stack: tmt0 x1, loss: tmt0' in text and 'trace vs full BPTT (cosine): all 1.00' in text
 
+@pytest.mark.parametrize('block', [NoisyGradient, UnsetMarkers], ids = ['noisy', 'nan-marker'])
+def test_check_accepts_sound_blocks(
+    base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
+    block: type[Block]
+):
+    monkeypatch.setitem(BLOCKS, 'sound', Entry(block, ''))
+
+    result = run_cli('check', 'model.json', '--set', 'modules.block=["sound"]', '--steps', '2')
+    assert result.zero(), result.stdout
+
 @pytest.mark.parametrize(('block', 'message'), [
     (DeadWeight, 'no gradient: blocks.0.unused.bias, blocks.0.unused.weight'),
     (NaNOutput, 'training: Loss is nan'),
     (WrongShape, "training: Block 'broken' (layer 0): "),
     (Forgetful, 'reset: Output after reset depends on what came before it'),
-], ids = ['dead-weight', 'nan', 'shape', 'reset'])
+    (NaNGradient, 'training: Gradient of blocks.0.side.weight is not finite'),
+    (FadesTrace, 'frozen step: A frozen step changed blocks.0.decaytrace'),
+    (CallCounter, 'snapshot/restore: Output after restoring a snapshot differs'),
+    (StaleTraces, 'snapshot/restore: Restoring a snapshot does not bring back blocks.0.decaytrace'),
+    (StaleTraces, 'checkpoint round trip: '),  # its loaded traces do not match the slots it looks them up by
+    (UnsavedOrder, 'checkpoint round trip: Output differs after saving and loading'),
+    (UnsavedCount, 'checkpoint round trip: Training after loading leaves different parameters.'),
+], ids = [
+    'dead-weight', 'nan', 'shape', 'reset', 'nan-gradient', 'frozen-trace', 'hidden-state', 'stale-restore',
+    'stale-load', 'unsaved-construction', 'unsaved-training'
+])
 def test_check_finds_broken_blocks(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch,
     block: type[Block], message: str
@@ -1163,7 +1410,8 @@ def test_sweep_dry_run(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setitem(BLOCKS, 'broken', Entry(WrongShape, ''))
-    base_workspace.write('grid.json', json.dumps({'modules': {'block': [['tmt0'], ['broken']]}, 'seed': [11]}))
+    monkeypatch.setitem(BLOCKS, 'nan', Entry(NaNOutput, ''))
+    base_workspace.write('grid.json', json.dumps({'modules': {'block': [['tmt0'], ['broken'], ['nan']]}, 'seed': [11]}))
 
     result = run_cli(
         'sweep', 'grid.json', 'model.json', 'out', '5', '--dry-run',
@@ -1174,7 +1422,8 @@ def test_sweep_dry_run(
 
     rows = result.stdout.splitlines()
     assert rows[1].rstrip().endswith('ok') and "FAIL: Block 'broken' (layer 0)" in rows[2]
-    assert rows[-1] == '1 of 2 candidates failed. Nothing was trained.'
+    assert rows[3].rstrip().endswith('WARN: Loss is nan')
+    assert rows[-1] == '1 of 3 candidates failed. Nothing was trained.'
     assert not base_workspace.exists('out')
 
 ## reproducibility ##

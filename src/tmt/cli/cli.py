@@ -122,8 +122,7 @@ def train_start(
         )
         training.run()
 
-    if time_limit is not None: steps = training.completed
-    setup.done(f'Training for {steps} steps complete', checkpoint_path, status)
+    setup.done(setup.trained_message(training, steps, time_limit), checkpoint_path, status)
     if keep_best: setup.report_best(training)
 
 @train.command('resume')
@@ -174,8 +173,7 @@ def train_resume(
         )
         training.run()
 
-    if time_limit is not None: steps = training.completed
-    setup.done(f'Training for {steps} steps complete', checkpoint, status)
+    setup.done(setup.trained_message(training, steps, time_limit), checkpoint, status)
     if keep_best: setup.report_best(training)
 
 @train.command('inspect')
@@ -372,7 +370,12 @@ def runs(
     '''List and compare training runs.
 
     Setting columns show only what differs between the listed runs. A * marks a score measured on
-    other data than the rest.
+    other data than the rest. The seed is the one that initialised the model.
+
+    --by-seed merges runs with the same settings, tokenizer, eval data and training history, meaning
+    the data file contents, block and loss code and step count of each part, across resumes. A part that
+    ran to the end of a --time-limit counts as the steps and limit asked for. Repeats of one seed are
+    averaged first and count as one.
     '''
 
     import tmt.runtime.report as report
@@ -458,7 +461,7 @@ def sweep(
     --set changes the base config. The grid's own values still apply on top of it.
 
     Every candidate is built and trained for two steps first, so a broken one stops the sweep before
-    it starts.
+    it starts. A non-finite loss or gradient there only warns, as it does in training.
 
     With --keep-going, failed candidates are listed in failures.jsonl and the command exits 1 at the end.
     --time-limit applies to each candidate.

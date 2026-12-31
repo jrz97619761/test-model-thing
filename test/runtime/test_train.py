@@ -32,11 +32,11 @@ def make_run(mock_workspace: helpers.MockWorkspace) -> MakeRun:
     def create(
         *, name: str = 'run', data: bytes = b'abcdef', updates: int = 3,
         intervals: tuple[int, ...] = (2, 100, 100, 100), resume: bool = False, seed: int = 11, max_bytes: int = 4,
-        callback: progress.Callback = progress.ignore, held: str = 'held.bin', **options: Any
+        callback: progress.Callback = progress.ignore, held: str = 'held.bin', file: str = 'model', **options: Any
     ) -> runtime.TrainingRun:
         if not mock_workspace.exists('train.bin'): mock_workspace.write('train.bin', data)
         if not mock_workspace.exists('held.bin'): mock_workspace.write('held.bin', b'WXYZ')
-        path = mock_workspace.get(f'{name}/model.safetensors')
+        path = mock_workspace.get(f'{name}/{file}.safetensors')
         return runtime.TrainingRun(
             path, str(mock_workspace.get('train.bin')), str(mock_workspace.get(held)),
             None if resume else helpers.MockConfig().config,
@@ -100,7 +100,8 @@ def test_save_cadence_and_manifest(
     assert final['model'] == helpers.MockConfig().config.replace('core', vocab = 257).dump()
     assert final['intervals'] == {'log': 3, 'save': 2, 'eval': 100, 'sample': 100}
     assert final['sampling'] == {'prompt': 'A', 'seed': 7, 'length': 2}
-    assert final['training'] == {'seed': 11, 'updates': 5, 'resume': False}
+    assert [segment['end'] for segment in final['training'].pop('lineage')] == [5]
+    assert final['training'] == {'seed': 11, 'init_seed': 11, 'updates': 5, 'resume': False}
     assert final['data']['train']['files'] == [str(mock_workspace.resolve('train.bin'))]
     assert final['data']['eval']['files'] == [str(mock_workspace.resolve('held.bin'))]
     assert final['data']['eval']['max_bytes'] == 4
@@ -541,5 +542,65 @@ def test_time_limit_counts_training_steps_only(make_run: MakeRun, monkeypatch: p
 
     assert (run.completed, run.opt_step, run.trained) == (3, 3, 3)
     assert manifest(run)['run']['status'] == 'complete'
-    assert manifest(run)['training'] == {'seed': 11, 'updates': 100, 'resume': False, 'time_limit': 3}
+    training = manifest(run)['training']
+    segment, = training.pop('lineage')
+    assert (segment['end'], segment['asked']) == (3, {'updates': 100, 'time_limit': 3})
+    assert training == {'seed': 11, 'init_seed': 11, 'updates': 100, 'resume': False, 'time_limit': 3}
     assert events[-1].time_left == 0
+
+def stretches(run: runtime.TrainingRun) -> list[tuple[int, dict[str, Any] | None]]:
+    return [(segment['end'], segment.get('asked')) for segment in manifest(run)['training']['lineage']]
+
+def test_lineage_joins_only_stretches_on_the_same_data(make_run: MakeRun, mock_workspace: helpers.MockWorkspace):
+    make_run(updates = 2).run()
+    run = make_run(updates = 3, resume = True)
+    run.run()
+    assert stretches(run) == [(5, None)]
+
+    mock_workspace.write('train.bin', b'fedcba')
+    run = make_run(updates = 2, resume = True)
+    run.run()
+    assert stretches(run) == [(5, None), (7, None)]
+
+@pytest.mark.parametrize('limit', [None, 4], ids = ['steps', 'time-limit'])
+def test_lineage_of_a_kept_best_stops_at_its_step(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, limit: int | None):
+    scores = iter([5.0, 1.0, 5.0, 5.0, 5.0])
+    monkeypatch.setattr(runtime.benchmark, 'bpb_score', lambda *args, **kwargs: {'full': {'bpb': next(scores)}})
+
+    # a step measures one second, so a limit of 4 stops the run after 4 steps
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(perf_counter = itertools.count().__next__))
+    make_run(updates = 4 if limit is None else 100, intervals = (100, 100, 1, 100), keep_best = True, time_limit = limit).run()
+
+    run = make_run(updates = 1, resume = True, file = 'model.best')
+    assert run.opt_step == 2
+    run.run()
+    assert stretches(run) == [(3, None)]
+
+def test_lineage_says_what_a_run_was_asked_only_if_it_finished(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    run = make_run(updates = 100, time_limit = 100)
+    step = run.model.train_step
+
+    def fail_on_third(*args):
+        if run.completed == 2: raise RuntimeError('stopped')
+        return step(*args)
+
+    monkeypatch.setattr(run.model, 'train_step', fail_on_third)
+    with pytest.raises(RuntimeError, match = 'stopped'): run.run()
+
+    assert stretches(run) == [(2, None)]
+
+@pytest.mark.parametrize(('lineage', 'seed'), [([], 11), (5, None)], ids = ['short', 'damaged'])
+def test_lineage_that_cannot_reach_the_checkpoint_is_unknown(make_run: MakeRun, lineage: Any, seed: int | None):
+    first = make_run()
+    first.run()
+
+    record = manifest(first)
+    record['training']['lineage'] = lineage
+    (first.manifest_dir / 'manifest.json').write_text(json.dumps(record))
+
+    for _ in range(2):  # it stays unknown
+        run = make_run(resume = True)
+        run.run()
+        assert manifest(run)['training']['lineage'] is None
+
+    assert manifest(run)['training']['init_seed'] == seed

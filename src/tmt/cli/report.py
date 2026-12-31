@@ -37,10 +37,10 @@ def sparkline(values: list[float], width: int = 40) -> str:
 
 def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[list[str], list[list[str]], bool]:
     '''The header and cells of a listing, and whether any score was marked as measured on other data.'''
-    grouped = any(run.count > 1 for run in runs)
+    grouped = any(len(run.members) > 1 for run in runs)
     settings = report.differing(runs)
 
-    each = [run for run in runs for _ in range(run.count)]  # a row of several seeds counts as all of them
+    each = report.weighted(runs)
 
     held = base.eval.on if base and base.eval else report.reference(run.eval for run in each)
     dev = base.dev.on if base and base.dev else report.reference(run.dev for run in each)
@@ -67,7 +67,7 @@ def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[lis
     rows = []
     for run in runs:
         row = [
-            run.name, str(run.count) if grouped else run.status, cell(run.step),
+            run.name, str(run.seeds) if grouped else run.status, cell(run.step),
             '-' if run.params is None else f'{run.params:,}',
             score(run, run.eval, held, 'bpb'), cell(run.best) + (f' ± {run.spread['best']:.4f}' if 'best' in run.spread else '')
         ]
@@ -97,7 +97,7 @@ def markdown(header: list[str], rows: list[list[str]]) -> None:
 
 def record(run: report.Run, curve: bool = False, sample: bool = False) -> dict:
     data = {
-        'run': run.name, 'checkpoint': str(run.checkpoint.resolve()), 'status': run.status, 'seeds': run.count,
+        'run': run.name, 'checkpoint': str(run.checkpoint.resolve()), 'status': run.status, 'seeds': run.seeds,
         'step': run.step, 'params': run.params, 'updates_per_sec': run.speed,
         'eval_bpb': run.eval and run.eval.bpb, 'best_bpb': run.best, 'dev_bpb': run.dev and run.dev.bpb,
         'spread': run.spread, 'settings': run.settings, 'sources': run.sources
@@ -181,13 +181,14 @@ def check_result(result: dict, loaded: str) -> None:
 
 def sweep_plan(plan) -> None:
     '''The candidates a sweep would train, and whether each passed its preflight.'''
-    def outcome(index: int, error: str | None) -> str:
+    def outcome(index: int, error: str | None, warning: str | None) -> str:
         if index in plan.done: return 'done'
-        return f'FAIL: {error}' if error else 'ok'
+        if error: return f'FAIL: {error}'
+        return f'WARN: {warning}' if warning else 'ok'
 
     rows = [
-        [str(candidate.index), label, str(candidate.seed), '-' if count is None else f'{count:,}', outcome(candidate.index, error)]
-        for candidate, label, count, error in zip(plan.candidates, plan.labels, plan.params, plan.errors)
+        [str(candidate.index), label, str(candidate.seed), '-' if count is None else f'{count:,}', outcome(candidate.index, error, warning)]
+        for candidate, label, count, error, warning in zip(plan.candidates, plan.labels, plan.params, plan.errors, plan.warnings)
     ]
     table(['#', 'settings', 'seed', 'params', 'preflight'], [[texts.printable(value) for value in row] for row in rows])
 

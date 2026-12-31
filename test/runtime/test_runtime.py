@@ -15,19 +15,20 @@ def test_run_manifest():
 
     record = run_manifest(
         MOCK.config, train_files, eval_files,
-        11, 0, False, INTERVALS, SAMPLING, 1024,
-        0, 0, 0, 'Start Time', 'runs/run/model.safetensors', 'running', '', '', 42, {'tmt': '1'}
+        11, 7, [], 0, False, INTERVALS, SAMPLING, 1024,
+        0, 0, 0, 'Start Time', 'runs/run/model.safetensors', 'running', '', '', 42, None, {'tmt': '1'}
     )
 
     assert record == {
         'model': MOCK.config.dump(),
         'param_count': 42,
+        'tokenizer': None,
         'environment': {'tmt': '1'},
         'data': {
             'train': {'glob': 'data/train/**', 'files': []},
             'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024}
         },
-        'training': {'seed': 11, 'updates': 0, 'resume': False},
+        'training': {'seed': 11, 'init_seed': 7, 'lineage': [], 'updates': 0, 'resume': False},
         'intervals': {'log': 5, 'save': 10, 'eval': 15, 'sample': 20},
         'sampling': {'prompt': 'The ', 'seed': 11, 'length': 8},
         'progress': {'completed': 0, 'opt': {'initial': 0, 'current': 0}},

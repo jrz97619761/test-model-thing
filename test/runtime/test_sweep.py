@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import mlx.core as mx
 import pytest
 
 import helpers.util as helpers
@@ -291,6 +292,34 @@ def test_sweep_preflight_stops_before_training(
 
     assert """2 (modules.block=["narrow"], seed=11): Block 'narrow' (layer 0)""" in error.value.plain()
     assert not mock_workspace.exists('out')
+
+@pytest.mark.parametrize(('value', 'warning'), [
+    ('loss', 'Loss is nan'), ('gradient', 'Gradient of blocks.0.decay is not finite')
+], ids = ['loss', 'gradient'])
+def test_sweep_preflight_only_warns_about_non_finite_values(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, value: str, warning: str
+):
+    class Diverges(TMT0Block):
+        def __call__(self, inputs, probe):
+            x, states, saved = super().__call__(inputs, probe)
+            return FwdOutput(x * mx.nan if value == 'loss' else x, states, saved)
+
+        def grads(self, inputs, grads, probegrad):
+            output = super().grads(inputs, grads, probegrad)
+            if value == 'gradient': output.grads['decay'] = output.grads['decay'] + mx.nan
+            return output
+
+    monkeypatch.setitem(BLOCKS, 'diverges', Entry(Diverges, ''))
+
+    grid = {'modules': {'block': [['tmt0'], ['diverges']]}}
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
+    events = []
+
+    run_sweep(paths, grid, config, mock_workspace.get('out'), callback = events.append)
+
+    warned, = [event.warning for event in events if event.warning and 'preflight' in event.warning]
+    assert 'diverges' in warned and warned.endswith(warning)
+    assert [row['run']['index'] for row in read_rows(mock_workspace.get('out'))] == [1, 2]
 
 def test_sweep_keep_going_and_resume(mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch):
     mock = helpers.MockConfig(grid = {'seed': [11, 22, 33]})

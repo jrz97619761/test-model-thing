@@ -335,6 +335,10 @@ def done(message: str, path: Path | None, status: Status) -> None:
     where = '' if path is None else f'\nPath: [bold]{escape(str(path.resolve()))}[/bold]'
     console().print(f'[green]{message} in {status.elapsed:.2f}s.{where}[/green]', soft_wrap = True)
 
+def trained_message(training, steps: int, time_limit: float | None) -> str:
+    if time_limit is None or training.completed >= steps: return f'Training for {steps} steps complete'
+    return f'Training stopped at the time limit after {training.completed} of {steps} steps'
+
 def report_best(training) -> None:
     if training.best is None: return
     console().print(

@@ -5,7 +5,7 @@ from tmt.model import model, tokenizers
 from tmt.runtime import benchmark, check, checkpoint
 
 from tmt.util import validation, files, configs, progress, environment
-from tmt.util.base import types, texts
+from tmt.util.base import types, texts, errors
 
 import mlx.core as mx
 
@@ -168,6 +168,60 @@ def read_best(path: types.FilePath) -> dict[str, Any] | None:
 
     return best
 
+# lineage: the stretches of training behind a checkpoint, oldest first, each with its data identity, its code
+# sources and the opt step it reached. One that ran to the end of a time limit also holds what was asked of it.
+
+type Lineage = list[dict[str, Any]]
+
+def lineage_to(lineage: Lineage, opt_step: int) -> Lineage | None:
+    '''The training that led to a checkpoint at opt_step, or None when the record stops short of it.'''
+    kept, reached = [], 0
+
+    for segment in lineage:
+        if reached >= opt_step: break
+
+        # taken part way, as a kept best can be, so what was asked of the segment does not describe it
+        if segment['end'] > opt_step: segment = {'data': segment['data'], 'sources': segment['sources'], 'end': opt_step}
+
+        kept.append(segment)
+        reached = segment['end']
+
+    return kept if reached == opt_step else None
+
+def extend_lineage(
+    lineage: Lineage, data: str, sources: dict[str, str], end: int, asked: dict[str, Any] | None = None
+) -> Lineage:
+    '''Adds the training that reached `end`, joined to the segment before it if only the step differs.'''
+    last = lineage[-1] if lineage else {'end': 0}
+    if end == last['end']: return lineage
+
+    segment = {'data': data, 'sources': sources, 'end': end}
+
+    if asked: segment['asked'] = asked
+    elif {**last, 'end': end} == segment: lineage = lineage[:-1]
+
+    return [*lineage, segment]
+
+class Inherited(NamedTuple):
+    '''What a resume carries forward from the last manifest, None where that does not say.'''
+    init_seed: int | None = None
+    lineage: Lineage | None = None
+
+def inherited(path: types.FilePath, opt_step: int) -> Inherited:
+    if (source := settings_source(path)) is None: return Inherited()
+
+    # a damaged manifest must not stop a resume that takes nothing else from it
+    try:
+        training = read_manifest(source)['training']
+        seed, lineage = training.get('init_seed'), training.get('lineage')
+
+        validation.seed(seed)
+        if lineage is not None: lineage = lineage_to(lineage, opt_step)
+
+    except (errors.TMTError, KeyError, TypeError): return Inherited()
+
+    return Inherited(seed, lineage)
+
 # training run
 
 def training_options(keep_best: bool, time_limit: float | None) -> dict[str, Any]:
@@ -179,16 +233,17 @@ def run_manifest(
     config: configs.Config,
     train_files: checkpoint.ByteFiles, eval_files: checkpoint.ByteFiles,
 
-    seed: int, updates: int, resume: bool,
+    seed: int, init_seed: int | None, lineage: Lineage | None, updates: int, resume: bool,
     intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
     
     completed: int, initial_opt_step: int, opt_step: int,
     start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str, param_count: int,
-    made_with: dict[str, Any], options: dict[str, Any] = {}
+    tokenizer: str | None, made_with: dict[str, Any], options: dict[str, Any] = {}
 ) -> dict[str, Any]:
     return {
         'model': checkpoint.validate_config(config).dump(),
         'param_count': param_count,
+        'tokenizer': tokenizer,  # a hash of the merges, or None for bytes
         'environment': made_with,
         'data': {
             'train': {
@@ -203,6 +258,8 @@ def run_manifest(
         },
         'training': {
             'seed': seed,
+            'init_seed': init_seed,  # the seed the model was built with, which a resume carries forward
+            'lineage': lineage,
             'updates': updates,
             'resume': resume,
             **options
@@ -276,13 +333,17 @@ class TrainingRun:
             f'Eval glob {texts.escape(repr(self.eval_files.pattern))} has no next-token target within the byte budget {self.max_bytes} after tokenization'
         )
 
+        self.tokenizer = tokenizer_hash(self.model.tokenizer.mergelist())
         self.environment = environment.record(model.classes(self.config), [*self.files.filenames(), *self.eval_files.filenames()])
         self.eval_identity = environment.data_identity(self.eval_files.filenames(), self.environment['data'], self.max_bytes)
+        # sorted, since the seed shuffles the files
+        self.train_identity = environment.data_identity(sorted(self.files.filenames()), self.environment['data'])
 
         # the kept best, checked before anything is written
 
         self.checkpoint = Path(path)
         self.manifest_dir = manifest_dir(self.checkpoint)
+        self.inherited = inherited(self.checkpoint, self.opt_step) if resume else Inherited(seed, [])
 
         self.keep_best = keep_best
         self.best_path = best_path(self.checkpoint)
@@ -468,16 +529,25 @@ class TrainingRun:
 
         self.write_manifest()
 
+    def lineage(self, opt_step: int) -> Lineage | None:
+        if self.inherited.lineage is None: return None
+
+        # a run stopped any other way is described by where it got to, not by what was asked of it
+        asked = None
+        if self.time_limit and self.status == 'complete': asked = {'updates': self.updates, 'time_limit': self.time_limit}
+
+        return extend_lineage(self.inherited.lineage, self.train_identity, self.environment['sources'], opt_step, asked)
+
     def write_manifest(self, saved: bool = True) -> None:
         files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
             self.config, self.files, self.eval_files,
-            self.seed, self.updates, self.resume,
+            self.seed, self.inherited.init_seed, self.lineage(self.opt_step), self.updates, self.resume,
 
             self.intervals, self.sampling,
 
             self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
             self.stamp.iso, str(self.checkpoint.resolve()) if saved else None,
-            self.status, self.error_type, self.error_msg, self.model.count(), self.environment,
+            self.status, self.error_type, self.error_msg, self.model.count(), self.tokenizer, self.environment,
             training_options(self.keep_best, self.time_limit)
         ))
 
@@ -620,7 +690,7 @@ def inspect(path: types.FilePath) -> dict[str, Any]:
     if (data := read_manifest(path)) is not None:
         summary['run'] = {
             'status': data['run'].get('status'),
-            'seed': data['training'].get('seed'),
+            'seed': data['training'].get('init_seed'),
             'completed': data['progress'].get('completed')
         }
 
@@ -889,6 +959,7 @@ class SweepPlan(NamedTuple):
     labels: list[str]           # each candidate's swept settings
     params: list[int | None]
     errors: list[str | None]    # why a candidate failed its preflight
+    warnings: list[str | None]  # what one that passed it warned about
     finished: list[dict[str, Any]]  # results a resumed sweep already has
     made_with: dict[str, Any]   # the code and data behind the sweep
 
@@ -962,6 +1033,7 @@ def plan_sweep(
     held = [list(files_.get(max_bytes)) for files_ in (eval_files, dev_files)]
     params: list[int | None] = []
     errors: list[str | None] = []
+    warnings: list[str | None] = []
 
     done_indexes = {row['run']['index'] for row in finished}
 
@@ -971,17 +1043,23 @@ def plan_sweep(
         if candidate.index in done_indexes:
             params.append(None)
             errors.append(None)
+            warnings.append(None)
             continue
 
+        found: list[str] = []
         try:
-            params.append(check.preflight(candidate.config, merges, candidate.seed, held))
+            params.append(check.preflight(candidate.config, merges, candidate.seed, held, found.append))
             errors.append(None)
 
         except Exception as error:
             params.append(None)
             errors.append(check.describe(error))
 
-    return SweepPlan(config, grid, candidates, labels, params, errors, finished, made_with, train_files, eval_files, dev_files, output)
+        # one line for each candidate: every gradient usually goes with the loss
+        warnings.append(found[0] if found else None)
+        if found: callback(progress.Progress(warning = f'{describe_candidate(labels[done], candidate.seed)} preflight: {found[0]}'))
+
+    return SweepPlan(config, grid, candidates, labels, params, errors, warnings, finished, made_with, train_files, eval_files, dev_files, output)
 
 def describe_candidate(label: str, seed: int) -> str: return ', '.join(filter(None, (label, f'seed={seed}')))
 

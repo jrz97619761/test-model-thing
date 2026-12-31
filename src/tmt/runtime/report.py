@@ -6,11 +6,12 @@ from tmt.util import validation, files, configs, environment
 from tmt.util.base import types, errors
 
 import dataclasses
+import json
 import math
 import os
 import statistics
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -19,6 +20,11 @@ from typing import Any, NamedTuple
 class Score(NamedTuple):
     bpb: float      # NaN once the model has diverged
     on: str         # the data identity it was measured on, since other scores do not compare
+
+class Origin(NamedTuple):
+    '''What a run came from besides its settings. Only runs alike in all of it repeat each other.'''
+    lineage: str            # the data, code and length of each stretch of training behind the checkpoint
+    tokenizer: str | None   # a hash of the merges, or None for bytes
 
 @dataclasses.dataclass
 class Run:
@@ -36,12 +42,11 @@ class Run:
 
     settings: dict[str, Any] = dataclasses.field(default_factory = dict)
     sources: dict[str, str] = dataclasses.field(default_factory = dict)  # a hash of each block's and loss's code
+    origin: Origin | None = None  # None when the manifest does not say
 
     members: tuple[Path, ...] = ()  # the runs averaged into this row, when it stands for several seeds
-    spread: dict[str, float] = dataclasses.field(default_factory = dict)  # their standard deviations, by column
-
-    @property
-    def count(self) -> int: return len(self.members) or 1
+    seeds: int = 1  # how many different seeds those runs were built with
+    spread: dict[str, float] = dataclasses.field(default_factory = dict)  # the standard deviations over seeds, by column
 
     @property
     def checkpoint(self) -> Path: return self.folder.parent.parent / f'{self.folder.name}.safetensors'
@@ -83,6 +88,19 @@ def sweep_scores(sweep: Path) -> dict[tuple[str, str], Score]:
 
     return scores
 
+def origin(manifest: dict[str, Any]) -> Origin | None:
+    training = manifest['training']
+    if training.get('init_seed') is None or training.get('lineage') is None or 'tokenizer' not in manifest: return None
+    validation.seed(training['init_seed'])
+
+    segments, reached = [], 0
+    for segment in training['lineage']:
+        # a time limit stops each repeat at its own step, so what was asked of it is compared instead
+        segments.append((segment['data'], segment['sources'], segment.get('asked') or segment['end'] - reached))
+        reached = segment['end']
+
+    return Origin(json.dumps(segments, sort_keys = True), manifest['tokenizer'])
+
 def load(folder: Path) -> Run:
     run = Run(folder, 'unreadable')
 
@@ -91,9 +109,10 @@ def load(folder: Path) -> Run:
 
         run.step = manifest['progress']['opt']['current']
         run.params = manifest.get('param_count')
-        run.settings = {**configs.flatten_settings(manifest['model']), 'seed': manifest['training']['seed']}
+        run.settings = {**configs.flatten_settings(manifest['model']), 'seed': manifest['training'].get('init_seed')}
 
         run.sources = manifest.get('environment', {}).get('sources', {})
+        run.origin = origin(manifest)
         rows = files.read_jsonl(folder / 'eval.jsonl')
 
         # a score logged without its data cannot be compared with any other
@@ -159,38 +178,50 @@ def differing(runs: list[Run]) -> list[str]:
 
     return [name for name in names if len({repr(each.get(name)) for each in settings}) > 1]
 
+def weighted(runs: list[Run]) -> list[Run]:
+    '''Each row once for every run it stands for, so that a merged row counts as all of them.'''
+    return [run for run in runs for _ in run.members or (run.folder, )]
+
 def by_seed(runs: list[Run]) -> list[Run]:
-    '''One row for each set of runs that differ only in seed, holding the mean and spread of their scores.'''
-    groups: dict[str, list[Run]] = {}
+    '''One row for each set of runs that differ only in seed, holding the mean and spread of their scores over seeds.'''
+    groups: dict[str | Path, list[Run]] = {}
 
     for run in runs:
         if run.eval is None: continue
+        key: str | Path = run.folder  # a run of unknown origin is not known to repeat any other
 
-        # settings, step, status and data must all match
-        settings = {name: value for name, value in run.settings.items() if name != 'seed'}
-        key = repr((settings, run.step, run.status, run.eval.on, run.dev and run.dev.on))
+        if run.origin is not None:
+            settings = sorted((name, value) for name, value in run.settings.items() if name != 'seed')
+            key = repr((settings, run.origin, run.status, run.eval.on, run.dev and run.dev.on))
+
         groups.setdefault(key, []).append(run)
 
     rows = []
     for group in groups.values():
         first = group[0]
-        values = {
-            'bpb': [run.eval.bpb for run in group],
-            'best': [run.best for run in group],
-            'dev': [run.dev.bpb for run in group if run.dev]
-        }
+        seeds: dict[Any, list[Run]] = {}
+        for run in group: seeds.setdefault(run.settings.get('seed'), []).append(run)
 
-        means = {name: statistics.fmean(each) for name, each in values.items() if each}
+        # repeats of one seed are averaged first, so that running it twice does not count it twice
+        def over_seeds(score: Callable[[Run], float]) -> list[float]:
+            return [statistics.fmean(map(score, repeats)) for repeats in seeds.values()]
+
+        values = {'bpb': over_seeds(lambda run: run.eval.bpb), 'best': over_seeds(lambda run: run.best)}
+        if first.dev: values['dev'] = over_seeds(lambda run: run.dev.bpb)
+
+        means = {name: statistics.fmean(each) for name, each in values.items()}
         speeds = [run.speed for run in group if run.speed]
+        steps = [run.step for run in group]  # these differ under a time limit
 
         rows.append(dataclasses.replace(
             first,
             name = first.name if len(group) == 1 else f'{first.name} +{len(group) - 1}',
+            step = first.step if len(set(steps)) == 1 else round(statistics.fmean(steps)),
             speed = statistics.median(speeds) if speeds else None,
             eval = Score(means['bpb'], first.eval.on), best = means['best'],
             dev = first.dev and Score(means['dev'], first.dev.on),
             settings = {name: value for name, value in first.settings.items() if name != 'seed'},
-            members = tuple(run.folder for run in group),
+            members = tuple(run.folder for run in group), seeds = len(seeds),
             spread = {name: statistics.stdev(each) for name, each in values.items() if len(each) > 1 and all(map(math.isfinite, each))}
         ))
 
@@ -238,7 +269,7 @@ def changed_code(runs: list[Run], base: Run | None = None) -> dict[Path, list[st
     '''The blocks and losses of each run whose code is not the code most runs, or the baseline, used.'''
     usual = {}
     for name in dict.fromkeys(name for run in runs for name in run.sources):
-        usual[name] = Counter(run.sources[name] for run in runs if name in run.sources).most_common(1)[0][0]
+        usual[name] = Counter(run.sources[name] for run in weighted(runs) if name in run.sources).most_common(1)[0][0]
 
     if base is not None: usual.update(base.sources)
 
