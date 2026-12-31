@@ -347,12 +347,14 @@ def sweep(
     '''Sweep through, train, and compare models of various configurations.'''
 
     import tmt.runtime.runtime as runtime
+    import tmt.runtime.report as report
+    import tmt.cli.report as view
 
     setup.check_training(seed, intervals, sample, length, steps)
     validation.globs(train = data, eval = eval_data, dev = dev_data)
 
     with setup.Status('Sweeping through grid') as status:
-        runtime.sweep(
+        best = runtime.sweep(
             data, eval_data, dev_data,
             grid, config, output,
             name, seed, steps,
@@ -360,6 +362,8 @@ def sweep(
         )
 
     setup.done('Sweep complete', output, status)
+
+    if output.is_dir(): view.sweep_summary(report.collect([output]), best and best['run']['checkpoint'])
 
 # registration
 

@@ -140,3 +140,14 @@ def show(
         if layout == 'markdown': print('\n```')
         details(runs, curve, sample)
         if layout == 'markdown': print('```')
+
+def sweep_summary(runs: list[report.Run], best: str | None) -> None:
+    '''A sweep's candidates from best to worst dev score, what each setting did on average, and the winner.'''
+    ranked = report.ordered(runs, 'dev')
+    table(*columns(ranked)[:2])
+
+    for name, means in report.by_setting(ranked):
+        values = ', '.join(f'{cell(value)} = {mean:.4f} (n={count})' for value, mean, count in means)
+        print(texts.printable(f'By {name}: {values}'))
+
+    print(texts.printable(f'Best: {best}' if best else 'No candidate has a finite dev score.'))

@@ -847,3 +847,20 @@ def test_runs_by_seed(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIF
     assert merged['eval_bpb'] == pytest.approx((scores['runs/a'] + scores['runs/c']) / 2)
     assert merged['spread']['bpb'] == pytest.approx(abs(scores['runs/a'] - scores['runs/c']) / math.sqrt(2))
     assert 'seed' not in merged['settings'] and alone['spread'] == {}
+
+def test_sweep_prints_ranking(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    base_workspace.write('grid.json', json.dumps({'core': {'dim': [4, 8]}, 'seed': [11, 22]}))
+
+    result = run_cli(
+        'sweep', 'grid.json', 'model.json', 'out', '7', '--steps', '1',
+        '--data', 'train.bin', '--eval-data', 'eval.bin', '--dev-data', 'dev.bin'
+    )
+    assert result.zero(), result.stderr
+
+    header, *rows, by_dim, best = result.stdout.splitlines()
+    rows = [dict(zip(('run', 'status', 'step', 'params', 'eval', 'best', 'dev'), row.replace(',', '').split())) for row in rows]
+
+    scores = [float(row['dev']) for row in rows]
+    assert 'dev bpb' in header and len(rows) == 4 and scores == sorted(scores)
+    assert by_dim.startswith('By core.dim: ') and by_dim.count('(n=2)') == 2
+    assert best == f'Best: {base_workspace.resolve(f'{rows[0]['run']}/{Path(rows[0]['run']).name}.safetensors')}'

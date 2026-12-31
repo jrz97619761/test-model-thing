@@ -223,3 +223,22 @@ def latest_sample(run: Run) -> tuple[int, bytes] | None:
     if not path.is_file(): return None
 
     return rows[-1].get('opt_step'), path.read_bytes()
+
+def by_setting(runs: list[Run]) -> list[tuple[str, list[tuple[Any, float, int]]]]:
+    '''The mean dev score at each value of each varied setting, where some value was tried more than once.'''
+    summary = []
+
+    for name in differing(runs):
+        if name == 'seed': continue
+        scores: dict[str, tuple[Any, list[float]]] = {}
+
+        for run in runs:
+            if run.dev is None or not math.isfinite(run.dev.bpb): continue
+            value = run.settings.get(name)
+            scores.setdefault(repr(value), (value, []))[1].append(run.dev.bpb)
+
+        if any(len(each) > 1 for _, each in scores.values()):
+            means = [(value, statistics.fmean(each), len(each)) for value, each in scores.values()]
+            summary.append((name, sorted(means, key = lambda mean: mean[1])))
+
+    return summary
