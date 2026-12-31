@@ -6,11 +6,46 @@ import mlx.core as mx
 import math
 import random
 
-from tmt.model.model import Model
-from tmt.model.blocks import LOSSES, Loss
+import helpers.util as helpers
 
-def test_model_recurrence(model_create):
-    model: Model = model_create({'block': 'tmt0'})
+from tmt.model.model import Model
+from tmt.model.losses import LOSSES, Loss
+from tmt.util.base.errors import TMTError
+
+@pytest.mark.parametrize(('merges', 'vocab'), [(None, 257), ([[97, 98]], 258)], ids = ['bytes', 'bpe'])
+def test_model_fills_vocab_from_tokenizer(merges: list[list[int]] | None, vocab: int):
+    settings = helpers.MockConfig().config
+    assert settings.core.vocab is None
+
+    model = Model(settings, merges)
+    assert model.config == settings.replace('core', vocab = vocab)
+    assert model.tokenizer.size == vocab
+    assert model.encoder.embed.weight.shape == (vocab, 4)
+
+def test_model_rejects_mismatched_vocab(
+    model_create: helpers.CreateModel, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
+):
+    import tmt.model.model as module
+
+    monkeypatch.setattr(module, 'Encoder', forbid_call)
+    with pytest.raises(TMTError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
+        model_create({'core.vocab': 258})
+
+def test_model_rejects_unknown_block_in_pattern(model_create: helpers.CreateModel):
+    with pytest.raises(TMTError, match = "unknown key 'missing'"):
+        model_create({'modules.block': ['tmt0', 'missing'], 'core.layers': 2})
+
+@pytest.mark.parametrize(('layers', 'block', 'message'), [
+    (3, ('tmt0', 'tmt0'), 'config\\.core\\.layers \\(3\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
+    (1, (), 'config\\.modules\\.block should name at least one block'),
+], ids = ['remainder', 'empty'])
+def test_model_rejects_code_built_pattern(layers: int, block: tuple[str, ...], message: str):
+    # replace skips parse, so Model must check the pattern rather than drop layers or divide by zero
+    config = helpers.MockConfig().config.replace('core', layers = layers).replace('modules', block = block)
+    with pytest.raises(TMTError, match = message): Model(config)
+
+def test_model_recurrence(model_create: helpers.CreateModel):
+    model: Model = model_create({'modules.block': ['tmt0']})
     model.reset()
 
     layer = model.blocks[0]
@@ -27,9 +62,9 @@ def test_model_recurrence(model_create):
     second, _ = model.step(byte, frozen = True)
     assert mx.allclose(second.states[0]['states'], expected_state, atol = 1e-06).item()
 
-def test_model_loss(model_create):
+def test_model_loss(model_create: helpers.CreateModel):
     model: Model = model_create()
-    lossfn: Loss = LOSSES[model.config['loss']].cls(model.config, model.aux)
+    lossfn: Loss = LOSSES[model.config.modules.loss].cls(model.config)
 
     x = mx.array([0.0, 0.5, 1.0, 1.5])
     output = mx.arange(257) * 0.001
@@ -53,9 +88,9 @@ def test_model_loss(model_create):
     for name, value in loss_components.items():
         assert float(model_components[name].item()) == pytest.approx(float(value.item()), rel = 0, abs = 1e-5), name
 
-def test_model_stop_token(model_create):
-    model: Model = model_create({'loss': 'ceonly'})
-    logits, stop = model.decoder(mx.zeros((model.config['dim'], )))
+def test_model_stop_token(model_create: helpers.CreateModel):
+    model: Model = model_create({'modules.loss': 'ceonly'})
+    logits, stop = model.decoder(mx.zeros((model.config.core.dim, )))
 
     assert logits.shape == (257, )
     assert float(stop.item()) == pytest.approx(float(mx.softmax(logits)[256].item()))
@@ -65,7 +100,7 @@ def test_model_stop_token(model_create):
     forced[256] = 100.0
     assert int(model.sample(forced).item()) == 256
 
-    x = mx.zeros((model.config['dim'], ))
+    x = mx.zeros((model.config.core.dim, ))
     expected = float((-forced[256] + mx.logsumexp(forced)).item())
 
     loss = model.loss.loss({
@@ -74,7 +109,7 @@ def test_model_stop_token(model_create):
     }, {})
     assert float(loss.item()) == pytest.approx(expected)
 
-def test_model_train_step(monkeypatch: pytest.MonkeyPatch, model_create):
+def test_model_train_step(monkeypatch: pytest.MonkeyPatch, model_create: helpers.CreateModel):
     model: Model = model_create()
 
     def trigger(*args, **kwargs): pytest.fail('model.sample called')
@@ -92,7 +127,7 @@ def test_model_train_step(monkeypatch: pytest.MonkeyPatch, model_create):
         assert math.isfinite(float(loss.item()))
         assert int(model.optimizer.opt.state['step'].item()) == step
 
-def test_optimizer_traces_once(monkeypatch: pytest.MonkeyPatch, model_create):
+def test_optimizer_traces_once(monkeypatch: pytest.MonkeyPatch, model_create: helpers.CreateModel):
     model: Model = model_create()
     optimizer = model.optimizer.opt
 

@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import NamedTuple, Any, NoReturn, TYPE_CHECKING, Generator, Literal
+from typing import NamedTuple, Any, NoReturn, TYPE_CHECKING, Generator
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,7 +87,7 @@ class MockWorkspace:
         if binary: return self.get(subpath).read_bytes()
         else: return self.get(subpath).read_text()
 
-    def mkdir(self, subpath: types.FilePath, exist_ok: bool = False) -> str | bytes:
+    def mkdir(self, subpath: types.FilePath, exist_ok: bool = False) -> None:
         self.get(subpath).mkdir(parents = True, exist_ok = exist_ok)
 
     def symlink(self, subpath: types.FilePath, link: types.FilePath, dir: bool = True) -> None:
@@ -144,42 +144,37 @@ class MockWorkspace:
     @property
     def runs(self) -> str: return 'runs'
 
-type MockData = Callable[[tuple[str, ...]], MockWorkspace]
-type MockWorkspaceFactory = Callable[[str, bool], MockWorkspace]
+type MockDataFixture = Callable[..., None]
+type MockWorkspaceFactory = Callable[[str], MockWorkspace]
 
 # mock config
 
 @dataclass(frozen = True)
 class MockConfig:
-    config: dict[str, Any] = field(default_factory = lambda: {
-        **configs.DEFAULT_CONFIG,
-        'dim': 4,
-        'layers': 1,
-        'spread': 4
-    })
+    config: configs.Config = field(default_factory = lambda: configs.override(configs.DEFAULT_CONFIG, {
+        ('core', 'dim'): 4,
+        ('core', 'layers'): 1,
+        ('custom', 'tmt0', 'spread'): 4
+    }))
 
-    grid: dict[str, list[Any]] = field(default_factory = lambda: {
+    grid: configs.Grid = field(default_factory = lambda: {
         'seed': [11, 22]
     })
 
     def override(self, overrides: dict[str, Any]) -> MockConfig:
-        return MockConfig({**self.config, **overrides}, self.grid)
+        # settings are named by dotted path, as in error messages: 'core.dim', 'custom.tmt0.spread'
+        changes = {tuple(name.split('.')): value for name, value in overrides.items()}
+        return MockConfig(configs.override(self.config, changes), self.grid)
 
     def seeds(self, seeds: list[int]) -> MockConfig:
         return MockConfig(self.config, {**self.grid, 'seed': seeds})
 
-    @property
-    def grouped_config(self) -> dict[str, Any]:
-        from tmt.runtime.checkpoint import validate_config
-        from tmt.util.configs import group_config
-
-        return group_config(validate_config(self.config))
-
 # other things
 
 type ForbidCall = Callable[..., NoReturn]
-type CreateModel = Callable[[dict[str, Any], int], Model]
+type CreateModel = Callable[..., Model]
 type SnapshotModel = Callable[[Model], dict[str, Any]]
+type AssertSnapshots = Callable[[dict[str, Any], dict[str, Any]], None]
 
 type RecordCall = list[tuple[Any, Any]]
 type RecordCallHelper = Callable[[Any, str, Any | None], RecordCall]

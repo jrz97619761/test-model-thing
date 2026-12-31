@@ -6,15 +6,17 @@ from pathlib import Path
 
 import pytest
 
+import helpers.util as helpers
+
 from tmt.util import files
 
 from tmt.util.files import read_json, read_text, write_text
 from tmt.util.base.errors import TMTError
 
 
-def test_read_json_decodes_utf8(tmp_path):
-    path = tmp_path / 'data.json'
-    path.write_bytes('{"prompt": "café"}'.encode('utf-8'))
+def test_read_json_decodes_utf8(mock_workspace: helpers.MockWorkspace):
+    path = mock_workspace.get('data.json')
+    mock_workspace.write('data.json', '{"prompt": "café"}'.encode('utf-8'))
     assert read_json(path) == {'prompt': 'café'}
 
 @pytest.mark.parametrize(('contents', 'error'), [
@@ -22,26 +24,26 @@ def test_read_json_decodes_utf8(tmp_path):
     ('{"prompt": "café"}'.encode('latin-1'), 'UnicodeDecodeError'),
     (b'1' * 5000, 'ValueError'),
 ], ids = ['broken', 'latin-1', 'long-int'])
-def test_read_json_rejects_invalid(tmp_path, contents, error):
-    path = tmp_path / 'data.json'
-    path.write_bytes(contents)
+def test_read_json_rejects_invalid(mock_workspace: helpers.MockWorkspace, contents: bytes, error: str):
+    path = mock_workspace.get('data.json')
+    mock_workspace.write('data.json', contents)
     with pytest.raises(TMTError, match = f'{error}.*Received invalid JSON data:.*data\\.json'):
         read_json(path)
 
-def test_read_json_rejects_nested(tmp_path, monkeypatch):
+def test_read_json_rejects_nested(mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch):
     from tmt.util import files
 
     def deep(file): raise RecursionError('maximum recursion depth exceeded')
 
     # Python 3.14 bounds recursion by C stack size, so deep nesting alone may parse
     monkeypatch.setattr(files.json, 'load', deep)
-    path = tmp_path / 'data.json'
-    path.write_bytes(b'[[]]')
+    path = mock_workspace.get('data.json')
+    mock_workspace.write('data.json', b'[[]]')
     with pytest.raises(TMTError, match = 'RecursionError.*Received invalid JSON data:.*data\\.json'):
         read_json(path)
 
-def test_text_round_trip(tmp_path):
-    path = tmp_path / 'note.txt'
+def test_text_round_trip(mock_workspace: helpers.MockWorkspace):
+    path = mock_workspace.get('note.txt')
     write_text(path, 'café\n')
     assert read_text(path) == 'café\n'
     with pytest.raises(FileExistsError): write_text(path, 'x', exclusive = True)
@@ -49,10 +51,10 @@ def test_text_round_trip(tmp_path):
     path.write_bytes('café'.encode('latin-1'))
     with pytest.raises(TMTError, match = 'UnicodeDecodeError.*Received invalid UTF8 text:'): read_text(path)
 
-def test_write_json_round_trip_and_keeps_mode(tmp_path):
-    path = tmp_path / 'data.json'
+def test_write_json_round_trip_and_keeps_mode(mock_workspace: helpers.MockWorkspace):
+    path = mock_workspace.get('data.json')
     data = {'prompt': 'café', 'values': [1, 2]}
-    reference = tmp_path / 'reference.json'
+    reference = mock_workspace.get('reference.json')
     reference.write_text('', encoding = 'utf-8')
 
     assert files.write_json(path, data, exclusive = True) is data
@@ -67,13 +69,13 @@ def test_write_json_round_trip_and_keeps_mode(tmp_path):
     assert read_json(path) == {'values': []}
     if os.name == 'posix':
         assert stat.S_IMODE(path.stat().st_mode) == 0o640
-    assert set(tmp_path.iterdir()) == {path, reference}
+    assert set(mock_workspace.iterdir()) == {path, reference}
 
 @pytest.mark.parametrize('dangling', [False, True], ids = ['existing-target', 'missing-target'])
-def test_write_through_symlink(tmp_path, dangling):
-    target = tmp_path / 'target.txt'
+def test_write_through_symlink(mock_workspace: helpers.MockWorkspace, dangling: bool):
+    target = mock_workspace.get('target.txt')
     if not dangling: target.write_text('old', encoding = 'utf-8')
-    link = tmp_path / 'link.txt'
+    link = mock_workspace.get('link.txt')
     try: link.symlink_to(target.name)
     except (NotImplementedError, OSError): pytest.skip('symlinks unavailable')
 
@@ -84,10 +86,12 @@ def test_write_through_symlink(tmp_path, dangling):
     assert write_text(link, 'new') == 'new'
     assert link.is_symlink()
     assert target.read_text(encoding = 'utf-8') == 'new'
-    assert set(tmp_path.iterdir()) == {target, link}
+    assert set(mock_workspace.iterdir()) == {target, link}
 
-def test_exclusive_write_does_not_overwrite_a_concurrent_creator(tmp_path, monkeypatch):
-    path = tmp_path / 'data.json'
+def test_exclusive_write_does_not_overwrite_a_concurrent_creator(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch
+):
+    path = mock_workspace.get('data.json')
     link = os.link
 
     def competing_create(source, destination):
@@ -97,12 +101,15 @@ def test_exclusive_write_does_not_overwrite_a_concurrent_creator(tmp_path, monke
     monkeypatch.setattr(os, 'link', competing_create)
     with pytest.raises(FileExistsError): files.write_json(path, {'value': 1}, exclusive = True)
     assert path.read_text(encoding = 'utf-8') == 'winner'
-    assert list(tmp_path.iterdir()) == [path]
+    assert list(mock_workspace.iterdir()) == [path]
 
 @pytest.mark.parametrize('exists', [False, True], ids = ['new', 'existing'])
 @pytest.mark.parametrize('failure', ['interrupt', 'fsync', 'replace'])
-def test_atomic_output_cleans_up_after_failure(tmp_path, monkeypatch: pytest.MonkeyPatch, exists, failure):
-    path = tmp_path / 'sample.bin'
+def test_atomic_output_cleans_up_after_failure(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch,
+    exists: bool, failure: str
+):
+    path = mock_workspace.get('sample.bin')
     if exists: path.write_bytes(b'original')
     error = KeyboardInterrupt if failure == 'interrupt' else OSError
 
@@ -117,13 +124,13 @@ def test_atomic_output_cleans_up_after_failure(tmp_path, monkeypatch: pytest.Mon
 
     if exists:
         assert path.read_bytes() == b'original'
-        assert list(tmp_path.iterdir()) == [path]
+        assert list(mock_workspace.iterdir()) == [path]
     else:
-        assert list(tmp_path.iterdir()) == []
+        assert list(mock_workspace.iterdir()) == []
 
-def test_write_bytes_replaces_the_whole_file(tmp_path):
-    path = tmp_path / 'sample.bin'
-    path.write_bytes(b'old output')
+def test_write_bytes_replaces_the_whole_file(mock_workspace: helpers.MockWorkspace):
+    path = mock_workspace.get('sample.bin')
+    mock_workspace.write('sample.bin', b'old output')
     assert files.write_bytes(path, b'\0\xff') == 2
     assert path.read_bytes() == b'\0\xff'
-    assert list(tmp_path.iterdir()) == [path]
+    assert list(mock_workspace.iterdir()) == [path]

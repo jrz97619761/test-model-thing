@@ -1,23 +1,26 @@
 from __future__ import annotations
+import helpers.util as helpers
+
 from tmt.runtime.checkpoint import DummyByteFiles
-from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, Intervals, Sampling, group_config
+from tmt.util.configs import Intervals, Sampling
 from tmt.runtime.runtime import run_manifest, sweep_manifest
 
 INTERVALS = Intervals(5, 10, 15, 20)
 SAMPLING = Sampling('The ', 11, 8)
+MOCK = helpers.MockConfig()
 
 def test_run_manifest():
     train_files = DummyByteFiles('data/train/**')
     eval_files = DummyByteFiles('data/eval/**')
 
     record = run_manifest(
-        DEFAULT_CONFIG, train_files, eval_files,
+        MOCK.config, train_files, eval_files,
         11, 0, False, INTERVALS, SAMPLING, 1024,
         0, 0, 0, 'Start Time', 'runs/run/model.safetensors', 'running', '', ''
     )
 
     assert record == {
-        'model': group_config(DEFAULT_CONFIG),
+        'model': MOCK.config.dump(),
         'data': {
             'train': {'glob': 'data/train/**', 'files': []},
             'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024}
@@ -40,14 +43,14 @@ def test_sweep_manifest():
     dev_files = DummyByteFiles('data/dev/**')
 
     record = sweep_manifest(
-        DEFAULT_CONFIG, DEFAULT_GRID, train_files, eval_files, dev_files,
+        MOCK.config, MOCK.grid, train_files, eval_files, dev_files,
         11, 0, INTERVALS, SAMPLING, 1024,
         0, 0, 'Start Time', 'running', '', ''
     )
 
     assert record == {
-        'model': group_config(DEFAULT_CONFIG),
-        'grid': DEFAULT_GRID,
+        'model': MOCK.config.dump(),
+        'grid': MOCK.grid,
         'data': {
             'train': {'glob': 'data/train/**', 'files': []},
             'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024},
