@@ -2,12 +2,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import functools
+import os
 import shlex
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import timedelta
-from typing import Any, BinaryIO, Callable, Generator, Iterator
+from typing import Any, BinaryIO, Callable, Generator, Iterable, Iterator
 
 import rich_click as click
 from click.core import ParameterSource
@@ -29,6 +30,9 @@ def console() -> Console:
     return Console(stderr = True)
 
 CONTEXT_SETTINGS = dict(help_option_names = ['-h', '--help'], show_default = True)
+
+# lets a narrow help table break --x/--no-x at the slash rather than inside a flag
+click.rich_click.DELIMITER_SLASH = ' / '
 
 # version
 
@@ -130,6 +134,22 @@ def opt_data(*roles: str):
 
 # recorded settings
 
+def as_typed(value: Any) -> str:
+    '''A flag's value as written on the command line.'''
+    return ' '.join(shlex.quote(str(item)) for item in (value if isinstance(value, tuple) else (value, )))
+
+def defaults_from_last_run(names: tuple[str, ...]) -> Callable[[click.Command], click.Command]:
+    '''Help shows the last run's value as the default of each named option.'''
+
+    def decorate(command: click.Command) -> click.Command:
+        for param in command.params:
+            if param.name not in names: continue
+            param.show_default = f'last run\'s, else {'off' if param.default is False else as_typed(param.default)}'
+
+        return command
+
+    return decorate
+
 def fill_recorded(
     ctx: click.Context, names: tuple[str, ...], recorded: Callable[[], dict[str, Any]], source: str
 ) -> dict[str, Any]:
@@ -143,14 +163,9 @@ def fill_recorded(
 
     if taken:
         flags = {param.name: param.opts[0] for param in ctx.command.params}
-        words = []
+        words = ' '.join(flags[name] if value is True else f'{flags[name]} {as_typed(value)}' for name, value in taken.items())
 
-        for name, value in taken.items():
-            words.append(flags[name])
-            if value is True: continue
-            words.extend(shlex.quote(str(item)) for item in (value if isinstance(value, tuple) else (value, )))
-
-        console().print(f'{source}: {escape(' '.join(words))}', soft_wrap = True)
+        console().print(f'{source}: {escape(texts.one_line(words))}', soft_wrap = True)
 
     return {**ctx.params, **taken}
 
@@ -184,6 +199,18 @@ def check_training(
     validation.seed(sample_seed, '--sample SEED')
     validation.positive(sample_length, '--sample LENGTH')
 
+def check_output(output: Path, checkpoint: Path | None = None, data: Iterable[str] = ()) -> None:
+    '''Refuses, before any work, an output file that cannot be written or would replace an input.'''
+    validation.require(str(output) != '-', 'OUTPUT - stands for stdout, which only generate writes to')
+    validation.path_writable(output)
+    if checkpoint is not None: validation.path_output(output, checkpoint)
+
+    for path in data:
+        validation.require(
+            not (output.exists() and Path(path).exists() and output.samefile(path)),
+            lambda: f'OUTPUT {texts.escape(output)} is a data file, which would be overwritten'
+        )
+
 def check_eval(length: int, window: tuple[int, ...]) -> None:
     validation.positive(length, '--length')
     for value in window: validation.positive(value, '--window')
@@ -208,7 +235,7 @@ def check_generate(prompt: str, seed: int, length: int, temp: float) -> None:
 # status display
 
 def warning(message: str, run: str = '') -> None:
-    console().print(f'[yellow]Warning{run}: {escape(message)}[/yellow]', soft_wrap = True)
+    console().print(f'[yellow]Warning{run}: {escape(texts.printable(message))}[/yellow]', soft_wrap = True)
 
 class Status:
     '''Shows elapsed time, and a bar while the work is countable. Only draws when stderr is a terminal.'''
@@ -238,7 +265,9 @@ class Status:
         if self.visible: self.live.start()
 
     def stop(self) -> None:
-        if self.visible: self.live.stop()
+        # writing to a terminal that has been closed fails, which must not keep a run from saving
+        if self.visible:
+            with suppress(OSError): self.live.stop()
 
     @property
     def elapsed(self) -> float: return time.perf_counter() - self.started
@@ -246,7 +275,7 @@ class Status:
     def report(self, event: progress.Progress) -> None:
         if event.warning:
             run = f' (run {event.run.done} / {event.run.total})' if event.run else ''
-            warning(event.warning, run)
+            with suppress(OSError): warning(event.warning, run)
             return
 
         now = time.perf_counter()
@@ -258,7 +287,8 @@ class Status:
         self.reported, self.event = now, event
 
         # a short phase could otherwise start and end between two refreshes
-        if self.visible and event.phase != previous.phase: self.live.refresh()
+        if self.visible and event.phase != previous.phase:
+            with suppress(OSError): self.live.refresh()
 
     def details(self, event: progress.Progress) -> Iterator[str]:
         if event.opt_step is not None:
@@ -327,8 +357,13 @@ def can_write(path: Path, status: Status) -> bool:
     if not path.exists(): return True
     from rich.prompt import Confirm
 
-    prompt = f'{'Wipe directory' if path.is_dir() else 'Overwrite file'} [bold]{escape(str(path))}[/bold]?'
-    with pause_status(status): return Confirm.ask(prompt, console = console(), default = False)
+    action = 'Wipe directory' if path.is_dir() else 'Overwrite file'
+    prompt = f'{action} [bold]{escape(str(path))}[/bold]?'
+
+    if sys.stdin is not None:  # None when the shell closed it
+        with pause_status(status), suppress(EOFError): return Confirm.ask(prompt, console = console(), default = False)
+
+    validation.require(False, lambda: f'No input to answer \'{action} {texts.escape(path)}?\', so it was left as is')
 
 def wipe(folder: Path, status: Status) -> None:
     if folder.is_symlink(): console().print(f'[yellow]Symlink {escape(str(folder))} detected, leaving as is.[/yellow]', soft_wrap = True)
@@ -342,19 +377,35 @@ def trained_message(training, steps: int, time_limit: float | None) -> str:
     if time_limit is None or training.completed >= steps: return f'Training for {steps} steps complete'
     return f'Training stopped at the time limit after {training.completed} of {steps} steps'
 
-def report_best(training) -> None:
-    if training.best is None: return
-    console().print(
-        f'Best: {escape(str(training.best_path.resolve()))} (bpb {training.best['bpb']:.4f} at opt step {training.best['opt_step']})',
-        soft_wrap = True, highlight = False
-    )
+def note(message: str) -> None:
+    '''A plain status line.'''
+    console().print(escape(message), soft_wrap = True, highlight = False)
+
+def report_trained(training, keep_best: bool) -> None:
+    if training.eval_bpb is not None:
+        note(f'Eval bpb: {training.eval_bpb:.4f} at opt step {training.opt_step} (bits per byte, lower is better)')
+
+    if keep_best and training.best is not None:
+        note(f'Best: {training.best_path.resolve()} (bpb {training.best['bpb']:.4f} at opt step {training.best['opt_step']})')
+
+def report_bpb(score: dict[str, Any]) -> None:
+    note(f'Eval bpb: {score['full']['bpb']:.4f} (bits per byte, lower is better)')
+
+    if windows := ', '.join(f'{row['window']} = {row['bpb']:.4f}' for row in score['windows']):
+        note(f'By context window in bytes: {windows}')
+
+def report_cola(epochs: list[dict[str, Any]]) -> None:
+    held = epochs[-1]['held']
+
+    if not sum(held[count] for count in ('tp', 'tn', 'fp', 'fn')): note('CoLA held-out MCC: none, no sentences were held out')
+    else: note(f'CoLA held-out MCC: {held['mcc']:.2f} (from -100 to 100, 0 is chance)')
 
 @contextmanager
-def on_interrupt(note: Callable[[], str | None]) -> Generator[None, None, None]:
-    # enter it before the status display, so that has stopped when the note prints
+def on_interrupt(message: Callable[[], str | None]) -> Generator[None, None, None]:
+    # enter it before the status display, so that has stopped when the message prints
     try: yield
     except KeyboardInterrupt:
-        if message := note(): console().print(escape(message), soft_wrap = True, highlight = False)
+        if text := message(): note(texts.printable(text))
         raise
 
 def saved_note(training) -> str | None:
@@ -376,6 +427,18 @@ def write_stdout(data: bytes) -> None:
         stream.write(data)
         stream.flush()
 
+        # a pipe can still lead to the terminal, where the next status line would run on from the text
+        if console().is_terminal and not data.endswith(b'\n'): console().print()
+
+def flush_stdout() -> None:
+    '''A reader that closed early would otherwise only be noticed, and reported at length, while Python exits.'''
+    if sys.stdout is None: return
+
+    try: sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+
 # tmt
 
 CLICK_HINT = 'Use --help for more information'
@@ -393,8 +456,6 @@ def wrap(fn):
             if isinstance(result, int): sys.exit(result)
 
         except errors.TMTError as e: e.throw()
-
-        except BrokenPipeError: raise
 
         except click.FileError as e:
             errors.TMTError.warn(texts.escape(e), title = 'Failed to import file!', hint = CLICK_HINT, code = e.exit_code).throw()

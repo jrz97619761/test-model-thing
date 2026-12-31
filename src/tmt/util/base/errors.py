@@ -67,7 +67,8 @@ class TMTError(click.ClickException):
         click.echo(self.plain(), file = file, err = True)
 
     def clean(self, msg: str) -> str:
-        return msg.replace('\0', '\\0')
+        from tmt.util.base import texts
+        return texts.printable(msg.replace('\0', '\\0'))  # what a user typed must not drive the terminal
 
     def throw(self):
         self.show()

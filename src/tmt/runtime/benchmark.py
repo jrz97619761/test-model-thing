@@ -33,24 +33,29 @@ class CoLAHead(nn.Module):
         loss = nn.losses.cross_entropy(choice[None, :], mx.array([label])).mean()
         return loss, choice
 
+def cola_row(line: str, row: int) -> tuple[bytes, int]:
+    split = line.split('\t')
+
+    validation.require(len(split) == 4, lambda: (
+        f'CoLA row {row} should have 4 tab-separated columns (source, label, original label, sentence), not {len(split)}'
+    ))
+    _, raw_label, _, sentence = split
+
+    with validation.trycatch(ValueError, f'CoLA row label \'{texts.escape(raw_label)}\' could not be converted to integer'):
+        label = int(raw_label)
+
+    validation.iterable_elements((label, ), (0, 1), 'CoLA row label')
+    validation.iterable_nonempty(sentence.strip(), 'CoLA row sentence')
+
+    return files.encode_text(sentence, f'CoLA row {row} sentence'), label
+
 def cola_load(path: types.FilePath) -> CoLAData:
     data = []
 
     # reading in text mode turns \r\n and \r into \n, so splitting on \n keeps the file's own rows
     for row, line in enumerate(files.read_text(path).split('\n'), start = 1):
         if not line.strip(): continue
-        split = line.split('\t')
-
-        validation.bounded(len(split), 'eq', 4, 'CoLA row column count')
-        _, raw_label, _, sentence = split  # source, label, original label, sentence
-
-        with validation.trycatch(ValueError, f'CoLA row label \'{texts.escape(raw_label)}\' could not be converted to integer'):
-            label = int(raw_label)
-
-        validation.iterable_elements((label, ), (0, 1), 'CoLA row label')
-        validation.iterable_nonempty(sentence.strip(), 'CoLA row sentence')
-
-        data.append((files.encode_text(sentence, f'CoLA row {row} sentence'), label))
+        with validation.from_file(path): data.append(cola_row(line, row))
 
     validation.bounded(len(data), 'ge', 2, 'CoLA data 4-column row count')
     return data

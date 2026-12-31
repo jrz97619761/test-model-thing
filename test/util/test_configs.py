@@ -156,7 +156,8 @@ def test_parse_overrides():
     ('custom.other.spread=8', 'is not a model setting'),
     ('core.dim.x=8', 'is not a model setting'),
     ('custom.tmt0=8', 'names a section, not a setting'),
-], ids = ['no-value', 'unknown', 'seed', 'custom-type', 'too-deep', 'section'])
+    ('modules.block=[tmt0]', r'takes a JSON value, such as \["tmt0"\]'),
+], ids = ['no-value', 'unknown', 'seed', 'custom-type', 'too-deep', 'section', 'not-json'])
 def test_parse_overrides_invalid(entry: str, message: str):
     with pytest.raises(TMTError, match = message):
         configs.parse_overrides(helpers.MockConfig().config, [entry])

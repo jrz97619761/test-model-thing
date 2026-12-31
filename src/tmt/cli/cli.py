@@ -2,7 +2,7 @@ from __future__ import annotations
 import tmt.cli.setup as setup
 import rich_click as click
 
-from tmt.util import validation, files, configs, progress
+from tmt.util import validation, files, configs, progress, interrupts
 from tmt.util.base import texts
 
 from tmt.model import tokenizers
@@ -40,10 +40,14 @@ def init(path: Path, wipe: bool):
         for folder in ('train', 'eval', 'dev', 'cola'): make_folder(workspace / 'data' / folder, status)
 
     setup.done('Workspace initialized', path, status)
+    setup.note(
+        'Next: add text files to data/train/ and data/eval/, then run tmt train start model.json 1 in the workspace\n'
+        'data/dev/ is what tmt sweep scores candidates on, data/cola/dev.tsv is what tmt bench bench reads'
+    )
 
 @click.group()
 def tokenizer():
-    '''Import and convert tokenizer files.'''
+    '''Convert tokenizer files.'''
     pass
 
 @tokenizer.command('convert')
@@ -55,6 +59,8 @@ def tokenizer_convert(format: str, input: Path, output: Path):
     
     The TMT format is a JSON with a nonempty merges list of token ID pairs. 
     '''
+
+    setup.check_output(output)
 
     with setup.Status('Converting tokenizer') as status:
         match format:
@@ -96,8 +102,9 @@ def train_start(
     bpe: Path | None, run: str | None, name: str, overrides: tuple[str, ...], keep_best: bool, time_limit: float | None):
     '''Configure and train a new model.'''
 
-    import tmt.runtime.checkpoint as checkpoint_tmt
-    import tmt.runtime.runtime as runtime
+    with interrupts.held():
+        import tmt.runtime.checkpoint as checkpoint_tmt
+        import tmt.runtime.runtime as runtime
 
     if run is not None: validation.string_filename(run)
     validation.string_filename(name)
@@ -124,8 +131,12 @@ def train_start(
         training.run()
 
     setup.done(setup.trained_message(training, steps, time_limit), checkpoint_path, status)
-    if keep_best: setup.report_best(training)
+    setup.report_trained(training, keep_best)
 
+# what a resume takes from the checkpoint's last run
+RESUMED = ('data', 'eval_data', 'intervals', 'sample', 'length', 'keep_best')
+
+@setup.defaults_from_last_run(RESUMED)
 @train.command('resume')
 @setup.arg_path(folder = False, exists = True, writable = True)('checkpoint', help = 'Model checkpoint path')
 @setup.arg_seed()
@@ -133,7 +144,7 @@ def train_start(
 @setup.opt_intervals()
 @setup.opt_sample()
 @setup.opt_length()
-@setup.opt_steps()
+@setup.opt_steps(help = 'Optimizer steps to train beyond the checkpoint\'s')
 @setup.opt_keep_best()
 @setup.opt_time_limit()
 @click.pass_context
@@ -146,24 +157,21 @@ def train_resume(
     Data globs, --length, --intervals, --sample and --keep-best default to what the checkpoint's last run used.
 
     A <name>.best checkpoint without a manifest of its own takes them from <name>, except --keep-best.
-    Resuming it overwrites that best checkpoint. With no manifest at all, the defaults shown below apply.
+    Resuming it overwrites that best checkpoint. With no manifest at all, the values after "else" below apply.
 
     Log rows past the checkpoint's step, which it does not hold, are dropped from the logs after copying them
     to *_old_* files beside them.
     '''
 
-    import tmt.runtime.runtime as runtime
+    with interrupts.held():
+        import tmt.runtime.runtime as runtime
 
     def recorded() -> dict:
         setup.report_settings_source(checkpoint, runtime.settings_source(checkpoint))
         return runtime.recorded_settings(checkpoint)
 
-    settings = setup.fill_recorded(
-        ctx, ('data', 'eval_data', 'intervals', 'sample', 'length', 'keep_best'), recorded, 'From the last run\'s manifest'
-    )
-    data, eval_data, intervals, sample, length, keep_best = (
-        settings[name] for name in ('data', 'eval_data', 'intervals', 'sample', 'length', 'keep_best')
-    )
+    settings = setup.fill_recorded(ctx, RESUMED, recorded, 'From the last run\'s manifest')
+    data, eval_data, intervals, sample, length, keep_best = (settings[name] for name in RESUMED)
 
     setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data)
@@ -178,7 +186,7 @@ def train_resume(
         training.run()
 
     setup.done(setup.trained_message(training, steps, time_limit), checkpoint, status)
-    if keep_best: setup.report_best(training)
+    setup.report_trained(training, keep_best)
 
 @train.command('inspect')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -190,7 +198,8 @@ def train_inspect(checkpoint: Path):
     '''
 
     import json
-    import tmt.runtime.runtime as runtime
+    with interrupts.held():
+        import tmt.runtime.runtime as runtime
 
     summary = runtime.inspect(checkpoint)
     click.echo(json.dumps(summary))
@@ -200,8 +209,9 @@ def train_inspect(checkpoint: Path):
 def train_list(module: str):
     '''List all available modules of a specific type.'''
     
-    from tmt.model.blocks import BLOCKS
-    from tmt.model.losses import LOSSES
+    with interrupts.held():
+        from tmt.model.blocks import BLOCKS
+        from tmt.model.losses import LOSSES
 
     from rich.console import Console
     from rich.markup import escape
@@ -234,9 +244,10 @@ def check_config(
     '''
 
     import json
-    import tmt.runtime.check as check
-    import tmt.runtime.checkpoint as checkpoint_tmt
-    import tmt.cli.report as view
+    with interrupts.held():
+        import tmt.runtime.check as check
+        import tmt.runtime.checkpoint as checkpoint_tmt
+        import tmt.cli.report as view
 
     validation.positive(steps, '--steps')
 
@@ -274,7 +285,8 @@ def config_grid(paths: tuple[Path, ...], seeds: tuple[int, ...]):
     '''
 
     import json
-    import tmt.runtime.checkpoint as checkpoint_tmt
+    with interrupts.held():
+        import tmt.runtime.checkpoint as checkpoint_tmt
 
     for seed in seeds: validation.seed(seed, '--seed')
     loaded = [checkpoint_tmt.load_config(path) for path in paths]
@@ -286,12 +298,13 @@ def config_grid(paths: tuple[Path, ...], seeds: tuple[int, ...]):
     click.echo(json.dumps(grid, indent = 4))
 
     combinations = configs.grid_size({key: value for key, value in grid.items() if key != 'seed'})
-    repeats = max(len(seeds), 1)
+    summary = f'{texts.counted(len(loaded), 'config')} -> {texts.counted(combinations, 'combination')}'
 
-    setup.console().print(
-        f'{len(loaded)} configs -> {combinations} combinations x {repeats} seeds = {combinations * repeats} candidates',
-        soft_wrap = True, highlight = False
-    )
+    if seeds:
+        candidates = texts.counted(combinations * len(seeds), 'candidate')
+        summary += f' x {texts.counted(len(seeds), 'seed')} = {candidates}'
+
+    setup.note(summary)
 
 @click.group()
 def bench():
@@ -310,18 +323,19 @@ def bench():
 def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: tuple[int, ...]):
     '''Evaluate a checkpoint using bit-per-byte metrics.'''
 
-    import tmt.runtime.benchmark as benchmark
-    import tmt.runtime.checkpoint as checkpoint_tmt
+    with interrupts.held():
+        import tmt.runtime.benchmark as benchmark
+        import tmt.runtime.checkpoint as checkpoint_tmt
 
     setup.check_eval(length, window)
-    validation.path_output(output, checkpoint)
+    setup.check_output(output, checkpoint)
     validation.globs(eval = data)
-    checkpoint_tmt.ByteFiles(data).validate(length, 'eval')
+    held = checkpoint_tmt.ByteFiles(data).validate(length, 'eval')
+    setup.check_output(output, data = held.filenames())
 
     with setup.Status('Evaluating model') as status:
         status.report(progress.Progress('loading'))
         loaded = checkpoint_tmt.load(checkpoint).model
-        held = checkpoint_tmt.ByteFiles(data)
         score = benchmark.bpb_score(loaded, list(held.get(length)), window, callback = status.report)
 
         files.write_json(output, {
@@ -329,6 +343,7 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
         })
 
     setup.done('Evaluation complete', output, status)
+    setup.report_bpb(score)
 
 @bench.command('bench')
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
@@ -340,11 +355,12 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
 def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: int, split: float):
     '''Benchmark a checkpoint using bit-per-byte metrics and CoLA (corpus of linguistic acceptability).'''
 
-    import tmt.runtime.benchmark as benchmark
-    import tmt.runtime.checkpoint as checkpoint_tmt
+    with interrupts.held():
+        import tmt.runtime.benchmark as benchmark
+        import tmt.runtime.checkpoint as checkpoint_tmt
 
     setup.check_bench(seed, epochs, split)
-    validation.path_output(output, checkpoint)
+    setup.check_output(output, checkpoint, [data])
     validation.path_file(data)
 
     with setup.Status('Benchmarking model') as status:
@@ -356,6 +372,8 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
         files.write_json(output, {**result, 'source': source})
 
     setup.done('Benchmarking complete', output, status)
+    setup.report_bpb(result['bpb'])
+    setup.report_cola(result['cola'])
 
 @click.command()
 @click.argument(
@@ -377,6 +395,9 @@ def runs(
 ):
     '''List and compare training runs.
 
+    bpb is bits per byte of held-out data, so lower is better. upd/s is training steps per second, and ± is
+    the standard deviation over seeds.
+
     Setting columns show only what differs between the listed runs. A * marks a score measured on
     other data than the rest, and sorting by a score puts those last. The seed is the one that initialised
     the model.
@@ -392,8 +413,9 @@ def runs(
     averaged first and count as one.
     '''
 
-    import tmt.runtime.report as report
-    import tmt.cli.report as view
+    with interrupts.held():
+        import tmt.runtime.report as report
+        import tmt.cli.report as view
 
     paths = paths or (Path('.'), )
     base = None
@@ -431,13 +453,15 @@ def runs(
 def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int, temp: float):
     '''Generate text output using a checkpoint.'''
 
-    import tmt.runtime.runtime as runtime
-    import tmt.runtime.checkpoint as checkpoint_tmt
+    with interrupts.held():
+        import tmt.runtime.runtime as runtime
+        import tmt.runtime.checkpoint as checkpoint_tmt
 
     setup.check_generate(prompt, seed, length, temp)
 
     to_stdout = str(output) == '-'
-    if not to_stdout: validation.path_output(output, checkpoint)
+    # the manifest is only read when there is a file that could be lost
+    if not to_stdout: setup.check_output(output, checkpoint, runtime.recorded_data(checkpoint) if output.exists() else ())
 
     with setup.Status('Generating output') as status:
         status.report(progress.Progress('loading'))
@@ -480,7 +504,8 @@ def sweep(
 ):
     '''Sweep through, train, and compare models of various configurations.
 
-    --set changes the base config. The grid's own values still apply on top of it.
+    --set changes the base config. The grid's own values still apply on top of it, so --set on a setting the
+    grid lists has no effect, and warns.
 
     Every candidate is built and trained for two steps first, so a broken one stops the sweep before
     it starts. A non-finite loss or gradient there only warns, as it does in training.
@@ -493,9 +518,10 @@ def sweep(
     have moved. --intervals and --sample default to the ones that sweep used.
     '''
 
-    import tmt.runtime.runtime as runtime
-    import tmt.runtime.report as report
-    import tmt.cli.report as view
+    with interrupts.held():
+        import tmt.runtime.runtime as runtime
+        import tmt.runtime.report as report
+        import tmt.cli.report as view
 
     if resume:
         settings = setup.fill_recorded(
@@ -516,7 +542,7 @@ def sweep(
                 overrides = overrides, merges = setup.load_bpe(bpe), resume = resume, time_limit = time_limit
             )
 
-        view.sweep_plan(plan)
+        view.sweep_plan(plan, steps)
         if plan.failed: ctx.exit(1)
         return
 
@@ -535,9 +561,7 @@ def sweep(
 
     if output.is_dir(): view.sweep_summary(report.collect([output], setup.warning), best and best['run']['checkpoint'])
 
-    if failures:
-        from tmt.util.base import errors
-        raise errors.TMTError.error(f'Sweep finished with {len(failures)} failed candidate(s). Retry them with --resume.')
+    validation.require(not failures, f'Sweep finished with {len(failures)} failed candidate(s), retry them with --resume')
 
 # registration
 
@@ -547,4 +571,7 @@ for cmd in (
 
 @setup.wrap
 def main():
-    setup.tmt(standalone_mode = False)
+    interrupts.raise_on_termination()
+
+    try: setup.tmt(standalone_mode = False)
+    finally: setup.flush_stdout()

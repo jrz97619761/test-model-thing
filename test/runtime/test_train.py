@@ -18,7 +18,7 @@ import helpers.util as helpers
 
 from tmt.runtime import checkpoint, report, runtime
 from tmt.util.base.errors import TMTError
-from tmt.util import files, configs, progress, validation
+from tmt.util import files, configs, progress, validation, interrupts
 
 type MakeRun = Callable[..., runtime.TrainingRun]
 
@@ -263,6 +263,89 @@ def test_eval_budget_without_target_before_folders(
             configs.Intervals(1, 1, 1, 1), configs.Sampling('A', 1, 2), max_bytes = max_bytes
         )
     assert not mock_workspace.exists('runs')
+
+@pytest.mark.parametrize('phase', ['prompt', 'sample', 'eval'])
+def test_interrupt_cuts_a_sample_or_eval_short(
+    make_run: MakeRun, mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, phase: str
+):
+    mock_workspace.write('held.bin', b'WXYZ' * 20)
+    training = make_run(updates = 1, intervals = (100, 100, 1 if phase == 'eval' else 100, 100 if phase == 'eval' else 1), max_bytes = 80)
+    training.sampling = SAMPLING._replace(prompt = 'A' * (50 if phase == 'prompt' else 1), length = 50)
+    monkeypatch.setattr(training.model, 'sample', lambda logits, key = None: mx.array(65))
+    original = training.model.step
+    frozen_steps = 0
+
+    def interrupt(*args, **kwargs):
+        nonlocal frozen_steps
+        if kwargs.get('frozen'):
+            frozen_steps += 1
+            if frozen_steps == 1: signal.raise_signal(signal.SIGINT)
+
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(training.model, 'step', interrupt)
+    with pytest.raises(KeyboardInterrupt): training.run()
+
+    # the step or two that were under way finish, the rest are dropped
+    assert frozen_steps <= 2
+    assert training.saved_step == 1 and manifest(training)['run']['status'] == 'interrupted'
+
+@pytest.mark.parametrize('failing', ['save', 'record'])
+def test_interrupt_does_not_hide_a_failure(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, failing: str):
+    events = []
+    training = make_run(updates = 3, callback = events.append)
+    original_step, original_record = training.model.train_step, training.write_manifest
+
+    def interrupt(*args, **kwargs):
+        signal.raise_signal(signal.SIGINT)
+        return original_step(*args, **kwargs)
+
+    def full(*_) -> None: raise OSError(28, 'No space left on device')
+
+    def record():
+        if training.status == 'interrupted': full()
+        original_record()
+
+    monkeypatch.setattr(training.model, 'train_step', interrupt)
+    if failing == 'save': monkeypatch.setattr(checkpoint, 'save', full)
+    else: monkeypatch.setattr(training, 'write_manifest', record)
+
+    # still an interrupt, so that a sweep stops
+    with pytest.raises(KeyboardInterrupt): training.run()
+
+    warnings = [event.warning for event in events if event.warning]
+    assert len(warnings) == 1 and 'No space left on device' in warnings[0]
+
+def test_interrupt_while_the_record_is_written_is_not_lost(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    training = make_run(updates = 1)
+    original = training.write_manifest
+
+    def interrupt():
+        if training.status == 'complete': signal.raise_signal(signal.SIGINT)
+        original()
+
+    monkeypatch.setattr(training, 'write_manifest', interrupt)
+    with pytest.raises(KeyboardInterrupt): training.run()
+
+    assert manifest(training)['run']['status'] == 'complete'
+
+@pytest.mark.parametrize(('name', 'kept'), [
+    ('SIGINT', False), ('SIGTERM', False), ('SIGHUP', True),
+])
+def test_ignored_signals(name: str, kept: bool):
+    signum = getattr(signal, name)
+    previous = signal.signal(signum, signal.SIG_IGN)
+    handler = lambda *_: None
+
+    try:
+        installed = interrupts.install(handler)
+        # nohup ignores a closed terminal, and that stays
+        assert signal.getsignal(signum) is (signal.SIG_IGN if kept else handler)
+
+        interrupts.restore(installed)
+        assert signal.getsignal(signum) is signal.SIG_IGN
+
+    finally: signal.signal(signum, previous)
 
 @pytest.mark.parametrize('resume', [False, True], ids = ['fresh', 'resume'])
 @pytest.mark.parametrize('phase', ['update', 'sample', 'eval', 'save'])

@@ -22,10 +22,10 @@ def validate(config: configs.Config) -> None:
     config.check()
 
     for name in config.modules.block:
-        validation.key_exists(name, blocks.BLOCKS)
+        validation.key_exists(name, blocks.BLOCKS, 'config.modules.block')
         config.read(blocks.BLOCKS[name].cls.customtype, f'block {name!r}')
 
-    validation.key_exists(config.modules.loss, losses.LOSSES)
+    validation.key_exists(config.modules.loss, losses.LOSSES, 'config.modules.loss')
     config.read(losses.LOSSES[config.modules.loss].cls.customtype, f'loss {config.modules.loss!r}')
 
 def blame(error: Exception, name: str, layer: int) -> None:

@@ -370,7 +370,11 @@ def parse_overrides(config: Config, entries: Iterable[str]) -> dict[SettingPath,
         validation.require(not isinstance(node, dict), f'--set {texts.escape(repr(name))} names a section, not a setting')
 
         try: changes[path] = json.loads(text)
-        except ValueError: changes[path] = text
+        except ValueError:
+            validation.require(not isinstance(node, list), lambda: texts.escape(
+                f'--set {name} takes a JSON value, such as {json.dumps(node)}, not {text!r}'
+            ))
+            changes[path] = text
 
     return changes
 

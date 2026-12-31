@@ -2,6 +2,7 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+import sys
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -112,12 +113,18 @@ def test_help_no_setup(
 TRAIN_HELP = '--data GLOB Training document glob [default: data/train/**]'
 EVAL_HELP = '--eval-data GLOB Held-out evaluation document glob [default: data/eval/**]'
 DEV_HELP = '--dev-data GLOB Sweep development document glob [default: data/dev/**]'
+RESUME_HELP = (
+    '--data GLOB Training document glob [default: (last run\'s, else \'data/train/**\')]',
+    '--eval-data GLOB Held-out evaluation document glob [default: (last run\'s, else \'data/eval/**\')]',
+    '--length INTEGER Held-out evaluation input budget, in bytes [default: (last run\'s, else 8192)]',
+    'Optimizer steps to train beyond the checkpoint'
+)
 
 @pytest.mark.parametrize(('command', 'expected', 'absent'), [
     (('bench', 'bench'), ('--data PATH CoLA TSV file path [default: data/cola/dev.tsv]', ), ('--eval-data', '--dev-data')),
     (('bench', 'eval'), ('--data GLOB Held-out evaluation document glob [default: data/eval/**]', ), ('--eval-data', '--dev-data')),
     (('train', 'start'), (TRAIN_HELP, EVAL_HELP), ('--dev-data', )),
-    (('train', 'resume'), (TRAIN_HELP, EVAL_HELP), ('--dev-data', )),
+    (('train', 'resume'), RESUME_HELP, ('--dev-data', )),
     (('sweep', ), (TRAIN_HELP, EVAL_HELP, DEV_HELP), ()),
 ], ids = ['bench', 'eval', 'start', 'resume', 'sweep'])
 def test_help_glob_path_naming(
@@ -132,6 +139,24 @@ def test_help_glob_path_naming(
 
     assert all(line in text for line in expected)
     assert not any(flag in text for flag in absent)
+
+@pytest.mark.parametrize(('command', 'expected', 'absent'), [
+    (('train', 'start'), ('--no-keep-best', ), ()),
+    (('train', 'resume'), ('--no-keep-best', '(last run\'s, else off)'), ()),
+    (('runs', ), ('bits per byte', 'upd/s is training steps per second', '± is the standard deviation'), ()),
+    (('tokenizer', ), ('Convert tokenizer files.', ), ('Import', )),
+], ids = ['start', 'resume', 'runs', 'tokenizer'])
+def test_help_wording(
+    run_cli: helpers.CLIFixture, no_panel: helpers.StringFixture,
+    command: helpers.CLIArgs, expected: helpers.CLIArgs, absent: helpers.CLIArgs
+):
+    result = run_cli(*command, '--help')
+    assert result.zero(), result.stderr
+
+    text = no_panel(result.stdout)
+
+    assert all(part in text for part in expected), result.stdout
+    assert not any(part in text for part in absent)
 
 ## invalid args ##
 
@@ -212,6 +237,7 @@ def terminal(monkeypatch: pytest.MonkeyPatch) -> io.StringIO:
     from rich.console import Console
     from tmt.cli import setup
 
+    monkeypatch.setenv('TERM', 'xterm')  # a dumb terminal has no cursor to hide
     screen = io.StringIO()
     screen.isatty = lambda: True
 
@@ -258,6 +284,52 @@ def test_status_pauses_and_restores_cursor(terminal: io.StringIO):
             raise OSError
 
     assert terminal.getvalue().count(hide) == terminal.getvalue().count(show) == 2
+
+def test_status_survives_a_closed_terminal(terminal: io.StringIO):
+    from tmt.cli import setup
+
+    def closed(*_) -> None: raise OSError(5, 'Input/output error')
+
+    with setup.Status('Training model') as status:
+        status.report(TRAINING)
+        terminal.write = closed
+
+        status.report(Progress('saving'))
+        status.report(Progress(warning = 'late'))
+
+def test_status_messages_escape_control_characters(capsys: pytest.CaptureFixture):
+    from tmt.cli import setup
+
+    setup.warning('warned\x1b[31m')
+    with pytest.raises(KeyboardInterrupt), setup.on_interrupt(lambda: 'saved\x1b]0;title\x07'): raise KeyboardInterrupt
+
+    err = capsys.readouterr().err
+    assert 'warned\\x1b[31m' in err and 'saved\\x1b]0;title\\x07' in err
+    assert '\x1b' not in err
+
+def test_prompt_without_stdin(monkeypatch: pytest.MonkeyPatch, mock_workspace: helpers.MockWorkspace):
+    from tmt.cli import setup
+    from tmt.util.base.errors import TMTError
+
+    mock_workspace.write('kept', 'x')
+    monkeypatch.setattr(sys, 'stdin', None)  # as after <&- in a shell
+
+    with pytest.raises(TMTError, match = 'No input to answer'):
+        setup.can_write(mock_workspace.get('kept'), setup.Status('Writing'))
+
+@pytest.mark.parametrize(('data', 'added'), [
+    (b'text', '\n'), (b'text\n', ''),
+], ids = ['unfinished', 'finished'])
+def test_piped_output_leaves_the_status_its_own_line(
+    monkeypatch: pytest.MonkeyPatch, terminal: io.StringIO, data: bytes, added: str
+):
+    from tmt.cli import setup
+
+    monkeypatch.setattr(setup, 'stdout_is_terminal', lambda: False)
+    monkeypatch.setattr(setup, 'binary_stdout', io.BytesIO)
+
+    setup.write_stdout(data)
+    assert terminal.getvalue() == added
 
 @pytest.mark.parametrize('color', [False, True], ids = ['plain', 'force-color'])
 def test_status_redirected_prints_nothing(monkeypatch: pytest.MonkeyPatch, terminal: io.StringIO, color: bool):

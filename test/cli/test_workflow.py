@@ -13,8 +13,15 @@ import helpers.util as helpers
 
 ## helpers ##
 
+def default_signals() -> None:
+    # a test runner may be ignoring these, which a child would inherit
+    for signum in (signal.SIGINT, signal.SIGHUP): signal.signal(signum, signal.SIG_DFL)
+
 def run_script(script: str, *args: str, cwd: Any) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, '-c', script, *args], cwd = cwd, capture_output = True, text = True, timeout = 20)
+    return subprocess.run(
+        [sys.executable, '-c', script, *args], cwd = cwd, capture_output = True, text = True, timeout = 20,
+        preexec_fn = default_signals
+    )
 
 def assert_interrupted(result: subprocess.CompletedProcess[str]):
     assert result.returncode == -signal.SIGINT, result.stderr
@@ -86,7 +93,7 @@ def test_train_workflow(
     run('generate', str(saved), 'sample.bin', 'AB', '11', '--length', '3', '--temp', '0.75')
     assert len(base_workspace.read('sample.bin', binary = True)) <= 3
 
-@pytest.mark.parametrize('name', ['SIGINT', 'SIGTERM'])
+@pytest.mark.parametrize('name', ['SIGINT', 'SIGTERM', 'SIGHUP'])
 @pytest.mark.parametrize('entry', ['module', 'main'])
 def test_train_interrupted(
     base_workspace: helpers.MockWorkspace,
@@ -139,6 +146,116 @@ else:
     expected.train_step((65, 66, False))
 
     assert model_snapshot(loaded) == model_snapshot(expected)
+
+## sweep workflow ##
+
+SWEEP = ('sweep', 'grid.json', 'model.json', 'out', '5', '--steps', '1', '--data', 'train.bin', '--eval-data', 'eval.bin', '--dev-data', 'dev.bin')
+
+def test_sweep_terminated_between_candidates(base_workspace: helpers.MockWorkspace):
+    script = '''
+import signal
+import sys
+
+from tmt.runtime import runtime
+from tmt.cli.cli import main
+
+original = runtime.sweep_result
+
+def terminate(*args):
+    signal.raise_signal(signal.SIGTERM)
+    return original(*args)
+
+runtime.sweep_result = terminate
+main()
+'''
+
+    result = run_script(script, *SWEEP, cwd = base_workspace.cwd)
+    assert_interrupted(result)
+
+    assert '--resume' in result.stderr
+    assert json.loads(base_workspace.read('out/sweep.json'))['run']['status'] == 'interrupted'
+
+def test_sweep_ranking_comes_before_the_failure_error(base_workspace: helpers.MockWorkspace):
+    script = '''
+from tmt.runtime import runtime
+from tmt.cli.cli import main
+
+original = runtime.sweep_run
+
+def fail_first(candidate, *args):
+    if candidate.index == 1: raise OSError('injected')
+    return original(candidate, *args)
+
+runtime.sweep_run = fail_first
+main()
+'''
+
+    # both streams into one pipe, as with 2>&1, where stdout is buffered
+    result = subprocess.run(
+        [sys.executable, '-c', script, *SWEEP, '--keep-going'], cwd = base_workspace.cwd,
+        stdout = subprocess.PIPE, stderr = subprocess.STDOUT, text = True, timeout = 20
+    )
+
+    assert result.returncode == 1, result.stdout
+    assert result.stdout.index('Best: ') < result.stdout.index('failed candidate')
+
+## startup and exit ##
+
+@pytest.mark.parametrize('argv', [('--help', ), ('sweep', '--help'), ('--version', )], ids = ['help', 'sweep-help', 'version'])
+def test_startup_does_not_load_mlx(mock_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
+    script = '''
+import sys
+
+from tmt.cli.cli import main
+
+try: main()
+finally: print('mlx.core' in sys.modules, file = sys.stderr)
+'''
+
+    result = run_script(script, *argv, cwd = mock_workspace.cwd)
+    assert (result.returncode, result.stderr) == (0, 'False\n')
+
+# every command that needs mlx, with arguments that get it as far as loading it
+MLX_COMMANDS = [
+    ('train', 'start', 'model.json', '1'), ('train', 'resume', 'model.safetensors', '1'),
+    ('train', 'inspect', 'model.safetensors'), ('train', 'list', 'block'), ('check', 'model.json'),
+    ('config', 'grid', 'model.json'), ('bench', 'eval', 'model.safetensors', 'score.json'),
+    ('bench', 'bench', 'model.safetensors', 'score.json', '1'), ('runs', ),
+    ('generate', 'model.safetensors', 'out.bin', 'x', '1'), ('sweep', 'grid.json', 'model.json', 'out', '1'),
+]
+
+@pytest.mark.parametrize('argv', MLX_COMMANDS, ids = lambda argv: ' '.join(argv[:2]))
+def test_interrupt_while_mlx_loads_is_not_swallowed(base_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
+    # mlx can clear an interrupt raised while it loads, which this finder does in its place
+    script = '''
+import signal
+import sys
+
+class Swallow:
+    def find_spec(self, name, *args):
+        if name != 'mlx.core': return None
+
+        try: signal.raise_signal(signal.SIGINT)
+        except KeyboardInterrupt: pass
+
+sys.meta_path.insert(0, Swallow())
+from tmt.cli.cli import main
+main()
+'''
+
+    base_workspace.write(base_workspace.checkpoint, b'')
+
+    assert_interrupted(run_script(script, *argv, cwd = base_workspace.cwd))
+
+@pytest.mark.parametrize('argv', [('train', '--help'), ('runs', '--format', 'json')], ids = ['help', 'data'])
+def test_reader_closing_early(mock_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
+    process = subprocess.Popen(
+        [sys.executable, '-m', 'tmt', *argv], cwd = mock_workspace.cwd, stdout = subprocess.PIPE, stderr = subprocess.PIPE
+    )
+    process.stdout.close()
+    _, err = process.communicate(timeout = 20)
+
+    assert process.returncode == 1 and b'BrokenPipeError' not in err and b'Traceback' not in err, err
 
 ## bench workflow ##
 

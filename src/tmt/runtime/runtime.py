@@ -4,7 +4,7 @@ from tmt.model import model, tokenizers
 
 from tmt.runtime import benchmark, check, checkpoint
 
-from tmt.util import validation, files, configs, progress, environment
+from tmt.util import validation, files, configs, progress, environment, interrupts
 from tmt.util.base import types, texts, errors
 
 import mlx.core as mx
@@ -17,8 +17,6 @@ import itertools
 import json
 import math
 import time
-import threading
-import signal
 import sys
 import typing
 
@@ -29,19 +27,24 @@ class Stamp(NamedTuple):
     iso: str
     file: str
 
-def sample(model: model.Model, prompt: str, steps: int, seed: int):
+def sample(model: model.Model, prompt: str, steps: int, seed: int, callback: progress.Callback = progress.ignore):
     validation.seed(seed, 'sampling seed')
     snapshot = model.snapshot()
 
     try:
         model.reset()
+        generated = bytearray()
+
+        def report() -> None: callback(progress.Progress(count = progress.Count('byte', len(generated), steps)))
+
         for token in model.tokenizer.encode(files.encode_text(prompt, 'Sample prompt')):
+            report()
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
         key = mx.random.key(seed)
-        generated = bytearray()
 
         while len(generated) < steps:
+            report()
             key, sample_key = mx.random.split(key)
 
             token = int(model.sample(logits, key = sample_key).item())
@@ -141,6 +144,21 @@ def recorded_settings(path: types.FilePath) -> dict[str, Any]:
     with validation.from_file(manifest_dir(source) / 'manifest.json'):
         return manifest_settings(read_manifest(source), keep_best = source == Path(path))
 
+def recorded_data(path: types.FilePath) -> list[str]:
+    '''The data files of the checkpoint's last run.'''
+    if (source := settings_source(path)) is None: return []
+
+    with validation.from_file(manifest_dir(source) / 'manifest.json'):
+        data = read_manifest(source).get('data', {})
+        validation.instance(data, dict, 'manifest.data')
+
+        for role, entry in data.items():
+            validation.instance(entry, dict, f'manifest.data.{role}')
+            validation.instance(entry.get('files'), list, f'manifest.data.{role}.files')
+            for file in entry['files']: validation.instance(file, str, f'manifest.data.{role}.files')
+
+        return [file for entry in data.values() for file in entry['files']]
+
 def manifest_settings(manifest: dict[str, Any], keep_best: bool) -> dict[str, Any]:
     settings = {}
     if keep_best and manifest['training'].get('keep_best'): settings['keep_best'] = True
@@ -236,6 +254,9 @@ def inherited(path: types.FilePath, opt_step: int) -> Inherited:
     return Inherited(seed, lineage)
 
 # training run
+
+class Abandoned(Exception):
+    '''Raised inside an eval or sample by an interrupt, which drops it so that the run can save and stop.'''
 
 def drop_unsaved(log: Path, opt_step: int, stamp: str) -> int:
     '''Removes the rows past opt_step, which the checkpoint does not hold, and says how many. The log is
@@ -394,6 +415,7 @@ class TrainingRun:
         self.nll_sum = 0.0
         self.nll_bytes = 0
         self.loss_components = {}
+        self.eval_bpb: float | None = None  # the latest score
 
         self.time_limit = time_limit
         self.trained = 0.0  # seconds spent on training steps alone, measured only under a time limit
@@ -435,6 +457,9 @@ class TrainingRun:
             loss = self.loss if self.completed else None,
             time_left = None if self.time_limit is None else max(self.time_limit - self.trained, 0.0)
         ))
+
+    def abandon_if_interrupted(self, event: progress.Progress) -> None:
+        if self.interrupted: raise Abandoned
 
     def check_finite(self, value: float, name: str) -> None:
         if math.isfinite(value) or self.warned: return
@@ -483,7 +508,12 @@ class TrainingRun:
 
     def report_sample(self) -> None:
         self.notify('sampling')
-        sampled = sample(self.model, self.sampling.prompt, self.sampling.length, self.sampling.seed)
+
+        try: sampled = sample(
+            self.model, self.sampling.prompt, self.sampling.length, self.sampling.seed, self.abandon_if_interrupted
+        )
+        except Abandoned: return
+
         step = self.opt_step
 
         self.sample_dir.mkdir(parents = True, exist_ok = True)
@@ -501,12 +531,17 @@ class TrainingRun:
 
     def report_eval(self) -> None:
         self.notify('evaluating')
-        bpb = benchmark.bpb_score(
-            self.model, list(self.eval_files.get(self.max_bytes)),
-            callback = lambda event: self.notify('evaluating', event.count)
-        )
+
+        def scored(event: progress.Progress) -> None:
+            self.abandon_if_interrupted(event)
+            self.notify('evaluating', event.count)
+
+        try: bpb = benchmark.bpb_score(self.model, list(self.eval_files.get(self.max_bytes)), callback = scored)
+        except Abandoned: return
+
         self.report('eval.jsonl', {**bpb, 'data': self.eval_identity})
-        self.check_finite(score := bpb['full']['bpb'], 'Eval bpb')
+        self.eval_bpb = score = bpb['full']['bpb']
+        self.check_finite(score, 'Eval bpb')
 
         if self.keep_best and math.isfinite(score) and (self.best is None or score < self.best['bpb']): self.save_best(score)
 
@@ -647,13 +682,7 @@ class TrainingRun:
 
         # interrupt handler
 
-        handlers = {}
-        if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                handler = signal.getsignal(signum)
-                if handler is not None:
-                    handlers[signum] = handler
-                    signal.signal(signum, interrupt)
+        handlers = interrupts.install(interrupt)
 
         # training run
 
@@ -711,7 +740,15 @@ class TrainingRun:
                 if self.completed != self.logged: self.report_loss()
 
             finally:
-                for signum, handler in handlers.items(): signal.signal(signum, handler)
+                interrupts.restore(handlers)
+
+                # one that came while the record was written would be lost, and a sweep would carry on
+                if self.interrupted:
+                    # the interrupt takes the place of an error on its way out, so that is reported first
+                    if isinstance(error := sys.exception(), Exception):
+                        self.callback(progress.Progress(warning = f'The run also failed: {check.describe(error)}'))
+
+                    raise KeyboardInterrupt
 
         return self.model
 
@@ -1077,6 +1114,10 @@ def plan_sweep(
 
     if ('seed', ) in axes:
         callback(progress.Progress(warning = f'SEED {seed} is unused, the grid lists seeds {axes[('seed', )]}'))
+
+    for setting in dict.fromkeys(entry.partition('=')[0] for entry in overrides):
+        if tuple(setting.split('.')) in axes:
+            callback(progress.Progress(warning = f'--set {setting} has no effect, the grid lists that setting'))
 
     combinations = list(itertools.product(*(axes[path] for path in paths)))
     candidates = [sweep_candidate(index, seed, paths, values, config) for index, values in enumerate(combinations, 1)]

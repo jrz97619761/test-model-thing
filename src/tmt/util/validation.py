@@ -4,6 +4,7 @@ from typing import Any, Generator, Literal, TYPE_CHECKING, cast
 from collections.abc import Mapping, Iterable, Callable
 
 import math
+import os
 
 from pathlib import Path
 from contextlib import contextmanager
@@ -238,12 +239,22 @@ def arrays_match(actual: Any, expected: Any, name: str) -> None:
 def string(value: Any, name: str = 'String') -> None:
     instance(value, str, name)
 
+# leaves room under the usual 255-byte limit for what tmt adds to a name, such as .best.safetensors
+FILENAME_BYTES = 200
+
 def string_filename(filename: Any, name: str = 'Filename') -> None:
+    import unicodedata
+
     string(filename, name)
     expectall([
         lambda: iterable_nonempty(filename, name),
         lambda: iterable_elements((filename, ), ('.', '..'), name, exclude = True),
-        lambda: iterable_elements(('/', '\\', '\0'), filename, f'{name} Character', exclude = True)
+        lambda: iterable_elements(('/', '\\', '\0'), filename, f'{name} Character', exclude = True),
+        # control characters and line breaks, which would split the rows of a listing
+        lambda: require(
+            not any(unicodedata.category(c) in ('Cc', 'Zl', 'Zp') for c in filename), f'{name} should not hold control characters'
+        ),
+        lambda: bounded(len(filename.encode(errors = 'surrogateescape')), 'le', FILENAME_BYTES, f'{name} length in bytes')
     ], msg = texts.VAL_STR_FILENAME(filename))
 
 def string_publicvar(value: Any, name: str = 'Name') -> None:
@@ -285,8 +296,14 @@ def path_parent(p: Any) -> None:
     path(p)
     require(Path(p).parent.is_dir(), lambda: texts.VAL_PATH_PARENT(p))
 
+def path_writable(p: Any) -> None:
+    '''The folder a file would be written in exists and can be written to.'''
+    path_parent(p)
+    folder = Path(p).resolve().parent  # a symlinked output is written where it points
+    require(os.access(folder, os.W_OK), lambda: texts.VAL_PATH_UNWRITABLE(folder))
+
 def path_output(out: Any, src: Any) -> None:
-    path_parent(out)
+    path_writable(out)
     path(src)
     
     output = Path(out)
@@ -294,10 +311,10 @@ def path_output(out: Any, src: Any) -> None:
 
 def globs(**patterns: str) -> None:
     import glob
-    import os.path
 
     for role, pattern in patterns.items():
         matched = [path for path in glob.iglob(pattern, recursive = True) if os.path.isfile(path)]
 
-        require(matched, lambda: texts.VAL_GLOB_NONE(role, pattern))
-        require(any(os.path.getsize(path) for path in matched), lambda: texts.VAL_GLOB_EMPTY(role, pattern))
+        hint = 'Add text files that match it, or give another glob (--help lists the option)'
+        require(matched, lambda: texts.VAL_GLOB_NONE(role, pattern), hint)
+        require(any(os.path.getsize(path) for path in matched), lambda: texts.VAL_GLOB_EMPTY(role, pattern), hint)

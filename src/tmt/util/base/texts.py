@@ -68,6 +68,8 @@ def printable(text: str, keep: str = '\n\t') -> str:
 
 def one_line(text: str) -> str: return printable(text, keep = '')
 
+def counted(number: int, noun: str) -> str: return f'{number} {noun}{'' if number == 1 else 's'}'
+
 def unwrap(text: str) -> str:
     '''Removes all whitespace characters, excluding space, from string.'''
     import re
@@ -174,7 +176,7 @@ VAL_ARR_SHAPE: Template[
     'matching array shape/dtype', f'{{shape {str(expected_shape)}, dtype {str(expected_dtype).split('.')[-1]}}}'
 )
 
-VAL_STR_FILENAME: Template[str] = lambda file: VAL_RECEIVE('invalid filename', file)
+VAL_STR_FILENAME: Template[str] = lambda file: VAL_RECEIVE('invalid filename', one_line(file))
 VAL_STR_PUBLICVAR: Template[str] = lambda value, name: VAL_RECEIVE(f'non-public variable name for {wrap(escape(name), 'bold underline')}', value)
 
 VAL_PATH_NOTEXISTS: Template[str] = lambda path: VAL_RECEIVE('existing path', path)
@@ -187,6 +189,7 @@ VAL_PATH_EMPTY: Template[str] = lambda path: VAL_RECEIVE('nonempty directory', p
 VAL_PATH_NONEMPTY: Template[str] = lambda path: VAL_RECEIVE('empty directory', path)
 
 VAL_PATH_PARENT: Template[str] = lambda path: VAL_RECEIVE('path with invalid parent directory', path)
+VAL_PATH_UNWRITABLE: Template[str] = lambda path: VAL_RECEIVE('unwritable output directory', path)
 VAL_PATH_OUTPUT: Template[str] = lambda path: VAL_RECEIVE('identical source and output paths', f'{path}, {path}')
 
 VAL_GLOB_NONE: Template[str, str] = lambda name, glob: VAL_RECEIVE(

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import math
 
+import rich_click as click
+
 from rich.cells import cell_len
 from rich.console import Console
 from rich.markup import escape
@@ -200,11 +202,12 @@ def sweep_summary(runs: list[report.Run], best: str | None) -> None:
     ranked = report.ordered(runs, 'dev')
     table(*columns(ranked)[:2])
 
+    # echo flushes, so that these stay ahead of an error printed to stderr after them
     for name, means in report.by_setting(ranked):
         values = ', '.join(f'{cell(value)} = {mean:.4f} (n={count})' for value, mean, count in means)
-        print(texts.printable(f'By {name}: {values}'))
+        click.echo(texts.printable(f'By {name}: {values}'))
 
-    print(texts.one_line(f'Best: {best}' if best else 'No candidate has a finite dev score.'))
+    click.echo(texts.one_line(f'Best: {best}' if best else 'No candidate has a finite dev score.'))
 
 def check_result(result: dict, loaded: str) -> None:
     '''What tmt check found, one line per fact. `loaded` says which files the code came from.'''
@@ -229,7 +232,7 @@ def check_result(result: dict, loaded: str) -> None:
 
         print(f'info  trace vs full BPTT (cosine): {', '.join(parts)}')
 
-def sweep_plan(plan) -> None:
+def sweep_plan(plan, steps: int) -> None:
     '''The candidates a sweep would train, and whether each passed its preflight.'''
     def outcome(index: int, error: str | None, warning: str | None) -> str:
         if index in plan.done: return 'done'
@@ -243,4 +246,6 @@ def sweep_plan(plan) -> None:
     table(['#', 'settings', 'seed', 'params', 'preflight'], [[texts.one_line(value) for value in row] for row in rows])
 
     if plan.failed: print(f'{len(plan.failed)} of {len(plan.candidates)} candidates failed. Nothing was trained.')
-    else: print(f'{len(plan.candidates)} candidates passed. Nothing was trained.')
+    else:
+        total = (len(plan.candidates) - len(plan.done)) * steps
+        print(f'{texts.counted(len(plan.candidates), 'candidate')} passed, {total} training steps to run. Nothing was trained.')
