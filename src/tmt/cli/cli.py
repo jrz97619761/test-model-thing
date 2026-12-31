@@ -187,6 +187,47 @@ def train_list(module: str):
     for name, entry in registry.items():
         console.print(f'[bold cyan]{escape(name)}:[/bold cyan] {escape(entry.desc)}')
 
+@click.command('check')
+@setup.arg_path(folder = False, exists = True)('config', help = 'Model config path')
+@setup.opt_set()
+@setup.arg_path(folder = False, exists = True, option = True)('--bpe', help = 'BPE tokenizer path')
+@click.option('--steps', type = int, default = 64, help = 'Training steps to time')
+@click.option('--traces', is_flag = True, help = 'Compare trace gradients with full backpropagation through time')
+@click.option('--format', 'layout', type = click.Choice(['text', 'json']), default = 'text', help = 'Output format')
+@click.pass_context
+def check_config(
+    ctx: click.Context, config: Path, overrides: tuple[str, ...], bpe: Path | None,
+    steps: int, traces: bool, layout: str
+):
+    '''Check a config's blocks and loss before training them.
+
+    Builds the model and trains it on a short text. Reports its size and speed, and whether outputs and
+    gradients are finite, every weight gets a gradient, and reset, frozen steps, snapshots and checkpoints
+    behave. Exits 1 if anything fails.
+    '''
+
+    import json
+    import tmt.runtime.check as check
+    import tmt.runtime.checkpoint as checkpoint_tmt
+    import tmt.cli.report as view
+
+    validation.positive(steps, '--steps')
+
+    with setup.Status('Checking model') as status:
+        status.report(progress.Progress('loading'))
+        result = check.check(
+            checkpoint_tmt.load_config(config, overrides), setup.load_bpe(bpe),
+            steps, traces, callback = status.report
+        )
+
+    if layout == 'json':
+        click.echo(json.dumps(files.nullify({**result, 'findings': [finding._asdict() for finding in result['findings']]}), indent = 4))
+    else:
+        loaded = ', '.join(dict.fromkeys(result.get('sources', {}).values())) or 'unknown'
+        view.check_result(result, loaded)
+
+    if any(finding.status == 'fail' for finding in result['findings']): ctx.exit(1)
+
 @click.group('config')
 def config_group():
     '''Build config files.'''
@@ -406,7 +447,7 @@ def sweep(
 # registration
 
 for cmd in (
-    init, tokenizer, train, runs, config_group, bench, generate, sweep
+    init, tokenizer, train, runs, check_config, config_group, bench, generate, sweep
 ): setup.tmt.add_command(cmd)
 
 @setup.wrap

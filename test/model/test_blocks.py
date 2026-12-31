@@ -10,6 +10,7 @@ import helpers.util as helpers
 from tmt.model.blocks import BLOCKS, Block, TMT0Block, FieldNames, FwdOutput, BwdInput, GradTree, BwdOutput, EncoderGrad
 from tmt.model.losses import LOSSES, Loss, CEOnlyLoss
 from tmt.model.model import Model
+from tmt.runtime import check
 from tmt.runtime.checkpoint import validate_config
 from tmt.util.base.errors import TMTError
 from tmt.util.base.types import Entry, Fields
@@ -130,7 +131,7 @@ def test_block_lazy_validation(operation: str):
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache', 'noweights'])
 def test_block_training(
-    monkeypatch: pytest.MonkeyPatch, block_init: BlockInit, model_snapshot: helpers.SnapshotModel,
+    block_init: BlockInit, model_snapshot: helpers.SnapshotModel,
     block: str
 ):
     model: Model = block_init(block)
@@ -140,37 +141,21 @@ def test_block_training(
     paramcount = sum(value.size for _, value in util.tree_flatten(model.parameters()))
     assert model.count() == paramcount - buffers
 
-    gradients = []
-    update = model.optimizer.apply
+    # train, which requires finite outputs, losses and gradients
 
-    def capture(model, grads):
-        gradients.append(dict(util.tree_flatten(grads)))
-        update(model, grads)
-
-    monkeypatch.setattr(model.optimizer, 'apply', capture)
-
-    # train
-
-    for current, target in [(65, 66), (66, 67), (67, 68)]:
-        loss, (output, _) = model.train_step((current, target, False))
-        assert output.shape == (257, )
-        assert mx.isfinite(loss).item()
+    unused = check.train(model, [65, 66, 67, 68])
 
     assert model.optimizer.opt.state['step'].item() == 3
     assert model.optimizer.compiled is not None
-
-    grads: dict[str, Any] = gradients[-1]
+    names = [name for name, _ in util.tree_flatten(model.trainable_parameters())]
 
     if block == 'noweights': groups = ['encoder', 'decoder']
     else: groups = ['encoder', 'decoder', 'blocks']
 
     for group in groups:
         assert any(
-            mx.any(value != 0).item() for name, value in grads.items() if name.startswith(f'{group}.')
+            name not in unused for name in names if name.startswith(f'{group}.')
         ), f'{group} gradients are all zero for {block}'
-
-    for name, value in grads.items():
-        assert mx.all(mx.isfinite(value)).item(), f'gradient {name!r} is not finite'
 
     final: dict[str, Any] = model_snapshot(model)
     assert any(
@@ -210,9 +195,7 @@ def test_block_step_reset(block_init: BlockInit, model_snapshot: helpers.Snapsho
 
     # reset test
 
-    model.reset()
-    (first, _, _), _ = model.step(mx.array(65), frozen = True)
-    model.step(mx.array(66), frozen = True)
+    check.reset_repeats(model, [65, 66])
     model.reset()
 
     for index, layer in enumerate(model.blocks):
@@ -220,9 +203,6 @@ def test_block_step_reset(block_init: BlockInit, model_snapshot: helpers.Snapsho
             assert mx.all(getattr(layer, name) == 0).item(), (
                 f'layer {index} field {name!r} did not reset'
             )
-
-    (again, _, _), _ = model.step(mx.array(65), frozen = True)
-    assert mx.array_equal(first, again).item()
 
 @pytest.mark.parametrize('block', ['tmt0', 'matrixcache'])
 def test_block_eval_freeze(
@@ -606,30 +586,8 @@ def test_tmt0_compact_matches_dense(monkeypatch: pytest.MonkeyPatch, model_creat
     assert compact.blocks[0].embedids.tolist() == [70]
     assert int(compact.optimizer.opt.state['step'].item()) == 8
 
-def bptt_last_loss(model: Model, sequence: list[int]):
-    # Full backprop through time through the model's own forward pass (Model.step). Each block's
-    # state is carried to the next step as is, without the stop_gradient that Block.commit applies,
-    # so mx.grad differentiates the last step's loss through the whole history.
-    saved = [block.snapshot() for block in model.blocks]
-
-    def last_loss(params):
-        model.update(params)
-        for block in model.blocks: block.states = mx.zeros_like(block.states)
-        for byte in sequence[:-1]:
-            (x, states, _), (output, _) = model.step(mx.array(byte))
-            for block, state in zip(model.blocks, states): block.states = state['states']
-        target = mx.array(sequence[-1])
-        fields = {'x': x, 'output': output, 'target': target, 'target_emb': mx.stop_gradient(model.encoder(target))}
-        return model.loss.loss(fields, {})
-
-    params = model.trainable_parameters()
-    grads = mx.grad(last_loss)(params)
-    model.update(params)
-    for block, fields in zip(model.blocks, saved): block.restore(fields)
-    return dict(util.tree_flatten(grads))
-
 @pytest.mark.parametrize('layers', [1, 3], ids = ['one', 'three'])
-def test_tmt0_traces_match_bptt(monkeypatch: pytest.MonkeyPatch, model_create: helpers.CreateModel, layers: int):
+def test_tmt0_traces_match_bptt(model_create: helpers.CreateModel, layers: int):
     # With learning frozen (rate 0), the trace gradient TMT0 hands the optimizer must equal the
     # full-history BPTT gradient of the same loss. Run on CPU: this checks the maths, not a backend.
     with mx.stream(mx.cpu):
@@ -639,13 +597,11 @@ def test_tmt0_traces_match_bptt(monkeypatch: pytest.MonkeyPatch, model_create: h
         })
         model.reset()
 
-        captured = {}
-        monkeypatch.setattr(model.optimizer, 'apply', lambda _, grads: captured.update(grads = grads))
-
         sequence = list(b'abcabd abcabd xyz abc')
-        for current, target in zip(sequence[:-1], sequence[1:]):
-            model.train_step((current, target, False))
+        with check.captured_gradients(model) as captured:
+            for current, target in zip(sequence[:-1], sequence[1:]):
+                model.train_step((current, target, False))
 
-        expected = bptt_last_loss(model, sequence)
-        for name, actual in util.tree_flatten(captured['grads']):
+        expected = check.bptt_last_loss(model, sequence)
+        for name, actual in captured[-1].items():
             assert mx.allclose(actual, expected[name], rtol = 1e-4, atol = 1e-6).item(), name

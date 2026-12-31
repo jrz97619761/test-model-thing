@@ -151,3 +151,25 @@ def sweep_summary(runs: list[report.Run], best: str | None) -> None:
         print(texts.printable(f'By {name}: {values}'))
 
     print(texts.printable(f'Best: {best}' if best else 'No candidate has a finite dev score.'))
+
+def check_result(result: dict, loaded: str) -> None:
+    '''What tmt check found, one line per fact. `loaded` says which files the code came from.'''
+    print(texts.printable(f'stack: {', '.join(result['stack'])}, loss: {result['loss']}    from {loaded}'))
+
+    if params := result.get('params'):
+        parts = ', '.join(f'{name} {params[name]:,}' for name in ('encoder', 'blocks', 'decoder'))
+        print(f'params  {params['total']:,}  ({parts})')
+
+    if 'updates_per_sec' in result:
+        memory = result['peak_memory'] / 2 ** 20
+        print(f'speed   about {result['updates_per_sec']:.0f} updates/s, peak memory {memory:.1f} MiB')
+
+    for status, text in result['findings']:
+        print(texts.printable(f'{status.upper() if status == 'fail' else status:5} {text}'))
+
+    if similarity := result.get('traces'):
+        low = {name: value for name, value in similarity.items() if value < 0.995}
+        parts = [f'{name} {value:.2f}' for name, value in sorted(low.items(), key = lambda item: item[1])]
+        if len(low) < len(similarity): parts.append(f'{'others' if low else 'all'} 1.00')
+
+        print(f'info  trace vs full BPTT (cosine): {', '.join(parts)}')
