@@ -13,7 +13,7 @@ import helpers.util as helpers
 from tmt.runtime import checkpoint, runtime
 from tmt.util.base import types
 from tmt.util.base.errors import TMTError
-from tmt.util import configs
+from tmt.util import configs, progress
 
 def setup_sweep(workspace: helpers.MockWorkspace, mock: helpers.MockConfig) -> tuple[list[Path], Path, Path]:
     workspace.write(workspace.config, json.dumps(checkpoint.validate_config(mock.config).dump()))
@@ -26,10 +26,10 @@ def setup_sweep(workspace: helpers.MockWorkspace, mock: helpers.MockConfig) -> t
 
 def run_sweep(
     paths: list[types.FilePath], grid: types.FilePath, config: types.FilePath, output: Path,
-    seed: int = 11, name: str = 'run'
+    seed: int = 11, name: str = 'run', callback: progress.Callback = progress.ignore
 ) -> dict[str, Any]:
     return runtime.sweep(*(str(path) for path in paths), grid, config, output,
-                         name, seed, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4)
+                         name, seed, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4, callback)
 
 @pytest.mark.parametrize(('grid', 'message'), [
     ([], 'Expected type dict for sweep grid'),
@@ -201,3 +201,25 @@ def test_sweep_failure_preserves_completed_row(
     with pytest.raises(TMTError, match = 'Received nonempty directory:'):
         run_sweep(paths, grid, config, output)
     assert (output / 'results.jsonl').read_bytes() == rows
+
+def test_sweep_progress(mock_workspace: helpers.MockWorkspace):
+    grid = {'seed': [11, 22], 'core': {'dim': [4, 8]}}
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
+
+    events = []
+    best = run_sweep(paths, grid, config, mock_workspace.get('out'), callback = events.append)
+    quiet = run_sweep(paths, grid, config, mock_workspace.get('quiet'))
+    assert best['eval'] == quiet['eval']
+
+    for index in range(1, 5):
+        candidate = [event for event in events if event.run == progress.Count('run', index, 4)]
+
+        # candidates run one after the other
+        assert events[:len(candidate)] == candidate
+        events = events[len(candidate):]
+
+        assert candidate[0].phase == 'loading'
+        assert [event.count.done for event in candidate if event.count and event.phase is None] == [0, 1]
+        assert (candidate[-1].phase, candidate[-1].part) == ('scoring', progress.Count('target', 3, 3))
+
+    assert not events

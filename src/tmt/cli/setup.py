@@ -2,15 +2,21 @@ from __future__ import annotations
 from pathlib import Path
 
 import functools
+import time
 from contextlib import contextmanager
-from typing import Generator
+from datetime import timedelta
+from typing import Generator, Iterator
 
 import rich_click as click
-from rich.console import Console
+from rich.console import Console, ConsoleOptions, RenderableType
+from rich.live import Live
 from rich.markup import escape
-from rich.status import Status
+from rich.progress_bar import ProgressBar
+from rich.spinner import Spinner
+from rich.table import Table
+from rich.text import Text
 
-from tmt.util import validation, files, configs
+from tmt.util import validation, files, configs, progress
 from tmt.util.base import texts
 
 @functools.cache
@@ -174,14 +180,104 @@ def check_generate(prompt: str, seed: int, length: int, temp: float) -> None:
     validation.positive(length, '--length', strict = False)
     validation.finite(temp, '--temp')
 
+# status display
+
+class Status:
+    '''Shows elapsed time, and a bar while the work is countable. Only draws when stderr is a terminal.'''
+
+    BAR = (10, 40)  # narrowest and widest bar
+
+    def __init__(self, title: str) -> None:
+        self.title = title
+        self.event = progress.Progress()
+
+        self.started = self.reported = self.counted = time.perf_counter()
+        self.working = 0.0  # time spent on the counted work alone, without evals, samples and saves
+
+        self.spinner = Spinner('dots', style = 'status.spinner')
+
+        # FORCE_COLOR makes rich treat a redirected stderr as a terminal
+        self.visible = console().is_interactive and console().file.isatty()
+        self.live = Live(self, console = console(), refresh_per_second = 10, transient = True)
+
+    def __enter__(self) -> Status:
+        self.start()
+        return self
+
+    def __exit__(self, *_) -> None: self.stop()
+
+    def start(self) -> None:
+        if self.visible: self.live.start()
+
+    def stop(self) -> None:
+        if self.visible: self.live.stop()
+
+    @property
+    def elapsed(self) -> float: return time.perf_counter() - self.started
+
+    def report(self, event: progress.Progress) -> None:
+        now = time.perf_counter()
+        previous, count = self.event, event.count
+
+        if count is not None and count.done == 0: self.counted, self.working = now, 0.0
+        elif previous.count is not None and previous.phase is None: self.working += now - self.reported
+
+        self.reported, self.event = now, event
+
+        # a short phase could otherwise start and end between two refreshes
+        if self.visible and event.phase != previous.phase: self.live.refresh()
+
+    def details(self, event: progress.Progress) -> Iterator[str]:
+        if event.opt_step is not None:
+            yield f'opt step {event.opt_step}'
+
+            count = event.count
+            if event.loss is not None: yield f'loss {event.loss:.4f}'
+            if count.done and self.working: yield f'{count.done / self.working:.1f} updates/s'
+
+            if 0 < count.done < count.total:
+                left = (time.perf_counter() - self.counted) / count.done * (count.total - count.done)
+                yield f'{timedelta(seconds = round(left))} left{' in this run' if event.run else ''}'
+
+        if event.phase: yield f'{event.phase} {event.part}' if event.part else event.phase
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> Iterator[RenderableType]:
+        event = self.event  # the training thread can replace it during a refresh
+
+        details = ', '.join(self.details(event))
+        info = [str(count) for count in (event.run, event.count) if count]
+        if event.count is None and details: info.append(details)
+
+        info = f'({', '.join([*info, f'elapsed {self.elapsed:.2f}s'])})'
+
+        if event.count is None:
+            self.spinner.update(text = Text(f'{self.title} {info}'))
+            yield self.spinner
+            return
+
+        # without room for a bar, the text alone wraps
+        narrowest, widest = self.BAR
+        width = min(widest, options.max_width - len(self.title) - len(info) - 2)
+
+        if width < narrowest: yield Text(f'{self.title} {info}')
+        else:
+            line = Table.grid(padding = (0, 1))
+            line.add_row(self.title, ProgressBar(event.count.total, event.count.done, width), Text(info))
+            yield line
+
+        if details: yield Text(details, style = 'dim')
+
 # cli handling
 
 @contextmanager
 def pause_status(status: Status) -> Generator[None, None, None]:
     status.stop()
+    paused = time.perf_counter()
 
     try: yield
-    finally: status.start()
+    finally:
+        status.started += time.perf_counter() - paused  # waiting for an answer is not work
+        status.start()
 
 def can_write(path: Path, status: Status) -> bool:
     if not path.exists(): return True
@@ -194,8 +290,8 @@ def wipe(folder: Path, status: Status) -> None:
     if folder.is_symlink(): console().print(f'[yellow]Symlink {escape(str(folder))} detected, leaving as is.[/yellow]', soft_wrap = True)
     elif can_write(folder, status): files.wipe(folder)
 
-def done(message: str, path: Path) -> None:
-    console().print(f'[green]{message}\nPath: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)
+def done(message: str, path: Path, status: Status) -> None:
+    console().print(f'[green]{message} in {status.elapsed:.2f}s.\nPath: [bold]{escape(str(path.resolve()))}[/bold][/green]', soft_wrap = True)
 
 # tmt
 

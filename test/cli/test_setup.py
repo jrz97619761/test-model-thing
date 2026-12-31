@@ -1,4 +1,5 @@
 from __future__ import annotations
+import io
 import json
 import subprocess
 from types import SimpleNamespace
@@ -7,6 +8,8 @@ from pathlib import Path
 import pytest
 
 import helpers.util as helpers
+
+from tmt.util.progress import Count, Progress
 
 ## versions ##
 
@@ -199,3 +202,72 @@ def test_broken_pipe_exits_quietly(
     
     # click exits 1 without an error box once the reader of stdout is gone
     assert run_cli('pipe').check(helpers.CLIResult(1), stdout = helpers.CLIResult.equal, stderr = helpers.CLIResult.equal)
+
+## status display ##
+
+TRAINING = Progress('evaluating', Count('step', 5, 10), Count('target', 2, 3), opt_step = 25, loss = 1.5)
+
+@pytest.fixture
+def terminal(monkeypatch: pytest.MonkeyPatch) -> io.StringIO:
+    from rich.console import Console
+    from tmt.cli import setup
+
+    screen = io.StringIO()
+    screen.isatty = lambda: True
+
+    console = Console(file = screen, force_terminal = True, force_interactive = True, width = 100)
+    monkeypatch.setattr(setup, 'console', lambda: console)
+    return screen
+
+@pytest.mark.parametrize(('width', 'bar'), [(100, True), (50, False), (20, False)])
+def test_status_width(width: int, bar: bool):
+    from rich.console import Console
+    from tmt.cli import setup
+
+    status = setup.Status('Training model')
+    status.report(TRAINING)
+
+    screen = io.StringIO()
+    Console(file = screen, width = width).print(status)
+    lines = screen.getvalue().splitlines()
+
+    assert all(len(line) <= width for line in lines)
+    assert sum('━' in line for line in lines) == bar
+
+    text = ' '.join(' '.join(lines).split())
+    assert 'step 5 / 10, elapsed ' in text
+    assert 'opt step 25, loss 1.5000, ' in text
+    assert text.endswith('evaluating target 2 / 3')
+
+def test_status_pauses_and_restores_cursor(terminal: io.StringIO):
+    from tmt.cli import setup
+
+    hide, show = '\x1b[?25l', '\x1b[?25h'
+
+    with pytest.raises(OSError):
+        with setup.Status('Training model') as status:
+            status.report(TRAINING)
+
+            with setup.pause_status(status):
+                before = terminal.getvalue()
+                assert before.count(hide) == before.count(show) == 1
+
+                status.report(Progress('saving'))
+                assert terminal.getvalue() == before
+
+            raise OSError
+
+    assert terminal.getvalue().count(hide) == terminal.getvalue().count(show) == 2
+
+@pytest.mark.parametrize('color', [False, True], ids = ['plain', 'force-color'])
+def test_status_redirected_prints_nothing(monkeypatch: pytest.MonkeyPatch, terminal: io.StringIO, color: bool):
+    from tmt.cli import setup
+
+    terminal.isatty = lambda: False
+    if not color: setup.console().is_interactive = False
+
+    with setup.Status('Training model') as status:
+        status.report(TRAINING)
+        status.report(Progress('saving'))
+
+    assert terminal.getvalue() == ''

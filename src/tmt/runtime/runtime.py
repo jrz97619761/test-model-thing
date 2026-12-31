@@ -4,7 +4,7 @@ from tmt.model import model, tokenizers
 
 from tmt.runtime import benchmark, checkpoint
 
-from tmt.util import validation, files, configs
+from tmt.util import validation, files, configs, progress
 from tmt.util.base import types, texts
 
 import mlx.core as mx
@@ -53,7 +53,10 @@ def sample(model: model.Model, prompt: str, steps: int, seed: int):
         model.restore(snapshot)
         model.evaluate()
 
-def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float = -1.0):
+def generate(
+    model: model.Model, prompt: str, steps: int, seed: int, temp: float = -1.0,
+    callback: progress.Callback = progress.ignore
+):
     validation.seed(seed)
     validation.finite(temp, 'Temperature')
 
@@ -68,6 +71,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     with checkpoint.preserve_seed():
         mx.random.seed(seed)
 
+        callback(progress.Progress('reading prompt'))
         for token in model.tokenizer.encode(data):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
@@ -76,6 +80,7 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
             if token == 256: break
 
             generated.extend(model.tokenizer.decode(token)[:steps - len(generated)])
+            callback(progress.Progress(count = progress.Count('byte', len(generated), steps)))
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
     return bytes(generated)
@@ -136,9 +141,10 @@ class TrainingRun:
             path: types.FilePath, data: types.FilePath, eval_data: types.FilePath,
             config: configs.Config | None, merges: tokenizers.Merges | None, seed: int, updates: int,
             intervals: configs.Intervals, sampling: configs.Sampling,
-            resume: bool = False, max_bytes: int = -1
+            resume: bool = False, max_bytes: int = -1, callback: progress.Callback = progress.ignore
         ):
         TrainingRun.validate(seed, updates, intervals, sampling)
+        callback(progress.Progress('loading'))
 
         # options
 
@@ -151,6 +157,7 @@ class TrainingRun:
 
         self.resume = resume
         self.max_bytes = max_bytes
+        self.callback = callback
 
         # file handling
 
@@ -220,6 +227,16 @@ class TrainingRun:
 
     # logging and saving
 
+    def notify(self, phase: str | None = None, part: progress.Count | None = None) -> None:
+        if self.interrupted: phase = f'interrupted, {phase or 'stopping'}'
+
+        # every update is one optimizer step, so the count needs no read from the optimizer state
+        self.callback(progress.Progress(
+            phase, progress.Count('step', self.completed, self.updates), part,
+            opt_step = self.initial_opt_step + self.completed,
+            loss = self.loss if self.completed else None
+        ))
+
     def report(self, file: str, data: dict[str, Any]) -> dict[str, Any]:
         files.append_jsonl(self.manifest_dir / file, {
             'completed': self.completed,
@@ -258,6 +275,7 @@ class TrainingRun:
         self.nll_bytes = 0
 
     def report_sample(self) -> None:
+        self.notify('sampling')
         sampled = sample(self.model, self.sampling.prompt, self.sampling.length, self.sampling.seed)
         step = self.opt_step
 
@@ -275,12 +293,17 @@ class TrainingRun:
         })
 
     def report_eval(self) -> None:
-        bpb = benchmark.bpb_score(self.model, list(self.eval_files.get(self.max_bytes)))
+        self.notify('evaluating')
+        bpb = benchmark.bpb_score(
+            self.model, list(self.eval_files.get(self.max_bytes)),
+            callback = lambda event: self.notify('evaluating', event.count)
+        )
         self.report('eval.jsonl', bpb)
 
         self.evaluated = self.completed
 
     def save(self) -> None:
+        self.notify('saving')
         checkpoint.save(self.checkpoint, self.model, self.config, self.model.tokenizer.mergelist())
 
         files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
@@ -340,6 +363,7 @@ class TrainingRun:
                     self.nll_bytes += len(self.model.tokenizer.decode(target))
 
                 self.check_intervals()
+                self.notify()
 
                 if self.completed >= self.updates: break
                 
@@ -385,6 +409,7 @@ class TrainingRun:
                 self.status, self.error_type, self.error_msg
             ))
 
+            self.notify()
             while self.completed < self.updates: self.single_pass()
 
             if self.completed != self.evaluated: self.report_eval()
@@ -531,7 +556,8 @@ def sweep_run(
     candidate: SweepCandidate, output: Path, name: str,
     data: checkpoint.ByteFiles, eval_data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
 
-    updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int
+    updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
+    callback: progress.Callback = progress.ignore
 ) -> SweepRun:
     run_path = output / f'{name}_{candidate.index:04d}'
     run_path.mkdir(parents = True, exist_ok = True)
@@ -548,10 +574,14 @@ def sweep_run(
     model = TrainingRun(
         checkpoint_dir, data.pattern, eval_data.pattern,
         candidate.config, None, candidate.seed,
-        updates, intervals, sampling, False, max_bytes
+        updates, intervals, sampling, False, max_bytes, callback
     ).run()
 
-    score = benchmark.bpb_score(model, list(dev_data.get(max_bytes)))
+    trained = progress.Count('step', updates, updates)
+    score = benchmark.bpb_score(
+        model, list(dev_data.get(max_bytes)),
+        callback = lambda event: callback(progress.Progress('scoring', trained, event.count))
+    )
     return SweepRun(model, checkpoint_dir, score)
 
 def sweep_result(
@@ -582,7 +612,7 @@ def sweep(
     grid_path: types.FilePath, config_path: types.FilePath, output_path: types.FilePath,
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
-    max_bytes: int = -1
+    max_bytes: int = -1, callback: progress.Callback = progress.ignore
 ) -> dict[str, Any]:    
     validation.string_filename(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
@@ -591,6 +621,7 @@ def sweep(
     grid = files.read_json(grid_path)
     axes = validate_grid(grid, config)
     paths = list(axes)
+    candidates = math.prod(len(values) for values in axes.values())
 
     train_files = checkpoint.ByteFiles(data)
     eval_files = checkpoint.ByteFiles(eval_data).validate(max_bytes, 'eval')
@@ -628,7 +659,8 @@ def sweep(
             run = sweep_run(
                 candidate, output, name,
                 train_files, eval_files, dev_files,
-                updates, intervals, sampling, max_bytes
+                updates, intervals, sampling, max_bytes,
+                progress.tag(callback, run = progress.Count('run', index, candidates))
             )
 
             row = sweep_result(candidate, run, train_files, dev_files, updates, max_bytes)

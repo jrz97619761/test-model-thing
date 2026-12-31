@@ -4,7 +4,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as opt
 
-from tmt.util import validation, configs, files
+from tmt.util import validation, configs, files, progress
 from tmt.util.base import types, texts
 
 from tmt.runtime import checkpoint
@@ -73,10 +73,13 @@ def cola_rollout(model: model.Model, sentence: bytes) -> mx.array:
     mx.eval(features)
     return features
 
-def cola_score(model: model.Model, data: CoLAData, head: CoLAHead, train: bool) -> dict[str, Any]:
+def cola_score(
+    model: model.Model, data: CoLAData, head: CoLAHead, train: bool,
+    callback: progress.Callback = progress.ignore
+) -> dict[str, Any]:
     tp = tn = fp = fn = 0
 
-    for sentence, label in data:
+    for index, (sentence, label) in enumerate(data, 1):
         if len(sentence) == 0: continue
         state = cola_rollout(model, sentence)
 
@@ -96,6 +99,8 @@ def cola_score(model: model.Model, data: CoLAData, head: CoLAHead, train: bool) 
             case (0, 0): tn += 1
             case (1, 0): fp += 1
             case (0, 1): fn += 1
+
+        callback(progress.Progress(count = progress.Count('sentence', index, len(data))))
 
     return {'tp': tp, 'tn': tn, 'fp': fp, 'fn': fn, 'mcc': cola_mcc(tp, tn, fp, fn)}
 
@@ -132,7 +137,10 @@ def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Se
 
     return targets
 
-def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int, ...] = ()) -> dict[str, Any]:
+def bpb_score(
+    model: model.Model, documents: Iterable[bytes], windows: tuple[int, ...] = (),
+    callback: progress.Callback = progress.ignore
+) -> dict[str, Any]:
     validation.expectall([
         lambda w = window: validation.positive(w, 'BPB eval window')
         for window in windows
@@ -161,6 +169,9 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
     def nll(logits: mx.array, target: mx.array) -> float:
         return float((mx.logsumexp(logits) - logits[target]).item())
 
+    def scored(done: int) -> None:
+        callback(progress.Progress(count = progress.Count('target', done, len(targets) * (1 + len(windows)))))
+
     def bpb(losses: list[float], common_only = False) -> float | None:
         if common_only:
             if not common_bytes: return None
@@ -177,13 +188,16 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
             logits = None
 
             for index, current in enumerate(tokens):
-                if index: full.append(nll(logits, current))
+                if index:
+                    full.append(nll(logits, current))
+                    scored(len(full))
+
                 logits = eval(current)
 
             model.evaluate()
 
         by_window = []
-        for window in windows:
+        for index, window in enumerate(windows, 1):
             losses = []
 
             for target in targets:
@@ -192,6 +206,7 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 
                 for current in model.tokenizer.encode(context): logits = eval(current)
                 losses.append(nll(logits, target.token))
+                scored(index * len(targets) + len(losses))
 
             by_window.append(losses)
         
@@ -231,7 +246,8 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 
 def benchmark(
         model: model.Model, cola: types.FilePath,
-        seed: int, epochs: int = 1, split: float = 0.5
+        seed: int, epochs: int = 1, split: float = 0.5,
+        callback: progress.Callback = progress.ignore
     ):
     validation.seed(seed)
     validation.positive(split, 'Split', strict = False)
@@ -239,7 +255,7 @@ def benchmark(
     validation.positive(epochs, 'Epochs')
 
     model.freeze()
-    bpb = bpb_score(model, BPB_SENTENCES, BPB_WINDOWS)
+    bpb = bpb_score(model, BPB_SENTENCES, BPB_WINDOWS, callback = progress.tag(callback, phase = 'bit-per-byte'))
 
     data = cola_load(cola)
 
@@ -252,8 +268,9 @@ def benchmark(
 
     cola_scores = []
     for epoch in range(epochs):
-        train_score = cola_score(model, train, head, train = True)
-        held_score = cola_score(model, held, head, train = False)
+        phase = f'CoLA epoch {epoch + 1} / {epochs}'
+        train_score = cola_score(model, train, head, train = True, callback = progress.tag(callback, phase = f'{phase}, training'))
+        held_score = cola_score(model, held, head, train = False, callback = progress.tag(callback, phase = f'{phase}, held-out'))
         
         cola_scores.append({'epoch': epoch + 1, 'train': train_score, 'held': held_score})
 

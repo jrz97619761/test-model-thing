@@ -174,11 +174,11 @@ def test_benchmark_real_model(
     original = benchmark.cola_score
     calls = []
 
-    def score(model, rows, head, train):
+    def score(model, rows, head, train, callback):
         def head_state():
             return {name: value.tolist() for name, value in tree_flatten(head.parameters())}
         initial = head_state()
-        result = original(model, rows, head, train)
+        result = original(model, rows, head, train, callback)
         calls.append((list(rows), train, initial, head_state()))
         return result
 
@@ -260,3 +260,26 @@ def test_benchmark_validates_before_freeze(
 
     with pytest.raises(TMTError, match = message):
         benchmark(SimpleNamespace(freeze = forbid_call), mock_workspace.get('missing.tsv'), seed, epochs, split)
+
+def test_benchmark_progress(
+    mock_workspace: helpers.MockWorkspace, model_create: helpers.CreateModel, monkeypatch: pytest.MonkeyPatch
+):
+    from tmt.runtime import benchmark
+    from tmt.util.progress import Count
+
+    mock_workspace.write('cola.tsv', 'src\t1\tx\talpha\nsrc\t0\tx\tbeta\nsrc\t0\tx\tgamma\n')
+    monkeypatch.setattr(benchmark, 'BPB_SENTENCES', (b'abc', b'xy'))
+    monkeypatch.setattr(benchmark, 'BPB_WINDOWS', (1, 2))
+
+    events = []
+    path = mock_workspace.get('cola.tsv')
+
+    result = benchmark.benchmark(model_create(), path, 11, 2, 0.4, callback = events.append)
+    assert result == benchmark.benchmark(model_create(), path, 11, 2, 0.4)
+
+    # 3 targets, scored with full context and then once per window
+    assert [(event.phase, event.count) for event in events] == [
+        *(('bit-per-byte', Count('target', done, 9)) for done in range(1, 10)),
+        *((f'CoLA epoch {epoch} / 2, {part}', Count('sentence', done, total))
+          for epoch in (1, 2) for part, total in (('training', 1), ('held-out', 2)) for done in range(1, total + 1))
+    ]

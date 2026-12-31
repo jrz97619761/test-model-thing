@@ -16,7 +16,7 @@ import helpers.util as helpers
 
 from tmt.runtime import checkpoint, runtime
 from tmt.util.base.errors import TMTError
-from tmt.util import files, configs, validation
+from tmt.util import files, configs, progress, validation
 
 type MakeRun = Callable[..., runtime.TrainingRun]
 
@@ -29,7 +29,8 @@ def rows(path: Path) -> list[dict[str, Any]]:
 def make_run(mock_workspace: helpers.MockWorkspace) -> MakeRun:
     def create(
         *, name: str = 'run', data: bytes = b'abcdef', updates: int = 3,
-        intervals: tuple[int, ...] = (2, 100, 100, 100), resume: bool = False, seed: int = 11, max_bytes: int = 4
+        intervals: tuple[int, ...] = (2, 100, 100, 100), resume: bool = False, seed: int = 11, max_bytes: int = 4,
+        callback: progress.Callback = progress.ignore
     ) -> runtime.TrainingRun:
         if not mock_workspace.exists('train.bin'): mock_workspace.write('train.bin', data)
         if not mock_workspace.exists('held.bin'): mock_workspace.write('held.bin', b'WXYZ')
@@ -37,7 +38,7 @@ def make_run(mock_workspace: helpers.MockWorkspace) -> MakeRun:
         return runtime.TrainingRun(
             path, str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')),
             None if resume else helpers.MockConfig().config,
-            None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes
+            None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes, callback
         )
 
     return create
@@ -275,10 +276,12 @@ def test_interrupt_saves_completed_update(
         expected.reset()
     expected.train_step((65, 66, False))
 
+    events = []
     intervals = configs.Intervals(5, 1 if phase == 'save' else 5, 1 if phase == 'eval' else 5, 1 if phase == 'sample' else 5)
     training = runtime.TrainingRun(
         saved, str(train), str(held), None if resume else helpers.MockConfig().config, None, 11, 3,
-        intervals, SAMPLING._replace(seed = 11, length = 1), resume = resume, max_bytes = 8
+        intervals, SAMPLING._replace(seed = 11, length = 1), resume = resume, max_bytes = 8,
+        callback = events.append
     )
     target, name = {
         'update': (training.model, 'train_step'), 'sample': (training, 'report_sample'),
@@ -298,6 +301,7 @@ def test_interrupt_saves_completed_update(
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     with pytest.raises(KeyboardInterrupt): training.run()
     assert interrupted
+    assert events[-1].phase == 'interrupted, saving'
     assert all(signal.getsignal(sig) is handler for sig, handler in handlers.items())
 
     manifest = json.loads(mock_workspace.read('manifest/model/manifest.json'))
@@ -386,3 +390,44 @@ def test_loss_report_values(
         assert row['elapsed'] == number * 2
         assert row['updates_per_sec'] == count / 2
         previous = end
+
+def test_train_progress(make_run: MakeRun):
+    def steps(events: list[progress.Progress]) -> list[tuple[str | None, int, int]]:
+        # each scored target repeats the phase
+        rows = [(event.phase, event.count.done, event.opt_step) for event in events if event.count]
+        return [row for index, row in enumerate(rows) if index == 0 or row != rows[index - 1]]
+
+    events = []
+    make_run(updates = 3, intervals = (2, 2, 2, 2), callback = events.append).run()
+
+    assert events[0] == progress.Progress('loading')
+    assert steps(events) == [
+        (None, 0, 0), (None, 1, 1),
+        ('evaluating', 2, 2), ('sampling', 2, 2), ('saving', 2, 2), (None, 2, 2),
+        (None, 3, 3), ('evaluating', 3, 3), ('saving', 3, 3)
+    ]
+
+    assert all(event.count.total == 3 for event in events if event.count)
+    assert [event.part.done for event in events if event.part] == [1, 2, 3] * 2
+    assert [event.loss is None for event in events if event.count][:2] == [True, False]
+
+    # a resumed run counts its own steps, apart from the optimizer's
+    events.clear()
+    make_run(updates = 1, resume = True, callback = events.append).run()
+    assert steps(events) == [(None, 0, 3), (None, 1, 4), ('evaluating', 1, 4), ('saving', 1, 4)]
+
+def test_progress_keeps_training_identical(make_run: MakeRun, model_snapshot: helpers.SnapshotModel):
+    events = []
+    watched = make_run(updates = 4, intervals = (1, 2, 2, 2), callback = events.append)
+    plain = make_run(name = 'plain', updates = 4, intervals = (1, 2, 2, 2))
+    watched.run(); plain.run()
+
+    assert events
+    assert model_snapshot(watched.model) == model_snapshot(plain.model)
+    assert rows(watched.manifest_dir / 'eval.jsonl') == rows(plain.manifest_dir / 'eval.jsonl')
+
+    losses = [[row['loss'] for row in rows(run.manifest_dir / 'loss.jsonl')] for run in (watched, plain)]
+    assert losses[0] == losses[1]
+
+    samples = [[path.read_bytes() for path in sorted(run.sample_dir.iterdir())] for run in (watched, plain)]
+    assert samples[0] == samples[1]

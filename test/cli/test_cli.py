@@ -396,6 +396,7 @@ def test_train_start_dispatch(
     assert args[3] is not None and args[4] is None
     assert args[5:] == (13, 2, INTERVALS, SAMPLE)
 
+    assert callable(kwargs.pop('callback'))
     assert kwargs == {'resume': False, 'max_bytes': 8192}
 
 def test_train_long_path_single_line(
@@ -424,10 +425,11 @@ def test_train_resume_dispatch(
     result = run_cli('train', 'resume', 'model.safetensors', '13', *extra)
     assert result.zero(), result.stderr
 
-    assert training_runs == [(
-        (Path('model.safetensors'), *data, None, None, 13, 10000, INTERVALS, SAMPLE),
-        {'resume': True, 'max_bytes': 8192},
-    )]
+    (args, kwargs), = training_runs
+    assert callable(kwargs.pop('callback'))
+
+    assert args == (Path('model.safetensors'), *data, None, None, 13, 10000, INTERVALS, SAMPLE)
+    assert kwargs == {'resume': True, 'max_bytes': 8192}
 
 ## train list ##
 
@@ -599,6 +601,7 @@ def test_bench_dispatch(
     assert result.zero(), result.stderr
 
     (args, kwargs), = calls
+    assert callable(kwargs.pop('callback'))
     assert (args[1:], kwargs) == (expected, {})
     assert json.loads(base_workspace.read(base_workspace.score)) == {'bpb': {'full': {'bpb': 1}}, 'cola': []}
 
@@ -669,6 +672,7 @@ def test_generate_dispatch(
     assert result.zero(), result.stderr
 
     (args, kwargs), = calls
+    assert callable(kwargs.pop('callback'))
     assert (args[1:], kwargs) == (('prompt', length, 11, temp), {})
 
     assert base_workspace.read('out.bin', binary = True) == b'out'
@@ -726,7 +730,10 @@ def test_sweep_dispatch(
     assert result.zero(), result.stderr
 
     data, name, steps, intervals, sample, length = expected
-    assert calls == [((
+    (args, kwargs), = calls
+    assert callable(kwargs.pop('callback'))
+
+    assert (args, kwargs) == ((
         *data, Path(base_workspace.grid), Path(base_workspace.config), Path('results'),
         name, 7, steps, intervals, sample, length,
-    ), {})]
+    ), {})

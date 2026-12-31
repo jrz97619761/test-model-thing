@@ -8,6 +8,7 @@ import helpers.util as helpers
 
 from tmt.model.tokenizers import BPE
 from tmt.runtime import runtime
+from tmt.util import progress
 from tmt.util.base.errors import TMTError
 
 
@@ -123,3 +124,15 @@ def test_effective_temperature_floor(model_create: helpers.CreateModel, monkeypa
     monkeypatch.setattr(model, 'sample', lambda logits: mx.array(256))
     assert runtime.generate(model, 'a', 1, 11, temp = 0.0) == b''
     assert model.config.hparams.temp == 0.0
+
+@pytest.mark.parametrize(('tokens', 'expected', 'counts'), [
+    ([257, 257, 257], b'aba', [2, 3, 3]), ([257, 256], b'ab', [2]),
+], ids = ['full', 'stop-early'])
+def test_generate_progress(tokens: list[int], expected: bytes, counts: list[int]):
+    events = []
+
+    assert runtime.generate(ScriptedModel(tokens), 'ab', 3, 11, callback = events.append) == expected
+    assert events == [
+        progress.Progress('reading prompt'),
+        *(progress.Progress(count = progress.Count('byte', done, 3)) for done in counts)
+    ]
