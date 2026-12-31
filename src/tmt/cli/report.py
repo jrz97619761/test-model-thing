@@ -60,6 +60,8 @@ def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[lis
     header = ['run', 'seeds' if grouped else 'status', 'step', 'params', 'eval bpb', 'best']
     if dev is not None: header.append('dev bpb')
     if base is not None: header.append('vs base')
+    changed = report.changed_code(runs, base)
+    if changed: header.append('code changed')
     header += ['upd/s', *settings]
 
     rows = []
@@ -74,6 +76,8 @@ def columns(runs: list[report.Run], base: report.Run | None = None) -> tuple[lis
         if base is not None:
             comparable = run.eval and base.eval and run.eval.on == base.eval.on
             row.append(f'{run.eval.bpb - base.eval.bpb:+.4f}' if comparable and math.isfinite(run.eval.bpb - base.eval.bpb) else '-')
+
+        if changed: row.append(','.join(changed.get(run.folder, [])) or '-')
 
         row += ['-' if run.speed is None else f'{run.speed:.0f}', *(cell(run.settings.get(name)) for name in settings)]
         rows.append([texts.printable(value) for value in row])
@@ -96,7 +100,7 @@ def record(run: report.Run, curve: bool = False, sample: bool = False) -> dict:
         'run': run.name, 'checkpoint': str(run.checkpoint.resolve()), 'status': run.status, 'seeds': run.count,
         'step': run.step, 'params': run.params, 'updates_per_sec': run.speed,
         'eval_bpb': run.eval and run.eval.bpb, 'best_bpb': run.best, 'dev_bpb': run.dev and run.dev.bpb,
-        'spread': run.spread, 'settings': run.settings
+        'spread': run.spread, 'settings': run.settings, 'sources': run.sources
     }
 
     if curve: data['history'] = report.history(run)

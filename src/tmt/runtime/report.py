@@ -35,6 +35,7 @@ class Run:
     dev: Score | None = None
 
     settings: dict[str, Any] = dataclasses.field(default_factory = dict)
+    sources: dict[str, str] = dataclasses.field(default_factory = dict)  # a hash of each block's and loss's code
 
     members: tuple[Path, ...] = ()  # the runs averaged into this row, when it stands for several seeds
     spread: dict[str, float] = dataclasses.field(default_factory = dict)  # their standard deviations, by column
@@ -103,6 +104,7 @@ def load(folder: Path) -> Run:
         run.params = manifest.get('param_count')
         run.settings = {**flatten_settings(manifest['model']), 'seed': manifest['training']['seed']}
 
+        run.sources = manifest.get('environment', {}).get('sources', {})
         held = manifest['data']['eval']
         scores = [row['full'] for row in files.read_jsonl(folder / 'eval.jsonl')]
         if scores:
@@ -242,3 +244,14 @@ def by_setting(runs: list[Run]) -> list[tuple[str, list[tuple[Any, float, int]]]
             summary.append((name, sorted(means, key = lambda mean: mean[1])))
 
     return summary
+
+def changed_code(runs: list[Run], base: Run | None = None) -> dict[Path, list[str]]:
+    '''The blocks and losses of each run whose code is not the code most runs, or the baseline, used.'''
+    usual = {}
+    for name in dict.fromkeys(name for run in runs for name in run.sources):
+        usual[name] = Counter(run.sources[name] for run in runs if name in run.sources).most_common(1)[0][0]
+
+    if base is not None: usual.update(base.sources)
+
+    changed = {run.folder: [name for name, value in run.sources.items() if value != usual.get(name, value)] for run in runs}
+    return {folder: names for folder, names in changed.items() if names}

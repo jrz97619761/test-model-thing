@@ -4,7 +4,7 @@ from __future__ import annotations
 import mlx.core as mx
 import mlx.utils as util
 
-from tmt.model import blocks, losses, model, tokenizers
+from tmt.model import model, tokenizers
 
 from tmt.runtime import benchmark, checkpoint
 
@@ -224,11 +224,8 @@ def preflight(
 
 def sources(config: configs.Config) -> dict[str, str]:
     '''The file each block and the loss were loaded from, which exposes a stale install.'''
-    classes = {name: blocks.BLOCKS[name].cls for name in config.stack}
-    classes[f'loss {config.modules.loss}'] = losses.LOSSES[config.modules.loss].cls
-
     files = {}
-    for name, cls in classes.items():
+    for name, cls in model.classes(config).items():
         try: files[name] = inspect.getfile(cls)
         except (OSError, TypeError): files[name] = 'unknown'
 

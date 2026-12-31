@@ -4,7 +4,7 @@ from tmt.model import model, tokenizers
 
 from tmt.runtime import benchmark, check, checkpoint
 
-from tmt.util import validation, files, configs, progress
+from tmt.util import validation, files, configs, progress, environment
 from tmt.util.base import types, texts
 
 import mlx.core as mx
@@ -140,11 +140,13 @@ def run_manifest(
     intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
     
     completed: int, initial_opt_step: int, opt_step: int,
-    start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str, param_count: int
+    start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str, param_count: int,
+    made_with: dict[str, Any]
 ) -> dict[str, Any]:
     return {
         'model': checkpoint.validate_config(config).dump(),
         'param_count': param_count,
+        'environment': made_with,
         'data': {
             'train': {
                 'glob': train_files.pattern,
@@ -227,6 +229,8 @@ class TrainingRun:
             benchmark.bpb_targets(self.model, documents, [self.model.tokenizer.encode(document) for document in documents]),
             f'Eval glob {texts.escape(repr(self.eval_files.pattern))} has no next-token target within the byte budget {self.max_bytes} after tokenization'
         )
+
+        self.environment = environment.record(model.classes(self.config), [*self.files.filenames(), *self.eval_files.filenames()])
 
         # directories
 
@@ -373,7 +377,7 @@ class TrainingRun:
 
             self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
             self.stamp.iso, str(self.checkpoint.resolve()) if saved else None,
-            self.status, self.error_type, self.error_msg, self.model.count()
+            self.status, self.error_type, self.error_msg, self.model.count(), self.environment
         ))
 
     # training
@@ -531,9 +535,10 @@ def sweep_manifest(
 
     seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
     completed: int, current: int, start: str, status: str, error_type: str, error_msg: str,
-    name: str, tokenizer: str | None
+    name: str, tokenizer: str | None, made_with: dict[str, Any]
 ) -> dict[str, Any]:
     return {
+        'environment': made_with,
         'name': name,
         'tokenizer': tokenizer,  # a hash of the merges, or None for bytes
         'model': checkpoint.validate_config(config).dump(),
@@ -728,7 +733,7 @@ def plan_sweep(
             config, grid,
             train_files, eval_files, dev_files,
             seed, updates, intervals, sampling, max_bytes,
-            0, 0, '', '', '', '', name, tokenizer_hash(merges)
+            0, 0, '', '', '', '', name, tokenizer_hash(merges), {}
         ))
     else:
         validation.expectall([
@@ -823,8 +828,12 @@ def sweep(
             train_files, eval_files, dev_files,
             seed, updates, intervals, sampling, max_bytes,
             completed, current, start, status, error_type, error_msg,
-            name, tokenizer_hash(merges)
+            name, tokenizer_hash(merges), made_with
         ))
+
+    used = {key: cls for candidate in plan.candidates for key, cls in model.classes(candidate.config).items()}
+    paths = [path for each in (train_files, eval_files, dev_files) for path in each.filenames()]
+    made_with = environment.record(used, paths)
 
     def record_failure(candidate: SweepCandidate, label: str, kind: str, message: str) -> None:
         nonlocal failures

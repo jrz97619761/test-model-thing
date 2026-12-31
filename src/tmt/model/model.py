@@ -33,6 +33,13 @@ def blame(error: Exception, name: str, layer: int) -> None:
     if isinstance(error, errors.TMTError): error.message = f'Block {name!r} (layer {layer}): {error.message}'
     else: error.add_note(f'in block {name!r} (layer {layer})')
 
+def classes(config: configs.Config) -> dict[str, type]:
+    '''The block and loss classes a config uses, by name.'''
+    used = {name: blocks.BLOCKS[name].cls for name in config.stack}
+    used[f'loss:{config.modules.loss}'] = losses.LOSSES[config.modules.loss].cls
+
+    return used
+
 # model
 
 class ModelInputs(NamedTuple):

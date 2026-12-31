@@ -18,7 +18,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-from tmt.util import validation, files, configs, progress
+from tmt.util import validation, files, configs, progress, environment
 
 from tmt.model import tokenizers
 from tmt.util.base import texts
@@ -31,45 +31,10 @@ CONTEXT_SETTINGS = dict(help_option_names = ['-h', '--help'], show_default = Tru
 
 # version
 
-def checkout_commit(url: str) -> str | None:
-    '''Return the commit of the git checkout whose top folder is at a file URL, if there is one.'''
-
-    import subprocess
-
-    from urllib.parse import urlparse
-    from urllib.request import url2pathname
-
-    command = ['git', '-C', url2pathname(urlparse(url).path), 'rev-parse', '--show-prefix', '--verify', 'HEAD']
-
-    try: result = subprocess.run(command, stdout = subprocess.PIPE, stderr = subprocess.DEVNULL, text = True)
-    except OSError: return None
-
-    if result.returncode != 0: return None
-
-    # A folder that only sits inside some other repository has a prefix, and that repository's
-    # commit says nothing about tmt.
-    prefix, commit = result.stdout.split('\n')[:2]
-    return None if prefix else commit
-
-def version() -> str:
-    import json
-    from importlib.metadata import distribution
-
-    dist = distribution('test-model-thing')
-    source = json.loads(dist.read_text('direct_url.json') or '{}')
-
-    # pip records a commit only for an install from a git URL. An editable install runs the
-    # checkout's own code, so git can name the commit. Any other folder install is a copy, and
-    # the folder may have moved on since.
-    commit = source.get('vcs_info', {}).get('commit_id')
-    if commit is None and source.get('dir_info', {}).get('editable'): commit = checkout_commit(source['url'])
-
-    return f'tmt {dist.version}, commit {commit or "unknown"}'
-
 def show_version(ctx: click.Context, param: click.Parameter, value: bool) -> None:
     if not value or ctx.resilient_parsing: return
 
-    click.echo(version())
+    click.echo(environment.version())
     ctx.exit()
 
 @click.group(context_settings = CONTEXT_SETTINGS)

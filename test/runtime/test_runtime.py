@@ -16,12 +16,13 @@ def test_run_manifest():
     record = run_manifest(
         MOCK.config, train_files, eval_files,
         11, 0, False, INTERVALS, SAMPLING, 1024,
-        0, 0, 0, 'Start Time', 'runs/run/model.safetensors', 'running', '', '', 42
+        0, 0, 0, 'Start Time', 'runs/run/model.safetensors', 'running', '', '', 42, {'tmt': '1'}
     )
 
     assert record == {
         'model': MOCK.config.dump(),
         'param_count': 42,
+        'environment': {'tmt': '1'},
         'data': {
             'train': {'glob': 'data/train/**', 'files': []},
             'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024}
@@ -46,10 +47,11 @@ def test_sweep_manifest():
     record = sweep_manifest(
         MOCK.config, MOCK.grid, train_files, eval_files, dev_files,
         11, 0, INTERVALS, SAMPLING, 1024,
-        0, 0, 'Start Time', 'running', '', '', 'model', None
+        0, 0, 'Start Time', 'running', '', '', 'model', None, {'tmt': '1'}
     )
 
     assert record == {
+        'environment': {'tmt': '1'},
         'name': 'model',
         'tokenizer': None,
         'model': MOCK.config.dump(),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import base64
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -612,7 +613,12 @@ def test_bench_dispatch(
     (args, kwargs), = calls
     assert callable(kwargs.pop('callback'))
     assert (args[1:], kwargs) == (expected, {})
-    assert json.loads(base_workspace.read(base_workspace.score)) == {'bpb': {'full': {'bpb': 1}}, 'cola': []}
+    written = json.loads(base_workspace.read(base_workspace.score))
+    source = written.pop('source')
+
+    assert written == {'bpb': {'full': {'bpb': 1}}, 'cola': []}
+    assert source['checkpoint'] == str(checkpoint.resolve()) and source['opt_step'] == 0
+    assert (source['seed'], source['epochs'], source['split']) == expected[1:]
 
 @pytest.mark.parametrize(('extra', 'fragment'), [
     (('--epochs', '0'), 'Expected positive number > 0 for --epochs'),
@@ -983,3 +989,28 @@ def test_sweep_dry_run(
     assert rows[1].rstrip().endswith('ok') and "FAIL: Block 'broken' (layer 0)" in rows[2]
     assert rows[-1] == '1 of 2 candidates failed. Nothing was trained.'
     assert not base_workspace.exists('out')
+
+## reproducibility ##
+
+def test_manifest_records_what_made_it(
+    trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture, monkeypatch: pytest.MonkeyPatch
+):
+    made = json.loads(trained_runs.read('runs/a/manifest/model/manifest.json'))['environment']
+    train = str(trained_runs.resolve('train.bin'))
+
+    assert made['data'][train] == {'bytes': 4, 'sha256': f'sha256:{hashlib.sha256(b'abcd').hexdigest()}'}
+    assert set(made['sources']) == {'tmt0', 'loss:tmt0'} and made['mlx'] and made['python']
+
+    class Changed(TMT0Block): pass
+    monkeypatch.setitem(BLOCKS, 'tmt0', Entry(Changed, ''))
+
+    result = run_cli(
+        'train', 'start', 'model.json', '11', '--run', 'c', '--data', 'train.bin', '--eval-data', 'eval.bin', '--steps', '1'
+    )
+    assert result.zero(), result.stderr
+
+    header, *rows = run_cli('runs', '--format', 'markdown').stdout.splitlines()
+    column = [cell.strip() for cell in header.split('|')].index('code changed')
+    flags = {row.split('|')[1].strip(): row.split('|')[column].strip() for row in rows if row.startswith('| runs/')}
+
+    assert flags == {'runs/a': '-', 'runs/b': '-', 'runs/c': 'tmt0'}

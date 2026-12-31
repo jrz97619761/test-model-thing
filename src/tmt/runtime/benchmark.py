@@ -4,13 +4,14 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as opt
 
-from tmt.util import validation, configs, files, progress
+from tmt.util import validation, configs, files, progress, environment
 from tmt.util.base import types, texts
 
 from tmt.runtime import checkpoint
 from tmt.model import model
 
 import math
+from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Sequence
 
 # CoLA
@@ -275,3 +276,14 @@ def benchmark(
         cola_scores.append({'epoch': epoch + 1, 'train': train_score, 'held': held_score})
 
     return {'cola': cola_scores, 'bpb': bpb}
+
+# provenance
+
+def source(path: types.FilePath, loaded: model.Model, data: list[str], **settings: Any) -> dict[str, Any]:
+    '''What a benchmark result was measured on, and with.'''
+    return {
+        'checkpoint': str(Path(path).resolve()),
+        'opt_step': int(loaded.optimizer.opt.state['step'].item()),
+        **settings,
+        'environment': environment.record(model.classes(loaded.config), data)
+    }

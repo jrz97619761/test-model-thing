@@ -293,11 +293,13 @@ def bench_eval(checkpoint: Path, output: Path, data: str, length: int, window: t
 
     with setup.Status('Evaluating model') as status:
         status.report(progress.Progress('loading'))
-        files.write_json(output, benchmark.bpb_score(
-            checkpoint_tmt.load(checkpoint).model,
-            list(checkpoint_tmt.ByteFiles.load(data, length)),
-            window, callback = status.report
-        ))
+        loaded = checkpoint_tmt.load(checkpoint).model
+        held = checkpoint_tmt.ByteFiles(data)
+        score = benchmark.bpb_score(loaded, list(held.get(length)), window, callback = status.report)
+
+        files.write_json(output, {
+            **score, 'source': benchmark.source(checkpoint, loaded, held.filenames(), length = length, window = list(window))
+        })
 
     setup.done('Evaluation complete', output, status)
 
@@ -320,11 +322,11 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 
     with setup.Status('Benchmarking model') as status:
         status.report(progress.Progress('loading'))
-        files.write_json(output, benchmark.benchmark(
-            checkpoint_tmt.load(checkpoint).model,
-            data, seed,
-            epochs, split, callback = status.report
-        ))
+        loaded = checkpoint_tmt.load(checkpoint).model
+        result = benchmark.benchmark(loaded, data, seed, epochs, split, callback = status.report)
+
+        source = benchmark.source(checkpoint, loaded, [str(Path(data).resolve())], seed = seed, epochs = epochs, split = split)
+        files.write_json(output, {**result, 'source': source})
 
     setup.done('Benchmarking complete', output, status)
 
