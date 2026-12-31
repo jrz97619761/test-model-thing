@@ -37,7 +37,7 @@ class ScriptedModel:
 @pytest.mark.parametrize((
     'length', 'generate_tokens', 'sample_tokens', 'expected', 'generate_state', 'sample_state'
 ), [
-    (3, [257, 257, 257], [257, 257], b'aba', [257, 257, 257, 257], [42]),
+    (3, [257, 257], [257, 257], b'aba', [257, 257, 257], [42]),
     (0, [], [], b'', [257], [257]),
     (9, [256], [256], b'', [257], [42]),
     (9, [257, 256], [257, 256], b'ab', [257, 257], [42]),
@@ -126,7 +126,7 @@ def test_effective_temperature_floor(model_create: helpers.CreateModel, monkeypa
     assert model.config.hparams.temp == 0.0
 
 @pytest.mark.parametrize(('tokens', 'expected', 'counts'), [
-    ([257, 257, 257], b'aba', [2, 3, 3]), ([257, 256], b'ab', [2]),
+    ([257, 257], b'aba', [2, 3]), ([257, 256], b'ab', [2]),
 ], ids = ['full', 'stop-early'])
 def test_generate_progress(tokens: list[int], expected: bytes, counts: list[int]):
     events = []

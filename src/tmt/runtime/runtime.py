@@ -75,7 +75,7 @@ def generate(
         for token in model.tokenizer.encode(data):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
-        for _ in range(steps):
+        while len(generated) < steps:
             token = int(model.sample(logits).item())
             if token == 256: break
 
