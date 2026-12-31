@@ -452,7 +452,7 @@ def inspect(path: types.FilePath) -> dict[str, Any]:
 
 # sweep run
 
-def validate_grid(grid: Any, config: configs.Config) -> dict[configs.SettingPath, list[Any]]:
+def validate_grid(grid: Any, config: configs.Config) -> configs.GridAxes:
     axes = configs.grid_axes(grid, config)
     for value in axes.get(('seed', ), []): validation.seed(value, 'Sweep grid seed')
 

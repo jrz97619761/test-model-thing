@@ -8,8 +8,6 @@ from tmt.util.base import texts
 
 from typing import Any, ClassVar, Iterable, NamedTuple, Self
 
-type Grid = dict[str, Any]
-
 VERSION = '2.0'
 
 class Intervals(NamedTuple):
@@ -225,7 +223,12 @@ DEFAULT_CONFIG = Config(Core(), Hparams(), Modules(), (TMT0Config(), ))
 
 type SettingPath = tuple[str, ...]
 
-def grid_axis(path: SettingPath, values: Any, setting: Any = None) -> list[Any]:
+type GridAxis = list[Any]
+type GridAxes = dict[SettingPath, GridAxis]
+
+type Grid = dict[str, Any]
+
+def grid_axis(path: SettingPath, values: Any, setting: Any = None) -> GridAxis:
     name = '.'.join(path)
 
     validation.instance(values, list, f'sweep grid axis {name!r}')
@@ -240,9 +243,9 @@ def grid_axis(path: SettingPath, values: Any, setting: Any = None) -> list[Any]:
 
     return values
 
-def grid_section(node: Any, settings: dict[str, Any], path: SettingPath) -> dict[SettingPath, list[Any]]:
+def grid_section(node: Any, settings: dict[str, Any], path: SettingPath) -> GridAxes:
     validation.instance(node, dict, f'sweep grid section {'.'.join(path)!r}')
-    axes: dict[SettingPath, list[Any]] = {}
+    axes: GridAxes = {}
 
     for key, value in node.items():
         validation.instance(key, str, 'sweep grid key')
@@ -256,11 +259,11 @@ def grid_section(node: Any, settings: dict[str, Any], path: SettingPath) -> dict
 
     return axes
 
-def grid_custom(entries: Any, config: Config) -> dict[SettingPath, list[Any]]:
+def grid_custom(entries: Any, config: Config) -> GridAxes:
     validation.instance(entries, list, 'sweep grid custom')
 
     settings = {entry.type: entry.dump() for entry in config.custom}
-    axes: dict[SettingPath, list[Any]] = {}
+    axes: GridAxes = {}
 
     for index, entry in enumerate(entries):
         name = f'sweep grid custom[{index}]'
@@ -277,13 +280,13 @@ def grid_custom(entries: Any, config: Config) -> dict[SettingPath, list[Any]]:
 
     return axes
 
-def grid_axes(grid: Any, config: Config) -> dict[SettingPath, list[Any]]:
+def grid_axes(grid: Any, config: Config) -> GridAxes:
     '''The grid's axes by path. A grid has model.json's shape with a list of values at each swept setting, and a top-level seed list.'''
 
     validation.instance(grid, dict, 'sweep grid')
 
     settings = config.dump()
-    axes: dict[SettingPath, list[Any]] = {}
+    axes: GridAxes = {}
 
     for key, value in grid.items():
         validation.instance(key, str, 'sweep grid key')
