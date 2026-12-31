@@ -6,7 +6,7 @@ import math
 import typing
 
 from tmt.util import validation
-from tmt.util.base import texts
+from tmt.util.base import texts, errors
 
 from typing import Any, ClassVar, Iterable, NamedTuple, Self
 
@@ -28,6 +28,8 @@ class Sampling(NamedTuple):
     length: int
 
 # sections
+
+type SettingPath = tuple[str, ...]
 
 @dataclasses.dataclass(frozen = True)
 class Section:
@@ -57,6 +59,30 @@ class Section:
             for field in dataclasses.fields(self)
             if not (field.name in self.optional and getattr(self, field.name) is None)
         }
+
+    @classmethod
+    def default(cls, key: str | SettingPath) -> Any:
+        if isinstance(key, str): key = tuple(key.split('.'))
+
+        for field in dataclasses.fields(cls):
+            if field.name != key[0]: continue
+            
+            if field.default is not dataclasses.MISSING:
+                default = field.default
+                break
+            elif field.default_factory is not dataclasses.MISSING:
+                default = field.default_factory()
+                break
+
+        else: raise errors.TMTError.error(
+            f'Section {texts.format_type(cls)} does not include field {key[0]}!',
+            hint = 'This is a TMT bug! Please open an issue and provide any details.'
+        )
+
+        if dataclasses.is_dataclass(default) and isinstance(default, Section):
+            return default.default(key[1:])
+
+        return default
 
 def parse_value(hint: Any, value: Any, name: str) -> Any:
     if isinstance(hint, type) and issubclass(hint, Section): return hint.parse(value, name)
@@ -97,6 +123,8 @@ class Opt(Section):
     upper: int = 120000
     rate: float = 0.0005
     warmup: int | None = None
+
+    optional: ClassVar[tuple[str, ...]] = ('warmup', )
 
     def check(self) -> None:
         for key in (
@@ -231,8 +259,6 @@ class Config(Section):
 DEFAULT_CONFIG = Config(Core(), Hparams(), Modules(), (TMT0Config(), ))
 
 # grid
-
-type SettingPath = tuple[str, ...]
 
 type GridAxis = list[Any]
 type GridAxes = dict[SettingPath, GridAxis]
