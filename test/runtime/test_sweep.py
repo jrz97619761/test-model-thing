@@ -223,3 +223,25 @@ def test_sweep_progress(mock_workspace: helpers.MockWorkspace):
         assert (candidate[-1].phase, candidate[-1].part) == ('scoring', progress.Count('target', 3, 3))
 
     assert not events
+
+@pytest.mark.parametrize(('scores', 'winner'), [
+    ((math.nan, 9.0), 2), ((math.inf, math.nan), None),
+], ids = ['nan-first', 'none-finite'])
+def test_sweep_winner_skips_non_finite(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch,
+    scores: tuple[float, float], winner: int | None
+):
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig())
+    output = mock_workspace.get('out')
+
+    def run(candidate, *args):
+        score = {'full': {'bpb': scores[candidate.index - 1]}}
+        return runtime.SweepRun(SimpleNamespace(count = lambda: 7), output / 'model.safetensors', score)
+
+    monkeypatch.setattr(runtime, 'sweep_run', run)
+
+    events = []
+    best = run_sweep(paths, grid, config, output, callback = events.append)
+
+    assert (best and best['run']['index']) == winner
+    assert [event.run.done for event in events if event.warning] == [i for i, score in enumerate(scores, 1) if not math.isfinite(score)]

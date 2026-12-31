@@ -216,6 +216,11 @@ class Status:
     def elapsed(self) -> float: return time.perf_counter() - self.started
 
     def report(self, event: progress.Progress) -> None:
+        if event.warning:
+            run = f' (run {event.run.done} / {event.run.total})' if event.run else ''
+            console().print(f'[yellow]Warning{run}: {escape(event.warning)}[/yellow]', soft_wrap = True)
+            return
+
         now = time.perf_counter()
         previous, count = self.event, event.count
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 from tmt.util import validation
 
 import json
+import math
 import os
 import stat
 import tempfile
@@ -70,12 +71,19 @@ def read_json(path: types.FilePath) -> Any:
         with validation.trycatch((ValueError, RecursionError), texts.FILES_INVALID_JSON(path), True):
             return json.load(file)
 
+def nullify(obj: Any) -> Any:
+    '''NaN and infinity become None, since JSON cannot hold them.'''
+    if isinstance(obj, float): return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict): return {key: nullify(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)): return [nullify(value) for value in obj]
+    return obj
+
 def write_json(path: types.FilePath, obj: Any, exclusive: bool = False) -> Any:
-    write_text(path, json.dumps(obj, indent = 4) + '\n', exclusive)
+    write_text(path, json.dumps(nullify(obj), indent = 4) + '\n', exclusive)
     return obj
 
 def append_jsonl(path: types.FilePath, row: Any) -> Any:
-    with open(path, 'a') as file: file.write(json.dumps(row) + '\n')
+    with open(path, 'a') as file: file.write(json.dumps(nullify(row)) + '\n')
     return row
 
 # folders

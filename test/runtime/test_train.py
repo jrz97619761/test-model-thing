@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 from collections.abc import Callable
 
+import mlx.core as mx
 import pytest
 
 import helpers.util as helpers
@@ -431,3 +432,20 @@ def test_progress_keeps_training_identical(make_run: MakeRun, model_snapshot: he
 
     samples = [[path.read_bytes() for path in sorted(run.sample_dir.iterdir())] for run in (watched, plain)]
     assert samples[0] == samples[1]
+
+def test_non_finite_loss_warns_once(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    events = []
+    run = make_run(updates = 3, intervals = (1, 100, 100, 100), callback = events.append)
+    original = run.model.train_step
+
+    def diverge(inputs, metrics = None):
+        _, outputs = original(inputs, metrics)
+        return mx.array(math.nan), outputs
+
+    monkeypatch.setattr(run.model, 'train_step', diverge)
+    run.run()
+
+    warnings = [event.warning for event in events if event.warning]
+    assert warnings == ['Training loss became nan at opt step 1, the run continues']
+    assert manifest(run)['run']['status'] == 'complete'
+    assert [row['loss'] for row in rows(run.manifest_dir / 'loss.jsonl')] == [None] * 3

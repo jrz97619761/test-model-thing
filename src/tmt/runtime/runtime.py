@@ -209,6 +209,7 @@ class TrainingRun:
         self.error_type = self.error_msg = ''
 
         self.interrupted = False
+        self.warned = False
 
     @property
     def opt_step(self) -> int: return int(self.model.optimizer.opt.state['step'].item())
@@ -235,6 +236,14 @@ class TrainingRun:
             phase, progress.Count('step', self.completed, self.updates), part,
             opt_step = self.initial_opt_step + self.completed,
             loss = self.loss if self.completed else None
+        ))
+
+    def check_finite(self, value: float, name: str) -> None:
+        if math.isfinite(value) or self.warned: return
+
+        self.warned = True
+        self.callback(progress.Progress(
+            warning = f'{name} became {value} at opt step {self.initial_opt_step + self.completed}, the run continues'
         ))
 
     def report(self, file: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -299,6 +308,7 @@ class TrainingRun:
             callback = lambda event: self.notify('evaluating', event.count)
         )
         self.report('eval.jsonl', bpb)
+        self.check_finite(bpb['full']['bpb'], 'Eval bpb')
 
         self.evaluated = self.completed
 
@@ -352,6 +362,7 @@ class TrainingRun:
 
                 self.loss = float(loss.item())
                 self.loss_sum += self.loss
+                self.check_finite(self.loss, 'Training loss')
 
                 for name, value in components.items():
                     total = self.loss_components.get(name, 0.0)
@@ -607,13 +618,18 @@ def sweep_result(
         }
     }
 
+def sweep_best(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    '''The row with the lowest dev bpb. A NaN score cannot win.'''
+    scored = [row for row in rows if math.isfinite(row['eval']['full']['bpb'])]
+    return min(scored, key = lambda row: row['eval']['full']['bpb'], default = None)
+
 def sweep(
     data: types.FilePath, eval_data: types.FilePath, dev_data: types.FilePath,
     grid_path: types.FilePath, config_path: types.FilePath, output_path: types.FilePath,
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1, callback: progress.Callback = progress.ignore
-) -> dict[str, Any]:    
+) -> dict[str, Any] | None:
     validation.string_filename(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
     config = checkpoint.load_config(config_path)
@@ -667,6 +683,12 @@ def sweep(
             files.append_jsonl(output / 'results.jsonl', row)
             rows.append(row)
 
+            if not math.isfinite(score := row['eval']['full']['bpb']):
+                callback(progress.Progress(
+                    warning = f'dev bpb is {score}, so this candidate cannot win',
+                    run = progress.Count('run', index, candidates)
+                ))
+
             completed += 1
             files.write_json(output / 'sweep.json', sweep_manifest(
                 config, grid,
@@ -697,4 +719,4 @@ def sweep(
             completed, current, start, status, error_type, error_msg
         ))
 
-    return min(rows, key = lambda row: row['eval']['full']['bpb'])
+    return sweep_best(rows)

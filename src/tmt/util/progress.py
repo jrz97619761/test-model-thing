@@ -20,6 +20,7 @@ class Progress(NamedTuple):
 
     opt_step: int | None = None
     loss: float | None = None
+    warning: str | None = None
 
 type Callback = Callable[[Progress], None]
 
