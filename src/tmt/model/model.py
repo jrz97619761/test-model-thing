@@ -10,7 +10,7 @@ import math
 from tmt.model import blocks, losses, tokenizers
 
 from tmt.util import validation, configs
-from tmt.util.base import types
+from tmt.util.base import types, errors
 
 from typing import NamedTuple
 
@@ -27,6 +27,11 @@ def validate(config: configs.Config) -> None:
 
     validation.key_exists(config.modules.loss, losses.LOSSES)
     config.read(losses.LOSSES[config.modules.loss].cls.customtype, f'loss {config.modules.loss!r}')
+
+def blame(error: Exception, name: str, layer: int) -> None:
+    '''Names the block in an error raised while running it.'''
+    if isinstance(error, errors.TMTError): error.message = f'Block {name!r} (layer {layer}): {error.message}'
+    else: error.add_note(f'in block {name!r} (layer {layer})')
 
 # model
 
@@ -164,10 +169,15 @@ class Model(nn.Module):
 
         if not probes: probes = [block.probe() for block in self.blocks]
         for i, block in enumerate(self.blocks):
-            (x, state, kept) = block({'enc': enc, 'x': x}, probes[i])
-            block.validate_output(x, enc, state)
+            try:
+                (x, state, kept) = block({'enc': enc, 'x': x}, probes[i])
+                block.validate_output(x, enc, state)
 
-            if frozen: block.commit(state, {})
+                if frozen: block.commit(state, {})
+
+            except Exception as error:
+                blame(error, self.config.stack[i], i)
+                raise
 
             states.append(state)
             saved.append(kept)
@@ -203,30 +213,35 @@ class Model(nn.Module):
         self.update(params)
 
         for i, block in enumerate(self.blocks):
-            grad = grads['blocks'][i]
-            templates = dict(util.tree_flatten(grad))
+            try:
+                grad = grads['blocks'][i]
+                templates = dict(util.tree_flatten(grad))
 
-            adjusted, traces, encoder = block.grads(blocks.BwdInput(byte, states[i], saved[i]), grad, probegrads[i])
-            validation.arrays_match(dict(util.tree_flatten(adjusted)), templates, 'adjusted gradient')
+                adjusted, traces, encoder = block.grads(blocks.BwdInput(byte, states[i], saved[i]), grad, probegrads[i])
+                validation.arrays_match(dict(util.tree_flatten(adjusted)), templates, 'adjusted gradient')
 
-            grads['blocks'][i] = adjusted
+                grads['blocks'][i] = adjusted
 
-            if encoder is not None:
-                validation.instance(encoder, blocks.EncoderGrad, 'encoder gradient')
-                ids, rows = encoder
-                weight: mx.array = grads['encoder']['embed']['weight']
+                if encoder is not None:
+                    validation.instance(encoder, blocks.EncoderGrad, 'encoder gradient')
+                    ids, rows = encoder
+                    weight: mx.array = grads['encoder']['embed']['weight']
 
-                validation.array(ids)
-                validation.array(rows)
-                validation.expectall([
-                    lambda: validation.bounded(ids.ndim, 'eq', 1, 'Sparse encoder gradient ID ndim'),
-                    lambda: validation.equality(ids.dtype, mx.int32, 'Sparse encoder gradient ID dtype')
-                ])
-                validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'Sparse encoder gradient rows')
+                    validation.array(ids)
+                    validation.array(rows)
+                    validation.expectall([
+                        lambda: validation.bounded(ids.ndim, 'eq', 1, 'Sparse encoder gradient ID ndim'),
+                        lambda: validation.equality(ids.dtype, mx.int32, 'Sparse encoder gradient ID dtype')
+                    ])
+                    validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'Sparse encoder gradient rows')
 
-                grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
+                    grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
 
-            block.commit(states[i], traces)
+                block.commit(states[i], traces)
+
+            except Exception as error:
+                blame(error, self.config.stack[i], i)
+                raise
 
         self.evaluate()
 
