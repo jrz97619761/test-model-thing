@@ -256,6 +256,28 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
     setup.done('Benchmarking complete', output, status)
 
 @click.command()
+@click.argument(
+    'paths', nargs = -1, type = click.Path(path_type = Path, exists = True),
+    help = 'Run folders, sweep folders or checkpoints (defaults to everything under cwd)'
+)
+@click.option('--sort', type = click.Choice(['run', 'step', 'params', 'bpb', 'best', 'dev', 'speed']), default = 'run', help = 'Row order')
+@click.option('--format', 'layout', type = click.Choice(['table', 'json', 'markdown']), default = 'table', help = 'Output format')
+def runs(paths: tuple[Path, ...], sort: str, layout: str):
+    '''List and compare training runs.
+
+    Setting columns show only what differs between the listed runs. A * marks a score measured on
+    other data than the rest.
+    '''
+
+    import tmt.runtime.report as report
+    import tmt.cli.report as view
+
+    found = report.ordered(report.collect(paths or (Path('.'), )), sort)
+
+    if not found and layout != 'json': setup.console().print('No runs found.')
+    else: view.show(found, layout)
+
+@click.command()
 @setup.arg_path(folder = False, exists = True)('checkpoint', help = 'Model checkpoint path')
 @setup.arg_path(folder = False, writable = True)('output', help = 'Output text path')
 @click.argument('prompt', help = 'Generation prompt')
@@ -322,7 +344,7 @@ def sweep(
 # registration
 
 for cmd in (
-    init, tokenizer, train, bench, generate, sweep
+    init, tokenizer, train, runs, bench, generate, sweep
 ): setup.tmt.add_command(cmd)
 
 @setup.wrap

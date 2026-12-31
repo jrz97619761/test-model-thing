@@ -138,10 +138,11 @@ def run_manifest(
     intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
     
     completed: int, initial_opt_step: int, opt_step: int,
-    start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str
+    start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str, param_count: int
 ) -> dict[str, Any]:
     return {
         'model': checkpoint.validate_config(config).dump(),
+        'param_count': param_count,
         'data': {
             'train': {
                 'glob': train_files.pattern,
@@ -370,7 +371,7 @@ class TrainingRun:
 
             self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
             self.stamp.iso, str(self.checkpoint.resolve()) if saved else None,
-            self.status, self.error_type, self.error_msg
+            self.status, self.error_type, self.error_msg, self.model.count()
         ))
 
     # training

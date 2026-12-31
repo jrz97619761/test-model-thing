@@ -62,6 +62,10 @@ def strip_ansi(text: str) -> str:
     from rich.text import Text
     return Text.from_ansi(text).plain
 
+def printable(text: str) -> str:
+    '''Escapes control characters, which a terminal would act on. Newlines and tabs stay.'''
+    return ''.join(c if c.isprintable() or c in '\n\t' else c.encode('unicode_escape').decode() for c in text)
+
 def unwrap(text: str) -> str:
     '''Removes all whitespace characters, excluding space, from string.'''
     import re

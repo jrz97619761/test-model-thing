@@ -763,3 +763,46 @@ def test_train_resume_reuses_recorded_settings(base_workspace: helpers.MockWorks
     assert '--length' not in result.stderr
     assert record()['data']['eval']['max_bytes'] == 8192
     assert record()['intervals'] == first['intervals']
+
+## runs ##
+
+@pytest.fixture
+def trained_runs(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture) -> helpers.MockWorkspace:
+    for name, extra in (('a', ('--steps', '2')), ('b', ('--steps', '1', '--length', '3'))):
+        result = run_cli(
+            'train', 'start', 'model.json', '11', '--run', name, '--data', 'train.bin', '--eval-data', 'eval.bin', *extra
+        )
+        assert result.zero(), result.stderr
+
+    return base_workspace
+
+def test_runs_compares_what_differs(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    result = run_cli('runs', '--sort', 'step', '--format', 'markdown')
+    assert result.zero(), result.stderr
+
+    header, _, *rows, _, note = result.stdout.splitlines()
+    assert [cell.strip() for cell in header.split('|')[1:-1]] == ['run', 'status', 'step', 'params', 'eval bpb', 'best', 'upd/s']
+    assert [row.split('|')[1].strip() for row in rows] == ['runs/b', 'runs/a']
+
+    # the two runs scored different byte budgets
+    assert [row.split('|')[5].strip().endswith('*') for row in rows].count(True) == 1
+    assert note.startswith('* measured on different data')
+
+def test_runs_json_and_damage(trained_runs: helpers.MockWorkspace, run_cli: helpers.CLIFixture):
+    trained_runs.write('runs/a/manifest/model/manifest.json', '{')
+    trained_runs.write('runs/b/manifest/model/eval.jsonl', trained_runs.read('runs/b/manifest/model/eval.jsonl') + '{"full":')
+
+    result = run_cli('runs', '--format', 'json')
+    assert result.zero(), result.stderr
+
+    broken, whole = json.loads(result.stdout)
+    assert (broken['run'], broken['status'], broken['eval_bpb']) == ('runs/a', 'unreadable', None)
+    assert (whole['status'], whole['step'], whole['settings']['seed']) == ('complete', 1, 11)
+    assert whole['params'] > 0 and whole['eval_bpb'] == whole['best_bpb']
+
+    one = run_cli('runs', 'runs/b/model.safetensors', '--format', 'json')
+    assert [row['status'] for row in json.loads(one.stdout)] == ['complete']
+
+def test_runs_empty_workspace(run_cli: helpers.CLIFixture):
+    result = run_cli('runs')
+    assert result.check(helpers.CLIResult(0, stderr = 'No runs found.'), stdout = helpers.CLIResult.equal), result.stderr

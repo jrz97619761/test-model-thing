@@ -16,11 +16,12 @@ def test_run_manifest():
     record = run_manifest(
         MOCK.config, train_files, eval_files,
         11, 0, False, INTERVALS, SAMPLING, 1024,
-        0, 0, 0, 'Start Time', 'runs/run/model.safetensors', 'running', '', ''
+        0, 0, 0, 'Start Time', 'runs/run/model.safetensors', 'running', '', '', 42
     )
 
     assert record == {
         'model': MOCK.config.dump(),
+        'param_count': 42,
         'data': {
             'train': {'glob': 'data/train/**', 'files': []},
             'eval': {'glob': 'data/eval/**', 'files': [], 'max_bytes': 1024}

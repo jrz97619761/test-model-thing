@@ -107,3 +107,15 @@ def stamp(mode: Literal['iso', 'file']):
     match mode:
         case 'iso': return now.isoformat()
         case 'file': return now.strftime('%Y%m%dT%H%M%S.%fZ')
+
+def read_jsonl(path: types.FilePath) -> list[dict[str, Any]]:
+    '''The rows of a log, without any line a stopped process left half written. A missing log has none.'''
+    if not Path(path).is_file(): return []
+    rows = []
+
+    for line in Path(path).read_text(encoding = 'utf-8', errors = 'replace').splitlines():
+        try: row = json.loads(line)
+        except ValueError: continue
+        if isinstance(row, dict): rows.append(row)
+
+    return rows
