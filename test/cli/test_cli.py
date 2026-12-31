@@ -407,7 +407,7 @@ def test_train_start_dispatch(
     assert args[5:] == (13, 2, INTERVALS, SAMPLE)
 
     assert callable(kwargs.pop('callback'))
-    assert kwargs == {'resume': False, 'max_bytes': 8192, 'keep_best': False}
+    assert kwargs == {'resume': False, 'max_bytes': 8192, 'keep_best': False, 'time_limit': None}
 
 def test_train_long_path_single_line(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
@@ -439,7 +439,7 @@ def test_train_resume_dispatch(
     assert callable(kwargs.pop('callback'))
 
     assert args == (Path('model.safetensors'), *data, None, None, 13, 10000, INTERVALS, SAMPLE)
-    assert kwargs == {'resume': True, 'max_bytes': 8192, 'keep_best': False}
+    assert kwargs == {'resume': True, 'max_bytes': 8192, 'keep_best': False, 'time_limit': None}
 
 ## train list ##
 
@@ -751,7 +751,7 @@ def test_sweep_dispatch(
     assert (args, kwargs) == ((
         *data, Path(base_workspace.grid), Path(base_workspace.config), Path('results'),
         name, 7, steps, intervals, sample, length,
-    ), {'overrides': (), 'merges': None, 'keep_going': False, 'resume': False})
+    ), {'overrides': (), 'merges': None, 'keep_going': False, 'resume': False, 'time_limit': None})
 
 ## resume settings ##
 

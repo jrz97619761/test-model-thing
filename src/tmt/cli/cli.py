@@ -87,11 +87,12 @@ def train():
 @click.option('--name', type = str, default = 'model', help = 'Model checkpoint name')
 @setup.opt_set()
 @setup.opt_keep_best()
+@setup.opt_time_limit()
 def train_start(
     config: Path, seed: int, data: str, eval_data: str,
     intervals: configs.Intervals, sample: configs.Sampling,
     length: int, steps: int,
-    bpe: Path | None, run: str | None, name: str, overrides: tuple[str, ...], keep_best: bool):
+    bpe: Path | None, run: str | None, name: str, overrides: tuple[str, ...], keep_best: bool, time_limit: float | None):
     '''Configure and train a new model.'''
 
     import tmt.runtime.checkpoint as checkpoint_tmt
@@ -100,7 +101,7 @@ def train_start(
     if run is not None: validation.string_filename(run)
     validation.string_filename(name)
 
-    setup.check_training(seed, intervals, sample, length, steps)
+    setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data)
 
     with setup.Status('Loading model config') as status:
@@ -116,10 +117,11 @@ def train_start(
         training = runtime.TrainingRun(
             checkpoint_path, data, eval_data, loaded_config, merges,
             seed, steps, intervals, sample,
-            resume = False, max_bytes = length, callback = status.report, keep_best = keep_best
+            resume = False, max_bytes = length, callback = status.report, keep_best = keep_best, time_limit = time_limit
         )
         training.run()
 
+    if time_limit is not None: steps = training.completed
     setup.done(f'Training for {steps} steps complete', checkpoint_path, status)
     if keep_best: setup.report_best(training)
 
@@ -132,10 +134,11 @@ def train_start(
 @setup.opt_length()
 @setup.opt_steps()
 @setup.opt_keep_best()
+@setup.opt_time_limit()
 @click.pass_context
 def train_resume(
     ctx: click.Context, checkpoint: Path, seed: int, data: str, eval_data: str,
-    intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int, keep_best: bool
+    intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int, keep_best: bool, time_limit: float | None
 ):
     '''Resume training a model.
 
@@ -149,17 +152,18 @@ def train_resume(
         settings[name] for name in ('data', 'eval_data', 'intervals', 'sample', 'length', 'keep_best')
     )
 
-    setup.check_training(seed, intervals, sample, length, steps)
+    setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data)
 
     with setup.Status('Training model') as status:
         training = runtime.TrainingRun(
             checkpoint, data, eval_data, None, None,
             seed, steps, intervals, sample,
-            resume = True, max_bytes = length, callback = status.report, keep_best = keep_best
+            resume = True, max_bytes = length, callback = status.report, keep_best = keep_best, time_limit = time_limit
         )
         training.run()
 
+    if time_limit is not None: steps = training.completed
     setup.done(f'Training for {steps} steps complete', checkpoint, status)
     if keep_best: setup.report_best(training)
 
@@ -429,13 +433,14 @@ def generate(checkpoint: Path, output: Path, prompt: str, seed: int, length: int
 @click.option('--dry-run', is_flag = True, help = 'List and check the candidates without training them')
 @click.option('--keep-going', is_flag = True, help = 'Continue past a failed candidate')
 @click.option('--resume', is_flag = True, help = 'Finish the sweep in OUTPUT, training the candidates it has no result for')
+@setup.opt_time_limit()
 @click.pass_context
 def sweep(
     ctx: click.Context, grid: Path, config: Path, output: Path, seed: int,
     data: str, eval_data: str, dev_data: str,
     intervals: configs.Intervals, sample: configs.Sampling,
     length: int, steps: int, name: str, overrides: tuple[str, ...], bpe: Path | None,
-    dry_run: bool, keep_going: bool, resume: bool
+    dry_run: bool, keep_going: bool, resume: bool, time_limit: float | None
 ):
     '''Sweep through, train, and compare models of various configurations.
 
@@ -445,14 +450,15 @@ def sweep(
     it starts.
 
     With --keep-going, failed candidates are listed in failures.jsonl and the command exits 1 at the end.
-    --resume needs the same grid, config, seed, steps, data and tokenizer as the sweep it finishes.
+    --resume needs the same grid, config, seed, steps, time limit, data and tokenizer as the sweep it finishes.
+    --time-limit applies to each candidate.
     '''
 
     import tmt.runtime.runtime as runtime
     import tmt.runtime.report as report
     import tmt.cli.report as view
 
-    setup.check_training(seed, intervals, sample, length, steps)
+    setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data, dev = dev_data)
 
     if dry_run:
@@ -462,7 +468,7 @@ def sweep(
                 grid, config, output,
                 name, seed, steps,
                 intervals, sample, length, callback = status.report,
-                overrides = overrides, merges = setup.load_bpe(bpe), resume = resume
+                overrides = overrides, merges = setup.load_bpe(bpe), resume = resume, time_limit = time_limit
             )
 
         view.sweep_plan(plan)
@@ -475,7 +481,8 @@ def sweep(
             grid, config, output,
             name, seed, steps,
             intervals, sample, length, callback = status.report,
-            overrides = overrides, merges = setup.load_bpe(bpe), keep_going = keep_going, resume = resume
+            overrides = overrides, merges = setup.load_bpe(bpe), keep_going = keep_going, resume = resume,
+            time_limit = time_limit
         )
 
     setup.done('Sweep complete', output, status)

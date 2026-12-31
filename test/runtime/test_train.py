@@ -1,4 +1,5 @@
 from __future__ import annotations
+import itertools
 import json
 import math
 import random
@@ -468,3 +469,17 @@ def test_keep_best_across_resume(make_run: MakeRun, monkeypatch: pytest.MonkeyPa
     resumed = train(updates = 1, resume = True)
     assert (resumed.best['bpb'], resumed.best['opt_step']) == (3.0, 2)
     assert train(updates = 1, resume = True).best['opt_step'] == 6
+
+def test_time_limit_counts_training_steps_only(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    clock = itertools.count()
+    events = []
+    run = make_run(updates = 100, intervals = (2, 100, 2, 100), time_limit = 3, callback = events.append)
+
+    # each reading of the clock moves it on a second, so a step measures one second
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(perf_counter = lambda: next(clock)))
+    run.run()
+
+    assert (run.completed, run.opt_step, run.trained) == (3, 3, 3)
+    assert manifest(run)['run']['status'] == 'complete'
+    assert manifest(run)['training'] == {'seed': 11, 'updates': 100, 'resume': False, 'time_limit': 3}
+    assert events[-1].time_left == 0

@@ -21,6 +21,7 @@ class Progress(NamedTuple):
     opt_step: int | None = None
     loss: float | None = None
     warning: str | None = None
+    time_left: float | None = None  # of a training time limit, in seconds
 
 type Callback = Callable[[Progress], None]
 

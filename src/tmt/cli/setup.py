@@ -96,6 +96,11 @@ opt_keep_best = functools.partial(
     help = 'Also keep the checkpoint with the lowest eval bpb, so the eval data is no longer held out for that file'
 )
 
+opt_time_limit = functools.partial(
+    click.option, '--time-limit', type = float, metavar = 'SECONDS',
+    help = 'Also stop after this much time in training steps, not counting evals, samples or saves'
+)
+
 DATA_ROLES = {
     'train': ('--data', 'data/train/**', 'Training document glob'),
     'eval': ('--eval-data', 'data/eval/**', 'Held-out evaluation document glob'),
@@ -147,8 +152,15 @@ def fill_recorded(ctx: click.Context, recorded: dict[str, Any]) -> dict[str, Any
 
 # command validation
 
-def check_training(seed: int, intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int) -> None:
+def check_training(
+    seed: int, intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int,
+    time_limit: float | None = None
+) -> None:
     validation.seed(seed)
+    if time_limit is not None:
+        validation.finite(time_limit, '--time-limit')
+        validation.positive(time_limit, '--time-limit')
+
     validation.positive(steps, '--steps')
     validation.positive(length, '--length')
 
@@ -245,6 +257,7 @@ class Status:
 
             if 0 < count.done < count.total:
                 left = (time.perf_counter() - self.counted) / count.done * (count.total - count.done)
+                if event.time_left is not None: left = min(left, event.time_left)  # the limit may end it sooner
                 yield f'{timedelta(seconds = round(left))} left{' in this run' if event.run else ''}'
 
         if event.phase: yield f'{event.phase} {event.part}' if event.part else event.phase

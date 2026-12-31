@@ -133,6 +133,11 @@ def recorded_settings(path: types.FilePath) -> dict[str, Any]:
 
 # training run
 
+def training_options(keep_best: bool, time_limit: float | None) -> dict[str, Any]:
+    '''The optional settings a manifest records, only when they are on.'''
+    options = {'keep_best': keep_best, 'time_limit': time_limit}
+    return {name: value for name, value in options.items() if value}
+
 def run_manifest(
     config: configs.Config,
     train_files: checkpoint.ByteFiles, eval_files: checkpoint.ByteFiles,
@@ -192,9 +197,10 @@ class TrainingRun:
             config: configs.Config | None, merges: tokenizers.Merges | None, seed: int, updates: int,
             intervals: configs.Intervals, sampling: configs.Sampling,
             resume: bool = False, max_bytes: int = -1, callback: progress.Callback = progress.ignore,
-            keep_best: bool = False
+            keep_best: bool = False, time_limit: float | None = None
         ):
         TrainingRun.validate(seed, updates, intervals, sampling)
+        if time_limit is not None: validation.positive(time_limit, 'Time limit')
         callback(progress.Progress('loading'))
 
         # options
@@ -255,6 +261,8 @@ class TrainingRun:
         self.nll_bytes = 0
         self.loss_components = {}
 
+        self.time_limit = time_limit
+        self.trained = 0.0  # seconds spent on training steps alone, measured only under a time limit
         self.keep_best = keep_best
         self.best_path = self.checkpoint.with_name(f'{self.checkpoint.stem}.best.safetensors')
         self.best = self.recorded_best() if keep_best and resume else None
@@ -292,7 +300,8 @@ class TrainingRun:
         self.callback(progress.Progress(
             phase, progress.Count('step', self.completed, self.updates), part,
             opt_step = self.initial_opt_step + self.completed,
-            loss = self.loss if self.completed else None
+            loss = self.loss if self.completed else None,
+            time_left = None if self.time_limit is None else max(self.time_limit - self.trained, 0.0)
         ))
 
     def check_finite(self, value: float, name: str) -> None:
@@ -408,10 +417,14 @@ class TrainingRun:
             self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
             self.stamp.iso, str(self.checkpoint.resolve()) if saved else None,
             self.status, self.error_type, self.error_msg, self.model.count(), self.environment,
-            {'keep_best': True} if self.keep_best else {}
+            training_options(self.keep_best, self.time_limit)
         ))
 
     # training
+
+    @property
+    def finished(self) -> bool:
+        return self.completed >= self.updates or (self.time_limit is not None and self.trained >= self.time_limit)
 
     def check_interrupt(self) -> None:
         if self.interrupted:
@@ -440,11 +453,13 @@ class TrainingRun:
                 components: dict[str, float] = {}
 
                 target = 256 if end else data[index + 1]
+                if self.time_limit is not None: began = time.perf_counter()
                 loss, (_, _) = self.model.train_step(model.ModelInputs(data[index], target, end), components)
 
                 self.completed += 1
 
                 self.loss = float(loss.item())
+                if self.time_limit is not None: self.trained += time.perf_counter() - began
                 self.loss_sum += self.loss
                 self.check_finite(self.loss, 'Training loss')
 
@@ -460,9 +475,9 @@ class TrainingRun:
                 self.check_intervals()
                 self.notify()
 
-                if self.completed >= self.updates: break
+                if self.finished: break
                 
-            if self.completed >= self.updates: break
+            if self.finished: break
 
         self.check_interrupt()
         validation.bounded(self.completed, 'ne', start, err = 'Failed to locate valid training targets')
@@ -496,7 +511,7 @@ class TrainingRun:
             self.write_manifest(saved = self.resume)
 
             self.notify()
-            while self.completed < self.updates: self.single_pass()
+            while not self.finished: self.single_pass()
 
             if self.completed != self.evaluated: self.report_eval()
             self.check_interrupt()
@@ -566,7 +581,7 @@ def sweep_manifest(
 
     seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
     completed: int, current: int, start: str, status: str, error_type: str, error_msg: str,
-    name: str, tokenizer: str | None, made_with: dict[str, Any]
+    name: str, tokenizer: str | None, made_with: dict[str, Any], options: dict[str, Any] = {}
 ) -> dict[str, Any]:
     return {
         'environment': made_with,
@@ -592,7 +607,8 @@ def sweep_manifest(
         },
         'training': {
             'seed': seed,
-            'updates': updates
+            'updates': updates,
+            **options
         },
         'intervals': intervals._asdict(),
         'sampling': sampling._asdict(),
@@ -633,7 +649,8 @@ def sweep_run(
     data: checkpoint.ByteFiles, eval_data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
 
     updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
-    callback: progress.Callback = progress.ignore, merges: tokenizers.Merges | None = None
+    callback: progress.Callback = progress.ignore, merges: tokenizers.Merges | None = None,
+    time_limit: float | None = None
 ) -> SweepRun:
     run_path = output / f'{name}_{candidate.index:04d}'
     run_path.mkdir(parents = True, exist_ok = True)
@@ -647,13 +664,14 @@ def sweep_run(
 
     checkpoint_dir = run_path / f'{name}_{candidate.index:04d}.safetensors'
 
-    model = TrainingRun(
+    training = TrainingRun(
         checkpoint_dir, data.pattern, eval_data.pattern,
         candidate.config, merges, candidate.seed,
-        updates, intervals, sampling, False, max_bytes, callback
-    ).run()
+        updates, intervals, sampling, False, max_bytes, callback, time_limit = time_limit
+    )
+    model = training.run()
 
-    trained = progress.Count('step', updates, updates)
+    trained = progress.Count('step', training.completed, updates)
     score = benchmark.bpb_score(
         model, list(dev_data.get(max_bytes)),
         callback = lambda event: callback(progress.Progress('scoring', trained, event.count))
@@ -742,10 +760,12 @@ def plan_sweep(
 
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1, callback: progress.Callback = progress.ignore,
-    overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None, resume: bool = False
+    overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None, resume: bool = False,
+    time_limit: float | None = None
 ) -> SweepPlan:
     validation.string_filename(name)
     TrainingRun.validate(seed, updates, intervals, sampling)
+    if time_limit is not None: validation.positive(time_limit, 'Time limit')
     config = checkpoint.load_config(config_path, overrides)
 
     grid = files.read_json(grid_path)
@@ -764,7 +784,7 @@ def plan_sweep(
             config, grid,
             train_files, eval_files, dev_files,
             seed, updates, intervals, sampling, max_bytes,
-            0, 0, '', '', '', '', name, tokenizer_hash(merges), {}
+            0, 0, '', '', '', '', name, tokenizer_hash(merges), {}, training_options(False, time_limit)
         ))
     else:
         validation.expectall([
@@ -814,7 +834,7 @@ def sweep(
     name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
     max_bytes: int = -1, callback: progress.Callback = progress.ignore,
     overrides: Iterable[str] = (), merges: tokenizers.Merges | None = None,
-    keep_going: bool = False, resume: bool = False
+    keep_going: bool = False, resume: bool = False, time_limit: float | None = None
 ) -> dict[str, Any] | None:
     '''Trains every candidate and returns the row with the best dev score.
 
@@ -823,7 +843,7 @@ def sweep(
 
     plan = plan_sweep(
         data, eval_data, dev_data, grid_path, config_path, output_path,
-        name, seed, updates, intervals, sampling, max_bytes, callback, overrides, merges, resume
+        name, seed, updates, intervals, sampling, max_bytes, callback, overrides, merges, resume, time_limit
     )
 
     if not keep_going:
@@ -859,7 +879,7 @@ def sweep(
             train_files, eval_files, dev_files,
             seed, updates, intervals, sampling, max_bytes,
             completed, current, start, status, error_type, error_msg,
-            name, tokenizer_hash(merges), made_with
+            name, tokenizer_hash(merges), made_with, training_options(False, time_limit)
         ))
 
     used = {key: cls for candidate in plan.candidates for key, cls in model.classes(candidate.config).items()}
@@ -895,7 +915,7 @@ def sweep(
                     candidate, output, name,
                     train_files, eval_files, dev_files,
                     updates, intervals, sampling, max_bytes,
-                    progress.tag(callback, run = position), merges
+                    progress.tag(callback, run = position), merges, time_limit
                 )
 
             except Exception as error:
