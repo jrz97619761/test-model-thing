@@ -52,9 +52,6 @@ class CLIResult(NamedTuple):
     @staticmethod
     def exists(received: str, expected: str) -> bool: return bool(received)
 
-    @staticmethod
-    def notexists(received: str, expected: str) -> bool: return not bool(received)
-
     def check(
         self, expected: CLIResult,
         stdout: Callable[[str, str], bool] | None = None,

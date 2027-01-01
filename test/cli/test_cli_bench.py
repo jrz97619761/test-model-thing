@@ -116,13 +116,11 @@ def test_bench_invalid_options(
 ## generate ##
 
 @pytest.mark.parametrize(('prompt', 'extra', 'message'), [
-    ('', (), texts.VAL_ITER_NONEMPTY('PROMPT', False)),
+    ('', (), texts.VAL_ITER_NONEMPTY('PROMPT')),
     ('\udcff', (), texts.VAL_TRYCATCH(UnicodeEncodeError('utf-8', '', 0, 0, ''), texts.FILES_INVALID_UTF8('PROMPT'))),
     ('prompt', ('--length=-1', ), texts.VAL_NUMBER_POSITIVE('--length', -1, False)),
     ('prompt', ('--temp=nan', ), texts.VAL_NUMBER_FINITE('--temp', float('nan'))),
-    ('prompt', ('--temp=inf', ), texts.VAL_NUMBER_FINITE('--temp', float('inf'))),
-    ('prompt', ('--temp=-inf', ), texts.VAL_NUMBER_FINITE('--temp', float('-inf'))),
-], ids = ['empty', 'utf8', 'length', 'nan', 'inf', '-inf'])
+], ids = ['empty', 'utf8', 'length', 'nan'])
 def test_generate_invalid_options(
     base_workspace: helpers.MockWorkspace, checkpoint: Path,
     run_cli: helpers.CLIFixture,

@@ -45,8 +45,7 @@ def ordered(items: Iterable[Any]) -> list[Any]:
     try: return sorted(items)
     except TypeError: return sorted(items, key = repr)
 
-def format_iter(iter: Iterable[str], newln = False, quote = '\'', sep = ',') -> str:
-    return f'{quote}{f'{quote}{sep}{'\n\n' if newln else ' '}{quote}'.join(str(e) for e in iter)}{quote}'
+def format_iter(iter: Iterable[str]) -> str: return f'\'{'\', \''.join(str(e) for e in iter)}\''
 
 def format_type(tp) -> str:
     return str(tp).replace('|', 'or').replace('<class \'', '').replace('\'>', '')
@@ -122,8 +121,8 @@ VAL_NUMBER_SEED: Template[str, int] = lambda name, seed: VAL_EXPECT(
     name, 'invalid seed', str(seed), 'valid seed', f'>= 0, <= {2 ** 64 - 1} (aka 2 ^ 64 - 1)'
 )
 
-VAL_ITER_NONEMPTY: Template[str, int, bool] = lambda name, invert: VAL_EXPECT(
-    name, 'array which is', 'nonempty' if invert else 'empty', 'array which is', 'empty' if invert else 'nonempty'
+VAL_ITER_NONEMPTY: Template[str] = lambda name: VAL_EXPECT(
+    name, 'array which is', 'empty', 'array which is', 'nonempty'
 )
 
 VAL_ITER_LENGTH: Template[str, int, int] = lambda name, received, expected: VAL_EXPECT(
@@ -160,7 +159,7 @@ VAL_ARR_DTYPE: Template[str, Dtype, Dtype] = lambda name, received, expected: VA
     name, 'dtype', format_dtype(received), 'array of dtype', format_dtype(expected)
 )
 
-VAL_STR_FILENAME: Template[str, str] = lambda file, why = '': VAL_RECEIVE('invalid filename', one_line(file)) + (f' ({why})' if why else '')
+VAL_STR_FILENAME: Template[str, str] = lambda file, why: f'{VAL_RECEIVE('invalid filename', one_line(file))} ({why})'
 VAL_STR_PUBLICVAR: Template[str] = lambda value, name: VAL_RECEIVE(f'non-public variable name for {wrap(escape(name), 'bold underline')}', value)
 
 VAL_PATH_NOTEXISTS: Template[str] = lambda path: VAL_RECEIVE('existing path', path)

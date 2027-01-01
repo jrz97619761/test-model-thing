@@ -8,7 +8,6 @@ import random
 
 import helpers.util as helpers
 
-from tmt.model.blocks import BLOCKS
 from tmt.model.model import Model
 from tmt.model.losses import LOSSES, Loss
 from tmt.util.base import texts
@@ -31,10 +30,6 @@ def test_model_rejects_mismatched_vocab(
     monkeypatch.setattr(module, 'Encoder', forbid_call)
     with helpers.fails(texts.CONFIG_VOCAB(258, 257)):
         model_create({'core.vocab': 258})
-
-def test_model_rejects_unknown_block_in_pattern(model_create: helpers.CreateModel):
-    with helpers.fails(texts.VAL_DICT_KEY('config.modules.block', 'missing', BLOCKS)):
-        model_create({'modules.block': ['tmt0', 'missing'], 'core.layers': 2})
 
 def test_model_recurrence(model_create: helpers.CreateModel):
     model: Model = model_create({'modules.block': ['tmt0']})

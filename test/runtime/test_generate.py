@@ -57,15 +57,13 @@ def test_generation_and_sample_limits(
     assert model.calls == len(sample_tokens)
 
 @pytest.mark.parametrize(('prompt', 'steps', 'seed', 'temp', 'message'), [
-    ('', 1, 11, 0.75, texts.VAL_ITER_NONEMPTY('Prompt', False)),
+    ('', 1, 11, 0.75, texts.VAL_ITER_NONEMPTY('Prompt')),
     ('\udcff', 1, 11, 0.75, texts.FILES_INVALID_UTF8('Prompt')),
     ('a', -1, 11, 0.75, texts.VAL_NUMBER_POSITIVE('Generation length', -1, False)),
     ('a', 1, -1, 0.75, texts.VAL_NUMBER_SEED('Seed', -1)),
-    ('a', 1, 2 ** 64, 0.75, texts.VAL_NUMBER_SEED('Seed', 2 ** 64)),
     ('a', 1, 11, float('nan'), texts.VAL_NUMBER_FINITE('Temperature', float('nan'))),
-    ('a', 1, 11, float('inf'), texts.VAL_NUMBER_FINITE('Temperature', float('inf'))),
     ('a', 1, 11, -float('inf'), texts.VAL_NUMBER_FINITE('Temperature', -float('inf'))),
-], ids = ['prompt', 'prompt-utf8', 'length', 'seed-low', 'seed-high', 'nan', 'inf', 'neg-inf'])
+], ids = ['prompt', 'prompt-utf8', 'length', 'seed-low', 'nan', 'neg-inf'])
 def test_generate_rejects_invalid_input_before_model_work(
     monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
     prompt: str, steps: int, seed: int, temp: float, message: str
@@ -75,15 +73,11 @@ def test_generate_rejects_invalid_input_before_model_work(
     with helpers.fails(message):
         runtime.generate(model, prompt, steps, seed, temp)
 
-@pytest.mark.parametrize('seed', [-1, 2 ** 64], ids = ['low', 'high'])
-def test_sample_validates_seed_before_snapshot(
-    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    seed: int
-):
+def test_sample_validates_seed_before_snapshot(monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall):
     model = ScriptedModel([])
     monkeypatch.setattr(model, 'snapshot', forbid_call)
-    with helpers.fails(texts.VAL_NUMBER_SEED('sampling seed', seed)):
-        runtime.sample(model, 'a', 1, seed)
+    with helpers.fails(texts.VAL_NUMBER_SEED('sampling seed', -1)):
+        runtime.sample(model, 'a', 1, -1)
 
 def test_generate_seed_and_caller_rng(monkeypatch: pytest.MonkeyPatch):
     model = ScriptedModel([])

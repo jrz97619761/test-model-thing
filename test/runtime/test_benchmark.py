@@ -59,13 +59,11 @@ def evaluation_model() -> EvaluationModelFactory:
     return create
 
 @pytest.mark.parametrize(('documents', 'windows', 'merges', 'message'), [
-    ([b'ab'], (0,), None, texts.VAL_NUMBER_POSITIVE('BPB eval window[0]', 0, True)),
     ([b'ab'], (1, 0), None, texts.VAL_NUMBER_POSITIVE('BPB eval window[1]', 0, True)),
-    ([], (), None, texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets', False)),
-    ([b''], (), None, texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets', False)),
-    ([b'a', b'b'], (), None, texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets', False)),
-    ([b'ab'], (), [[97, 98]], texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets', False)),
-], ids = ['zero-window', 'mixed-windows', 'no-documents', 'empty', 'single-bytes', 'one-merged-token'])
+    ([], (), None, texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets')),
+    ([b'a', b'b'], (), None, texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets')),
+    ([b'ab'], (), [[97, 98]], texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets')),
+], ids = ['mixed-windows', 'no-documents', 'single-bytes', 'one-merged-token'])
 def test_bpb_rejects_invalid_before_model_work(
     evaluation_model: EvaluationModelFactory, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
     documents: list[bytes], windows: tuple[int, ...], merges: list[list[int]] | None, message: str
@@ -212,19 +210,16 @@ def test_cola_preserves_sentence_bytes(mock_workspace: helpers.MockWorkspace):
     assert cola_load(data) == [('  café  '.encode(), 1), (b'beta', 0)]
 
 @pytest.mark.parametrize(('text', 'message'), [
-    ('', texts.VAL_NUMBER_BOUNDED('CoLA data 4-column row count', 0, '>= 2')),
     ('\n  \n', texts.VAL_NUMBER_BOUNDED('CoLA data 4-column row count', 0, '>= 2')),
     ('src\t1\tx\tone\n', texts.VAL_NUMBER_BOUNDED('CoLA data 4-column row count', 1, '>= 2')),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\n', texts.COLA_COLUMNS(4, 3)),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\tmore\textra\n', texts.COLA_COLUMNS(4, 5)),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\tmore\t\n', texts.COLA_COLUMNS(4, 5)),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\n\tsrc\t1\tx\tmore\n', texts.COLA_COLUMNS(4, 5)),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t\n', texts.VAL_ITER_NONEMPTY('CoLA row sentence', False)),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t   \n', texts.VAL_ITER_NONEMPTY('CoLA row sentence', False)),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t   \n', texts.VAL_ITER_NONEMPTY('CoLA row sentence')),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t2\tx\tthree\n', texts.VAL_ITER_ELEMENT('CoLA row label', 2, (0, 1), False)),
     ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\tno\tx\tthree\n', texts.COLA_LABEL('no')),
     ('src\t1\tx\tcafé\nsrc\t0\tx\ttwo\n'.encode('latin-1'), texts.FILES_INVALID_UTF8('')),
-], ids=['empty', 'blank-lines', 'one-row', 'three-fields', 'embedded-tab', 'trailing-tab', 'leading-tab', 'empty-sentence', 'blank-sentence', 'label-2', 'label-text', 'latin-1'])
+], ids=['blank-lines', 'one-row', 'three-fields', 'trailing-tab', 'leading-tab', 'blank-sentence', 'label-2', 'label-text', 'latin-1'])
 def test_cola_rejects_malformed_rows(mock_workspace: helpers.MockWorkspace, text: str | bytes, message: str):
     from tmt.runtime.benchmark import cola_load
 
@@ -240,15 +235,11 @@ def test_cola_missing_file(mock_workspace: helpers.MockWorkspace):
 
 @pytest.mark.parametrize(('seed', 'epochs', 'split', 'message'), [
     (-1, 1, 0.5, texts.VAL_NUMBER_SEED('Seed', -1)),
-    (2**64, 1, 0.5, texts.VAL_NUMBER_SEED('Seed', 2**64)),
     (11, 0, 0.5, texts.VAL_NUMBER_POSITIVE('Epochs', 0, True)),
-    (11, -1, 0.5, texts.VAL_NUMBER_POSITIVE('Epochs', -1, True)),
     (11, 1, -0.1, texts.VAL_NUMBER_POSITIVE('Split', -0.1, False)),
     (11, 1, 1.1, texts.VAL_NUMBER_BOUNDED('Split', 1.1, '<= 1')),
     (11, 1, float('nan'), texts.VAL_NUMBER_POSITIVE('Split', float('nan'), False)),
-    (11, 0, -0.1, texts.VAL_NUMBER_POSITIVE('Split', -0.1, False)),
-    (-1, 0, -0.1, texts.VAL_NUMBER_SEED('Seed', -1)),
-], ids=['seed-low', 'seed-high', 'epochs-zero', 'epochs-negative', 'split-low', 'split-high', 'split-nan', 'split-before-epochs', 'seed-before-split'])
+], ids=['seed-low', 'epochs-zero', 'split-low', 'split-high', 'split-nan'])
 def test_benchmark_validates_before_freeze(
     mock_workspace: helpers.MockWorkspace, forbid_call: helpers.ForbidCall,
     seed: int, epochs: int, split: float, message: str

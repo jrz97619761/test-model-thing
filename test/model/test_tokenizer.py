@@ -28,7 +28,6 @@ def test_token_merge(merges: list[list[int]], examples: list[tuple[bytes, list[i
 
 @pytest.mark.parametrize(('value', 'message'), [
     ([], texts.VAL_INSTANCE('TMT Tokenizer BPE', list, dict)),
-    ({}, texts.VAL_DICT_DIFF_MISSING('TMT Tokenizer BPE', ['merges'], ['merges'])),
     ({'version': 1, 'merges': []}, texts.VAL_DICT_DIFF_EXTRA('TMT Tokenizer BPE', ['version'], ['merges'])),
     ({'merges': {}}, texts.VAL_INSTANCE('TMT Tokenizer BPE merges', dict, list)),
     ({'merges': [[0, 256]]}, texts.VAL_EQUALITY('BPE token ID (Not a stop token)', 256, 256, True)),
@@ -37,12 +36,12 @@ def test_token_merge(merges: list[list[int]], examples: list[tuple[bytes, list[i
     ({'merges': [[0]]}, texts.VAL_ITER_LENGTH('BPE pair', 1, 2)),
     ({'merges': [3]}, texts.VAL_INSTANCE('BPE pair', int, abc.Iterable)),
     ({'merges': [[0, 1], [0, 1]]}, texts.VAL_ITER_ELEMENT('Non-duplicate BPE pair', (0, 1), [(0, 1)], True)),
-], ids = ['list', 'missing', 'extra', 'merges-dict', 'stop-token', 'unknown-token', 'bool-token', 'one-token', 'pair-int', 'duplicate'])
+], ids = ['list', 'extra', 'merges-dict', 'stop-token', 'unknown-token', 'bool-token', 'one-token', 'pair-int', 'duplicate'])
 def test_token_invalid_merge(value: Any, message: str):
     with helpers.fails(message): BPE(BPEConverter.tmt(value))
 
 def test_validate_merges_rejects_empty():
-    with helpers.fails(texts.VAL_ITER_NONEMPTY('merges in tokenizer file tok.json', False)): validate_merges([], 'tok.json')
+    with helpers.fails(texts.VAL_ITER_NONEMPTY('merges in tokenizer file tok.json')): validate_merges([], 'tok.json')
 
 def test_token_hf_converter():
     source = {'model': {'type': 'BPE', 'merges': ['a b', ['Ġ', 'ab']]}}

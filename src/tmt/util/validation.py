@@ -131,9 +131,7 @@ class Number(Value):
     def valid_seed(self) -> Self: return self.integer().expect(lambda v: 0 <= v < 2 ** 64, texts.VAL_NUMBER_SEED)
 
 class Sized(Value):
-    type = abc.Sized
-
-    def nonempty(self) -> Self: return self.expect(len, lambda n, v: texts.VAL_ITER_NONEMPTY(n, False))
+    def nonempty(self) -> Self: return self.expect(len, lambda n, _: texts.VAL_ITER_NONEMPTY(n))
 
     def length(self, size: int) -> Self:
         return self.expect(lambda v: len(v) == size, lambda n, v: texts.VAL_ITER_LENGTH(n, len(v), size))
@@ -230,7 +228,7 @@ class Path(Value):
         return self.parent().holds(lambda p: os.access(folder(p), os.W_OK), lambda p: texts.VAL_PATH_UNWRITABLE(folder(p)))
 
     def differs_from(self, source: types.FilePath) -> Self:
-        return self.holds(lambda p: not (p.exists() and p.samefile(source)), lambda p: texts.VAL_PATH_OUTPUT(str(p)))
+        return self.holds(lambda p: not (p.exists() and p.samefile(source)), texts.VAL_PATH_OUTPUT)
 
     def not_checkpoint(self, belongs: str) -> Self:
         return self.holds(lambda p: p.suffix != '.safetensors', lambda p: texts.VAL_PATH_CHECKPOINT(p, belongs))
@@ -239,7 +237,7 @@ class Path(Value):
 
 @functools.cache
 def declared(cls: type) -> list[tuple[str, Any, list[Value]]]:
-    '''Each field of a dataclass with the type its hint allows and the checks in its Annotated.'''
+    '''Each field of a dataclass with its type hint and the checks in its Annotated.'''
     hints = typing.get_type_hints(cls, include_extras = True)
 
     def checks(hint: Any) -> list[Value]:
@@ -247,13 +245,13 @@ def declared(cls: type) -> list[tuple[str, Any, list[Value]]]:
         parts = typing.get_args(hint) if typing.get_origin(hint) in (typing.Union, UnionType) else (hint, )
         return [check for part in parts for check in getattr(part, '__metadata__', ()) if isinstance(check, Value)]
 
-    return [(field.name, types.convert(hints[field.name]), checks(hints[field.name])) for field in dataclasses.fields(cls)]
+    return [(field.name, hints[field.name], checks(hints[field.name])) for field in dataclasses.fields(cls)]
 
 class Validated:
     '''Base for a dataclass that checks its fields whenever one is built. `label` is what errors call it.'''
 
-    def __init_subclass__(cls, label: str | None = None, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
+    def __init_subclass__(cls, label: str | None = None) -> None:
+        super().__init_subclass__()
         cls._label = label or cls.__name__
 
     def __post_init__(self) -> None:

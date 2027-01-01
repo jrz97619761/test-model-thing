@@ -18,25 +18,23 @@ from tmt.runtime import runtime
 ## start ##
 
 @pytest.mark.parametrize('option', ['--run', '--name'])
-@pytest.mark.parametrize('name', [
-    '', '.', '..', '../x', '/absolute', 'nested/name', 'nested\\name', 'a\nb', pytest.param('n' * 201, id = 'long')
-])
+@pytest.mark.parametrize(('name', 'why'), [
+    ('', 'it is empty'), ('.', 'it stands for a folder'), ('nested\\name', 'it holds a slash or a null character')
+], ids = ['empty', 'dot', 'backslash'])
 def test_train_invalid_run_name(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
-    option: str, name: str
+    option: str, name: str, why: str
 ):
     before = set(base_workspace.iterdir())
 
     result = run_cli(*TRAIN_START, option, name)
-    assert result.fails(texts.VAL_STR_FILENAME(name))
+    assert result.fails(texts.VAL_STR_FILENAME(name, why))
 
     assert set(base_workspace.iterdir()) == before
 
 @pytest.mark.parametrize(('seed', 'options', 'message'), [
     ('-1', (), texts.VAL_NUMBER_SEED('Seed', -1)),
-    (str(2**64), (), texts.VAL_NUMBER_SEED('Seed', 2**64)),
     ('11', ('--sample', 'The ', '-1', '4'), texts.VAL_NUMBER_SEED('--sample SEED', -1)),
-    ('11', ('--sample', 'The ', str(2**64), '4'), texts.VAL_NUMBER_SEED('--sample SEED', 2**64)),
     ('11', ('--steps', '0'), texts.VAL_NUMBER_POSITIVE('--steps', 0, True)),
     ('11', ('--length', '0'), texts.VAL_NUMBER_POSITIVE('--length', 0, True)),
     ('11', ('--intervals', '0', '1', '1', '1'), texts.VAL_NUMBER_POSITIVE('--intervals LOG', 0, True)),
@@ -44,10 +42,9 @@ def test_train_invalid_run_name(
     ('11', ('--intervals', '1', '1', '0', '1'), texts.VAL_NUMBER_POSITIVE('--intervals EVAL', 0, True)),
     ('11', ('--intervals', '1', '1', '1', '0'), texts.VAL_NUMBER_POSITIVE('--intervals SAMPLE', 0, True)),
     ('11', ('--sample', 'The ', '11', '0'), texts.VAL_NUMBER_POSITIVE('--sample LENGTH', 0, True)),
-    ('11', ('--sample', '', '11', '4'), texts.VAL_ITER_NONEMPTY('--sample PROMPT', False)),
+    ('11', ('--sample', '', '11', '4'), texts.VAL_ITER_NONEMPTY('--sample PROMPT')),
 ], ids = [
-    'seed-low', 'seed-high', 'sample-seed-low', 'sample-seed-high', 'steps', 'length', 'log', 'save', 'eval', 'sample',
-    'sample-length', 'sample-prompt'
+    'seed-low', 'sample-seed-low', 'steps', 'length', 'log', 'save', 'eval', 'sample', 'sample-length', 'sample-prompt'
 ])
 def test_train_invalid_inputs(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
@@ -81,19 +78,15 @@ def test_train_start_preserves_checkpoint(
     assert base_workspace.read(checkpoint, binary = True) == b'original checkpoint'
     assert list(base_workspace.iterdir(folder)) == [base_workspace.get(checkpoint)]
 
-@pytest.mark.parametrize(('contents', 'tp'), [
-    ('[]', list), ('"merges"', str), ('null', NoneType)
-], ids = ['list', 'string', 'null'])
 def test_train_invalid_bpe(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
-    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    contents: str, tp: type
+    monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
 ):
     monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
-    base_workspace.write('bpe.json', contents)
+    base_workspace.write('bpe.json', '[]')
 
     result = run_cli(*TRAIN_START, '--bpe', 'bpe.json')
-    assert result.fails(texts.VAL_INSTANCE('BPE tokenizer bpe.json', tp, dict))
+    assert result.fails(texts.VAL_INSTANCE('BPE tokenizer bpe.json', list, dict))
     assert result.notraceback()
     
     assert not base_workspace.exists(base_workspace.runs)

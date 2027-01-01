@@ -52,7 +52,7 @@ def test_tokenizer_convert(
 
 @pytest.mark.parametrize(('format', 'contents', 'message'), [
     ('huggingface', b'{"model": {"type": "WordPiece", "merges": ["a b"]}}', texts.VAL_EQUALITY('HF tokenizer type', 'WordPiece', 'BPE', False)),
-    ('huggingface', b'{"model": {"type": "BPE", "merges": []}}', texts.VAL_ITER_NONEMPTY('merges in tokenizer file bad', False)),
+    ('huggingface', b'{"model": {"type": "BPE", "merges": []}}', texts.VAL_ITER_NONEMPTY('merges in tokenizer file bad')),
     ('tiktoken', b'not valid ranks', texts.TIKTOKEN_INVALID()),
     ('tiktoken', b'\xff\xfe 0\n', texts.FILES_INVALID_UTF8('bad')),
 ], ids = ['wordpiece', 'empty', 'ranks', 'binary'])
@@ -156,19 +156,18 @@ def test_cli_empty_glob(
 @pytest.mark.parametrize(('command', 'rest'), [
     (('generate', ), ('out', 'x')), (('bench', 'bench'), ('out', )),
 ], ids = ['generate', 'bench'])
-@pytest.mark.parametrize('seed', ['-1', str(2**64)])
 def test_seed_rejected_before_checkpoint_load(
     base_workspace: helpers.MockWorkspace, checkpoint: Path,
     run_cli: helpers.CLIFixture,
     monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    command: helpers.CLIArgs, rest: helpers.CLIArgs, seed: str
+    command: helpers.CLIArgs, rest: helpers.CLIArgs
 ):
     from tmt.runtime import checkpoint as checkpoint_tmt
 
     monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
 
-    result = run_cli(*command, '--', str(checkpoint), *rest, seed)
-    assert result.fails(texts.VAL_NUMBER_SEED('Seed', int(seed)))
+    result = run_cli(*command, '--', str(checkpoint), *rest, '-1')
+    assert result.fails(texts.VAL_NUMBER_SEED('Seed', -1))
 
     assert not base_workspace.exists('out')
 

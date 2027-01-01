@@ -137,8 +137,8 @@ class CustomConfig(Section):
 
     type: ClassVar[str]
 
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(label = f'config.custom.{cls.type}', **kwargs)
+    def __init_subclass__(cls) -> None:
+        super().__init_subclass__(label = f'config.custom.{cls.type}')
 
 @dataclasses.dataclass(frozen = True)
 class TMT0Config(CustomConfig):

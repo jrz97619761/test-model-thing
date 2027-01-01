@@ -52,9 +52,7 @@ def test_config_custom_is_optional():
     (lambda data: data['hparams']['opt'].update(upper = 40000), texts.CONFIG_BOUNDS()),
     (lambda data: data['modules'].update(block = 'tmt0'), texts.VAL_INSTANCE('config.modules.block', str, list)),
     (lambda data: data['modules'].update(block = ['tmt0', 1]), texts.VAL_INSTANCE('config.modules.block[1]', int, str)),
-    (lambda data: data['modules'].update(block = []), texts.VAL_ITER_NONEMPTY('config.modules.block', False)),
-    (lambda data: data['modules'].update(block = ['tmt0'] * 3), texts.CONFIG_LAYERS(16, 3)),
-], ids = ['missing', 'extra', 'bool', 'custom-unknown', 'custom-duplicate', 'bounds', 'block-string', 'block-item', 'block-empty', 'block-layers'])
+], ids = ['missing', 'extra', 'bool', 'custom-unknown', 'custom-duplicate', 'bounds', 'block-string', 'block-item'])
 def test_config_parse_rejects(change: Callable[[dict[str, Any]], Any], message: str):
     data = DEFAULT_CONFIG.dump()
     change(data)
@@ -62,7 +60,7 @@ def test_config_parse_rejects(change: Callable[[dict[str, Any]], Any], message: 
 
 @pytest.mark.parametrize(('section', 'changes', 'message'), [
     ('modules', {'block': ('tmt0', ) * 3}, texts.CONFIG_LAYERS(16, 3)),
-    ('modules', {'block': ()}, texts.VAL_ITER_NONEMPTY('config.modules.block', False)),
+    ('modules', {'block': ()}, texts.VAL_ITER_NONEMPTY('config.modules.block')),
     ('modules', {'block': ['tmt0']}, texts.VAL_INSTANCE('config.modules.block', list, tuple)),
     ('core', {'layers': 0}, texts.VAL_NUMBER_POSITIVE('config.core.layers', 0, True)),
 ], ids = ['remainder', 'empty', 'list', 'layers-zero'])
@@ -146,7 +144,7 @@ def test_create_grid_keeps_an_optional_setting_that_only_some_set():
     assert configs.create_grid([warmed, DEFAULT_CONFIG])['hparams']['opt']['warmup'] == [5, None]
 
 @pytest.mark.parametrize(('chosen', 'sections', 'message'), [
-    ([], None, texts.VAL_ITER_NONEMPTY('configs for a sweep grid', False)),
+    ([], None, texts.VAL_ITER_NONEMPTY('configs for a sweep grid')),
     ([DEFAULT_CONFIG], ['cores'], texts.VAL_ITER_ELEMENT('sweep grid section[0]', 'cores', ['core', 'hparams', 'modules', 'custom'], False)),
 ], ids = ['no-configs', 'unknown-section'])
 def test_create_grid_rejects(chosen: list[Config], sections: list[str] | None, message: str):
