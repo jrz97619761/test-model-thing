@@ -118,17 +118,15 @@ class Block(nn.Module):
     # validation
 
     def create_schema(self) -> BlockSchema:
-        validation.instance(self.statefields, tuple, 'Block state fields')
-        validation.instance(self.tracefields, tuple, 'Block trace fields')
+        validation.Value(self.statefields, 'Block state fields').instance(tuple)
+        validation.Value(self.tracefields, 'Block trace fields').instance(tuple)
 
         for name in self.fields():
-            validation.instance(name, str, 'Block field name')
-            validation.string_publicvar(name, 'Block field name')
+            validation.String(name, 'Block field name').public()
 
-        validation.iterable_length(self.fields(), set(self.fields()), 'Unique block fields')
+        validation.Iterable(self.fields(), 'Unique block fields').unique()
 
-        validation.instance(self.dynamicfields, tuple, 'Block dynamic fields')
-        validation.set_comparison(set(self.dynamicfields), 'sub', set(self.tracefields), 'Dynamic and Trace fields')
+        validation.Iterable(self.dynamicfields, 'Block dynamic fields').instance(tuple).each(validation.Value().one_of(self.tracefields))
 
         self.schema = {}
         trainable = dict(util.tree_flatten(self.trainable_parameters()))
@@ -136,12 +134,12 @@ class Block(nn.Module):
         for name in self.fields():
             value = getattr(self, name, None)
 
-            validation.array(value, f'Block field name \'{name}\'')
-            validation.iterable_elements((name, ), trainable, 'Frozen block field name', exclude = True)
+            validation.Array(value, f'Block field name \'{name}\'')
+            validation.Value(name, 'Frozen block field name').not_in(trainable)
 
             shape = value.shape
             if name in self.dynamicfields:
-                validation.bounded(len(shape), 'ge', 1, 'Dynamic block field axis count')
+                validation.Number(len(shape), 'Dynamic block field axis count').at_least(1)
                 shape = (None, *shape[1:])
             self.schema[name] = (shape, value.dtype)
 
@@ -150,15 +148,15 @@ class Block(nn.Module):
     def validate(self, names: FieldNames, fields: Fields, strict: bool = True):
         if not strict and not fields: return
 
-        validation.set_comparison(set(names), 'eq', set(fields), 'Block field names and values')
+        validation.Mapping(fields, 'Block field names and values').keys(names)
         if self.schema is None: self.create_schema()
 
         for name, value in fields.items():
             shape, dtype = self.schema[name]
-            validation.array_shape(value, shape, dtype, f'Block field name \'{name}\'')
+            validation.Array(value, f'Block field name \'{name}\'').shape(shape).dtype(dtype)
 
     def validate_output(self, x: mx.array, enc: mx.array, states: Fields):
-        validation.array_match(x, enc, 'Block output x')
+        validation.Array(x, 'Block output x').like(enc)
         self.validate(self.statefields, states)
 
 # implementations
@@ -243,8 +241,8 @@ class TMT0Block(Block):
             token, self._pending = self._pending, None
             if token is not None and token not in self._slots: self._slots[token] = len(self._slots)
 
-            validation.equality(len(self._slots), self.embedids.shape[0], 'TMT0 embedding trace IDs and token slots')
-            validation.equality(len(self._slots), self.embedrows.shape[0], 'TMT0 embedding trace rows and token slots')
+            validation.Value(len(self._slots), 'TMT0 embedding trace IDs and token slots').equals(self.embedids.shape[0])
+            validation.Value(len(self._slots), 'TMT0 embedding trace rows and token slots').equals(self.embedrows.shape[0])
 
     def reset(self) -> None:
         super().reset()
@@ -253,16 +251,11 @@ class TMT0Block(Block):
 
     def validate_runtime(self, fields: Fields) -> None:
         ids, rows = fields['embedids'], fields['embedrows']
-        validation.equality(ids.shape[0], rows.shape[0], 'TMT0 embedding trace IDs and rows')
+        validation.Value(ids.shape[0], 'TMT0 embedding trace IDs and rows').equals(rows.shape[0])
 
-        values = ids.tolist()
-        validation.iterable_length(values, set(values), 'Unique TMT0 embedding trace IDs')
-        validation.expectall([
-            lambda: validation.expectall([
-                lambda v = value: validation.bounded(v, 'ge', 0, 'TMT0 embedding trace ID'),
-                lambda v = value: validation.bounded(v, 'lt', self.config.core.vocab, 'TMT0 embedding trace ID')
-            ]) for value in values
-        ])
+        validation.Iterable(ids.tolist(), 'Unique TMT0 embedding trace IDs').unique().each(
+            validation.Number().at_least(0).less_than(self.config.core.vocab)
+        )
 
     def restore(self, fields: Fields) -> None:
         self.validate(self.fields(), fields)

@@ -5,7 +5,7 @@ import json
 import os
 import random
 
-from typing import Any, Generator, Iterator, NamedTuple
+from typing import Any, Generator, Iterable, Iterator, NamedTuple
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -31,77 +31,74 @@ def preserve_seed() -> Generator[None, None, None]:
 def seed(s: int) -> None:
     import mlx.core as mx
 
-    validation.seed(s)
+    validation.Number(s, 'Seed').valid_seed()
     random.seed(s)
     mx.random.seed(s)
 
 # config handling
 
 def validate_config(config: configs.Config) -> configs.Config:
-    validation.instance(config, configs.Config, 'model config')
+    validation.Value(config, 'model config').instance(configs.Config)
     model.validate(config)
 
     return config
 
 def validate_headers(path: types.FilePath) -> tuple[configs.Config, tokenizers.Merges | None]:
-    with validation.trycatch((UnicodeDecodeError, json.JSONDecodeError), 'Failed to decode checkpoint header', True):
+    with validation.trycatch((UnicodeDecodeError, json.JSONDecodeError), texts.CHECKPOINT_HEADER(), True):
         # decode envelope
 
         with open(path, 'rb') as source:
             size = os.fstat(source.fileno()).st_size
 
             length = source.read(8)
-            validation.bounded(len(length), 'eq', 8, 'Checkpoint header length (truncated!)')
+            validation.Number(len(length), 'Checkpoint header length (truncated!)').equals(8)
 
             length = int.from_bytes(length, 'little')
-            validation.expectall([
-                lambda: validation.bounded(length, 'ne', 0, 'Checkpoint header length'),
-                lambda: validation.bounded(length, 'le', size - 8, 'Checkpoint header length')
-            ])
+            validation.Number(length, 'Checkpoint header length').positive().at_most(size - 8)
 
             raw = source.read(length)
-            validation.bounded(len(raw), 'eq', length, 'Checkpoint header (truncated!)')
+            validation.Number(len(raw), 'Checkpoint header (truncated!)').equals(length)
 
         envelope = json.loads(raw.decode('utf-8'))
 
     # validate header
 
-    validation.instance(envelope, dict, 'Checkpoint header')
-    validation.iterable_nonempty(envelope, 'Checkpoint header object')
+    validation.Mapping(envelope, 'Checkpoint header').nonempty()
 
     meta = envelope.get('__metadata__')
-    validation.instance(meta, dict, 'Checkpoint metadata')
-    validation.instance(meta.get('tmt'), str, 'Checkpoint metadata')
+    validation.Mapping(meta, 'Checkpoint metadata')
+    validation.String(meta.get('tmt'), 'Checkpoint metadata')
 
-    validation.expectall([
-        lambda k = key: validation.equality(k, '__metadata__', 'Checkpoint tensor data', invert = True)
-        for key in envelope
-    ], or_gate = True, msg = 'Checkpoint has no valid tensors')
+    validation.require(envelope.keys() - {'__metadata__'}, texts.CHECKPOINT_NO_TENSORS)
 
     # validate config
 
-    with validation.trycatch(ValueError, 'Checkpoint config is invalid JSON'):
+    with validation.trycatch(ValueError, texts.CHECKPOINT_JSON()):
         raw_config: dict[str, Any] = json.loads(meta.get('tmt'))
 
-    validation.instance(raw_config, dict, 'Checkpoint config')
-    validation.instance(raw_config.get('model'), dict, 'Checkpoint model config')
+    validation.Mapping(raw_config, 'Checkpoint config')
+    validation.Mapping(raw_config.get('model'), 'Checkpoint model config')
 
-    validation.instance(raw_config.get('version'), str, 'Checkpoint version')
-    validation.equality(raw_config.get('version'), configs.VERSION, 'Checkpoint version')
+    validation.String(raw_config.get('version'), 'Checkpoint version').equals(configs.VERSION)
 
-    validation.instance(raw_config.get('tokenizer'), dict, 'Tokenizer metadata')
-    validation.instance(raw_config['tokenizer'].get('merges'), list | None, 'Tokenizer merges')
+    validation.Mapping(raw_config.get('tokenizer'), 'Tokenizer metadata')
+    validation.Value(raw_config['tokenizer'].get('merges'), 'Tokenizer merges').instance(list | None)
 
-    config = configs.Config.parse(raw_config['model'], 'Checkpoint model config')
-    validation.none(config.core.vocab, 'core.vocab (Checkpoint model config)', invert = True)
+    with validation.from_file(path): config = configs.Config.parse(raw_config['model'])
+    validation.Number(config.core.vocab, 'core.vocab (Checkpoint model config)')
 
     return config, raw_config['tokenizer'].get('merges')
 
 def dump_headers(config: configs.Config, merges: tokenizers.Merges | None):
     return json.dumps({'version': configs.VERSION, 'model': config.dump(), 'tokenizer': {'merges': merges}})
 
-def load_config(path: types.FilePath) -> configs.Config:
-    return validate_config(configs.Config.parse(files.read_json(path)))
+def load_config(path: types.FilePath, overrides: Iterable[str] = ()) -> configs.Config:
+    validation.Path(path).not_checkpoint('a model config JSON such as model.json')
+
+    config = configs.Config.parse(files.read_json(path))
+    if overrides: config = configs.override(config, configs.parse_overrides(config, overrides))
+
+    return validate_config(config)
 
 # tree handling
 
@@ -124,7 +121,7 @@ def save(path: types.FilePath, m: model.Model, config: configs.Config, merges: t
     import mlx.core as mx
 
     validate_config(config)
-    validation.require(config == m.config, 'saved config does not match the model\'s config')
+    validation.require(config == m.config, texts.CHECKPOINT_CONFIG)
     meta = dump_headers(config, merges)
 
     m.optimizer.opt.init(m.trainable_parameters())
@@ -133,7 +130,7 @@ def save(path: types.FilePath, m: model.Model, config: configs.Config, merges: t
     m.optimizer.evaluate(m)
 
     path = Path(path)
-    validation.path_parent(path)
+    validation.Path(path).parent()
 
     with files.atomic_output(path, mode = 0o600, suffix = '.safetensors') as temp:
         mx.save_safetensors(temp, parameters, metadata = {'tmt': meta})
@@ -156,7 +153,7 @@ def load(path: types.FilePath) -> Loaded:
         expected = flatten(m.parameters(), 'm')
         expected.update(flatten(m.optimizer.opt.state, 'o'))
 
-        with validation.trycatch(Exception, 'invalid checkpoint', True):
+        with validation.trycatch(Exception, texts.CHECKPOINT_INVALID(), True):
             tensors = mx.load(path)
 
         dynamic = {
@@ -165,12 +162,12 @@ def load(path: types.FilePath) -> Loaded:
             for name in block.dynamicfields
         }
 
-        validation.key_difference(tensors, expected, 'checkpoint tensors')
+        validation.Mapping(tensors, 'checkpoint tensors').keys(expected)
         for key, value in expected.items():
             if key in dynamic:
-                validation.array_shape(tensors[key], (None, *value.shape[1:]), value.dtype, f'checkpoint tensors: {key}')
+                validation.Array(tensors[key], f'checkpoint tensors: {key}').shape((None, *value.shape[1:])).dtype(value.dtype)
             else:
-                validation.array_match(tensors[key], value, f'checkpoint tensors: {key}')
+                validation.Array(tensors[key], f'checkpoint tensors: {key}').like(value)
 
         runtime = [
             {name: tensors[f'm.blocks.{index}.{name}'] for name in block.fields()}
@@ -190,9 +187,7 @@ def load(path: types.FilePath) -> Loaded:
 class ByteFiles:
     def __init__(self, pattern: types.FilePath) -> None:
         self.paths = sorted(glob.glob(pattern, recursive = True))
-        validation.expectall([
-            lambda: validation.iterable_nonempty(self.paths, 'Globs')
-        ], msg = texts.VAL_GLOB_NONE('Globs', str(pattern)))
+        validation.require(self.paths, lambda: texts.VAL_GLOB_NONE('Globs', str(pattern)))
 
         for path in self.paths:
             if Path(path).is_dir(): continue
@@ -201,6 +196,7 @@ class ByteFiles:
         self.pattern = str(pattern)
 
     def get(self, size: int = -1) -> Iterator[bytes]:
+        validation.Number(size, 'Byte budget').integer()
         remaining = size
 
         for path in self.paths:
@@ -222,7 +218,7 @@ class ByteFiles:
         targets = sum(max(len(document) - 1, 0) for document in self.get(size))
 
         where = '' if role is None else f' ({role} glob {self.pattern!r}, byte budget {size})'
-        validation.positive(targets, f'Byte documents{where}')
+        validation.Number(targets, f'Byte documents{where}').positive()
         
         return self
 
@@ -244,3 +240,10 @@ class DummyByteFiles:
         self.pattern = pattern
         
     def filenames(self) -> list[str]: return []
+
+def data_record(data: ByteFiles | DummyByteFiles, max_bytes: int | None = None) -> dict[str, Any]:
+    '''What a run or a sweep records of a data set. A budget of -1 is recorded, None is not.'''
+    record = {'glob': data.pattern, 'files': data.filenames()}
+    if max_bytes is not None: record['max_bytes'] = max_bytes
+
+    return record

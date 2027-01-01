@@ -10,11 +10,21 @@ if TYPE_CHECKING: from tmt.model.model import Model
 import pytest
 
 import helpers.util as helpers
+from helpers.cli import SWEEP
+
+from tmt.util.base import texts
 
 ## helpers ##
 
+def default_signals() -> None:
+    # a test runner may be ignoring these, which a child would inherit
+    for signum in (signal.SIGINT, signal.SIGHUP): signal.signal(signum, signal.SIG_DFL)
+
 def run_script(script: str, *args: str, cwd: Any) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, '-c', script, *args], cwd = cwd, capture_output = True, text = True, timeout = 20)
+    return subprocess.run(
+        [sys.executable, '-c', script, *args], cwd = cwd, capture_output = True, text = True, timeout = 20,
+        preexec_fn = default_signals
+    )
 
 def assert_interrupted(result: subprocess.CompletedProcess[str]):
     assert result.returncode == -signal.SIGINT, result.stderr
@@ -86,7 +96,7 @@ def test_train_workflow(
     run('generate', str(saved), 'sample.bin', 'AB', '11', '--length', '3', '--temp', '0.75')
     assert len(base_workspace.read('sample.bin', binary = True)) <= 3
 
-@pytest.mark.parametrize('name', ['SIGINT', 'SIGTERM'])
+@pytest.mark.parametrize('name', ['SIGINT', 'SIGTERM', 'SIGHUP'])
 @pytest.mark.parametrize('entry', ['module', 'main'])
 def test_train_interrupted(
     base_workspace: helpers.MockWorkspace,
@@ -140,6 +150,81 @@ else:
 
     assert model_snapshot(loaded) == model_snapshot(expected)
 
+## sweep workflow ##
+
+def test_sweep_terminated_between_candidates(base_workspace: helpers.MockWorkspace):
+    script = '''
+import signal
+import sys
+
+from tmt.runtime import sweep
+from tmt.cli.cli import main
+
+original = sweep.sweep_result
+
+def terminate(*args):
+    signal.raise_signal(signal.SIGTERM)
+    return original(*args)
+
+sweep.sweep_result = terminate
+main()
+'''
+
+    result = run_script(script, *SWEEP, cwd = base_workspace.cwd)
+    assert_interrupted(result)
+
+    assert '--resume' in result.stderr
+    assert json.loads(base_workspace.read('out/sweep.json'))['run']['status'] == 'interrupted'
+
+## startup and exit ##
+
+# what a command that only reads or explains has no use for
+UNUSED = ('mlx.core', 'urllib.request', 'ssl')
+
+@pytest.mark.parametrize('argv', [('sweep', '--help'), ('runs', )], ids = ['help', 'runs'])
+def test_startup_does_not_load_mlx(mock_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
+    script = '''
+import sys
+
+unused = sys.argv.pop(1).split(',')
+from tmt.cli.cli import main
+
+try: main()
+finally: print([name for name in unused if name in sys.modules], file = sys.stderr)
+'''
+
+    result = run_script(script, ','.join(UNUSED), *argv, cwd = mock_workspace.cwd)
+    assert result.returncode == 0 and result.stderr.splitlines()[-1] == '[]', result.stderr
+
+@pytest.mark.parametrize('argv', [('train', 'start', 'model.json', '1'), SWEEP], ids = ['train', 'sweep'])
+def test_interrupt_while_mlx_loads_is_not_swallowed(base_workspace: helpers.MockWorkspace, argv: helpers.CLIArgs):
+    # mlx can clear an interrupt raised while it loads, which this finder does in its place
+    script = '''
+import signal
+import sys
+
+class Swallow:
+    def find_spec(self, name, *args):
+        if name != 'mlx.core': return None
+
+        try: signal.raise_signal(signal.SIGINT)
+        except KeyboardInterrupt: pass
+
+sys.meta_path.insert(0, Swallow())
+from tmt.cli.cli import main
+main()
+'''
+
+    assert_interrupted(run_script(script, *argv, cwd = base_workspace.cwd))
+
+def test_the_tmt_command_records_its_command_line(base_workspace: helpers.MockWorkspace):
+    argv = ('train', 'start', 'model.json', '11', '--run', 'r', '--steps', '1', '--data', 'train.bin', '--eval-data', 'eval.bin')
+    result = run_script('from tmt.cli.cli import main\nmain()', *argv, cwd = base_workspace.cwd)
+
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads(base_workspace.read('runs/r/manifest/model/manifest.json'))
+    assert manifest['environment']['command'] == ' '.join(('tmt', *argv))
+
 ## bench workflow ##
 
 @pytest.fixture
@@ -176,7 +261,7 @@ def test_benchmark_invalid_cola(
     base_workspace.write('bad.tsv', 'toy\t2\t\tWe run.\n')
 
     result = run_cli(*benchmark_args, '--data', 'bad.tsv')
-    assert result.check(helpers.CLIResult(1, stderr = 'Expected valid values in \'0\', \'1\' for CoLA row label, instead of unknown value 2'))
+    assert result.fails(texts.VAL_ITER_ELEMENT('CoLA row label', 2, (0, 1), False)), result.stderr
     assert result.notraceback()
 
     assert not base_workspace.exists('benchmark.json')

@@ -1,13 +1,14 @@
 from __future__ import annotations
 import random
 from pathlib import Path
+from types import NoneType
 
 import pytest
 
 import helpers.util as helpers
 
 from tmt.runtime.checkpoint import ByteFiles
-from tmt.util.base.errors import TMTError
+from tmt.util.base import texts
 
 
 def test_byte_files_order_and_shared_budget(mock_workspace: helpers.MockWorkspace):
@@ -29,10 +30,17 @@ def test_byte_files_budget_needs_a_byte_pair(mock_workspace: helpers.MockWorkspa
     mock_workspace.write('doc', b'abcd')
     pattern = str(mock_workspace.get('doc'))
     files = ByteFiles(pattern)
-    with pytest.raises(TMTError, match = 'Byte documents, instead'):
-        files.validate(1)
-    with pytest.raises(TMTError) as error: files.validate(1, 'eval')
-    assert f'Byte documents (eval glob {pattern!r}, byte budget 1)' in str(error.value)
+    with helpers.fails(texts.VAL_NUMBER_POSITIVE('Byte documents', 0, True)): files.validate(1)
+    with helpers.fails(texts.VAL_NUMBER_POSITIVE(f'Byte documents (eval glob {pattern!r}, byte budget 1)', 0, True)):
+        files.validate(1, 'eval')
+
+@pytest.mark.parametrize(('budget', 'message'), [
+    (None, texts.VAL_INSTANCE('Byte budget', NoneType, int | float)),
+    (4.5, texts.VAL_INSTANCE('Byte budget', float, int)),
+], ids = ['none', 'float'])
+def test_byte_files_budget_is_a_whole_number(mock_workspace: helpers.MockWorkspace, budget: float | None, message: str):
+    mock_workspace.write('doc', b'abcd')
+    with helpers.fails(message): ByteFiles(str(mock_workspace.get('doc'))).validate(budget)
 
 def test_byte_files_empty_selection_and_unmatched(mock_workspace: helpers.MockWorkspace):
     mock_workspace.write('empty', b'')
@@ -40,11 +48,9 @@ def test_byte_files_empty_selection_and_unmatched(mock_workspace: helpers.MockWo
     for name in ('empty', 'directory'):
         files = ByteFiles(str(mock_workspace.get(name)))
         assert list(files.get()) == []
-        with pytest.raises(TMTError, match = '> 0 for Byte documents'):
-            files.validate()
+        with helpers.fails(texts.VAL_NUMBER_POSITIVE('Byte documents', 0, True)): files.validate()
     missing = str(mock_workspace.get('missing*'))
-    with pytest.raises(TMTError) as error: ByteFiles(missing)
-    assert f'glob Globs with no matching files: {missing}' in str(error.value)
+    with helpers.fails(texts.VAL_GLOB_NONE('Globs', missing)): ByteFiles(missing)
 
 
 def test_byte_files_unreadable_file(mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch):

@@ -10,7 +10,7 @@ import helpers.util as helpers
 
 from tmt.model.model import Model
 from tmt.model.losses import LOSSES, Loss
-from tmt.util.base.errors import TMTError
+from tmt.util.base import texts
 
 @pytest.mark.parametrize(('merges', 'vocab'), [(None, 257), ([[97, 98]], 258)], ids = ['bytes', 'bpe'])
 def test_model_fills_vocab_from_tokenizer(merges: list[list[int]] | None, vocab: int):
@@ -28,21 +28,8 @@ def test_model_rejects_mismatched_vocab(
     import tmt.model.model as module
 
     monkeypatch.setattr(module, 'Encoder', forbid_call)
-    with pytest.raises(TMTError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
+    with helpers.fails(texts.CONFIG_VOCAB(258, 257)):
         model_create({'core.vocab': 258})
-
-def test_model_rejects_unknown_block_in_pattern(model_create: helpers.CreateModel):
-    with pytest.raises(TMTError, match = "unknown key 'missing'"):
-        model_create({'modules.block': ['tmt0', 'missing'], 'core.layers': 2})
-
-@pytest.mark.parametrize(('layers', 'block', 'message'), [
-    (3, ('tmt0', 'tmt0'), 'config\\.core\\.layers \\(3\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
-    (1, (), 'config\\.modules\\.block should name at least one block'),
-], ids = ['remainder', 'empty'])
-def test_model_rejects_code_built_pattern(layers: int, block: tuple[str, ...], message: str):
-    # replace skips parse, so Model must check the pattern rather than drop layers or divide by zero
-    config = helpers.MockConfig().config.replace('core', layers = layers).replace('modules', block = block)
-    with pytest.raises(TMTError, match = message): Model(config)
 
 def test_model_recurrence(model_create: helpers.CreateModel):
     model: Model = model_create({'modules.block': ['tmt0']})

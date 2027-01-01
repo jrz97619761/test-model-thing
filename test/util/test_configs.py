@@ -8,9 +8,11 @@ from collections.abc import Callable
 
 import pytest
 
+import helpers.util as helpers
+
 from tmt.util import configs
 from tmt.util.configs import DEFAULT_CONFIG, DEFAULT_GRID, Config, TMT0Config
-from tmt.util.base.errors import TMTError
+from tmt.util.base import texts
 
 # parse and dump
 
@@ -39,24 +41,32 @@ def test_config_custom_is_optional():
     assert Config.parse(data).custom == ()
 
 @pytest.mark.parametrize(('change', 'message'), [
-    (lambda data: data['hparams'].pop('temp'), "for config.hparams, instead of having missing keys 'temp'"),
-    (lambda data: data['modules'].update(spread = 32), "for config.modules, instead of having extra keys 'spread'"),
-    (lambda data: data['core'].update(layers = True), 'config\\.core\\.layers should be a number, not a boolean'),
-    (lambda data: data['custom'].append({'type': 'other', 'data': {}}), "'other' is not a known custom format"),
-    (lambda data: data['custom'].append({'type': 'tmt0', 'data': {'spread': 8}}), 'config\\.custom should hold each type at most once'),
-    (lambda data: data['hparams']['opt'].update(upper = 40000), 'config\\.hparams\\.opt\\.upper should be above config\\.hparams\\.opt\\.lower'),
-    (lambda data: data['modules'].update(block = 'tmt0'), 'Expected type list for config.modules.block'),
-    (lambda data: data['modules'].update(block = ['tmt0', 1]), 'Expected type str for config.modules.block\\[1\\]'),
-    (lambda data: data['modules'].update(block = []), 'config\\.modules\\.block should name at least one block'),
+    (lambda data: data['hparams'].pop('temp'), texts.VAL_DICT_DIFF_MISSING('config.hparams', ['temp'], ['opt', 'temp'])),
+    (lambda data: data['modules'].update(spread = 32), texts.VAL_DICT_DIFF_EXTRA('config.modules', ['spread'], ['block', 'loss'])),
+    (lambda data: data['core'].update(layers = True), texts.VAL_INSTANCE('config.core.layers', bool, int)),
     (
-        lambda data: data['modules'].update(block = ['tmt0'] * 3),
-        'config\\.core\\.layers \\(16\\) should be a multiple of the length of config\\.modules\\.block \\(3\\)'
+        lambda data: data['custom'].append({'type': 'other', 'data': {}}),
+        texts.CONFIG_CUSTOM_UNKNOWN('config.custom[1].type', 'other', configs.CUSTOM)
     ),
-], ids = ['missing', 'extra', 'bool', 'custom-unknown', 'custom-duplicate', 'bounds', 'block-string', 'block-item', 'block-empty', 'block-layers'])
+    (lambda data: data['custom'].append({'type': 'tmt0', 'data': {'spread': 8}}), texts.CONFIG_CUSTOM_DUPLICATE()),
+    (lambda data: data['hparams']['opt'].update(upper = 40000), texts.CONFIG_BOUNDS()),
+    (lambda data: data['modules'].update(block = 'tmt0'), texts.VAL_INSTANCE('config.modules.block', str, list)),
+    (lambda data: data['modules'].update(block = ['tmt0', 1]), texts.VAL_INSTANCE('config.modules.block[1]', int, str)),
+], ids = ['missing', 'extra', 'bool', 'custom-unknown', 'custom-duplicate', 'bounds', 'block-string', 'block-item'])
 def test_config_parse_rejects(change: Callable[[dict[str, Any]], Any], message: str):
     data = DEFAULT_CONFIG.dump()
     change(data)
-    with pytest.raises(TMTError, match = message): Config.parse(data)
+    with helpers.fails(message): Config.parse(data)
+
+@pytest.mark.parametrize(('section', 'changes', 'message'), [
+    ('modules', {'block': ('tmt0', ) * 3}, texts.CONFIG_LAYERS(16, 3)),
+    ('modules', {'block': ()}, texts.VAL_ITER_NONEMPTY('config.modules.block')),
+    ('modules', {'block': ['tmt0']}, texts.VAL_INSTANCE('config.modules.block', list, tuple)),
+    ('core', {'layers': 0}, texts.VAL_NUMBER_POSITIVE('config.core.layers', 0, True)),
+], ids = ['remainder', 'empty', 'list', 'layers-zero'])
+def test_config_rejects_code_built(section: str, changes: dict[str, Any], message: str):
+    # replace skips parse, so building the config has to check it
+    with helpers.fails(message): DEFAULT_CONFIG.replace(section, **changes)
 
 @pytest.mark.parametrize(('block', 'layers', 'stack'), [
     (('tmt0', ), 3, ('tmt0', 'tmt0', 'tmt0')),
@@ -88,16 +98,20 @@ def test_grid_axes_default():
     }
 
 @pytest.mark.parametrize(('grid', 'config', 'message'), [
-    ({'core': {'dimm': [4]}}, DEFAULT_CONFIG, "sweep grid key 'core\\.dimm' is not a model setting"),
-    ({'hparams': {'opt': {'rate': 0.1}}}, DEFAULT_CONFIG, "Expected type list for sweep grid axis 'hparams.opt.rate'"),
+    ({'core': {'dimm': [4]}}, DEFAULT_CONFIG, texts.CONFIG_SETTING_UNKNOWN('sweep grid key', 'core.dimm')),
+    ({'hparams': {'opt': {'rate': 0.1}}}, DEFAULT_CONFIG, texts.VAL_INSTANCE("sweep grid axis 'hparams.opt.rate'", float, list)),
     (
         {'custom': [{'type': 'tmt0', 'data': {'spread': [16]}}]},
         Config(DEFAULT_CONFIG.core, DEFAULT_CONFIG.hparams, DEFAULT_CONFIG.modules),
-        "type 'tmt0' is not in the base config"
+        texts.CONFIG_GRID_CUSTOM('sweep grid custom[0]', 'tmt0')
     ),
 ], ids = ['unknown-key', 'scalar-axis', 'custom-missing'])
 def test_grid_axes_rejects(grid: Any, config: Config, message: str):
-    with pytest.raises(TMTError, match = message): configs.grid_axes(grid, config)
+    with helpers.fails(message): configs.grid_axes(grid, config)
+
+def test_grid_axes_of_an_unset_optional_setting():
+    axes = configs.grid_axes({'hparams': {'opt': {'warmup': [None, 5]}}}, DEFAULT_CONFIG)
+    assert axes == {('hparams', 'opt', 'warmup'): [None, 5]}
 
 def test_default_grid_leaves_out_hparams():
     assert DEFAULT_GRID == {
@@ -125,17 +139,43 @@ def test_create_grid_covers_configs():
     candidates = [configs.override(DEFAULT_CONFIG, dict(zip(axes, values))) for values in itertools.product(*axes.values())]
     assert all(config in candidates for config in (pattern, spread, DEFAULT_CONFIG))
 
+def test_create_grid_keeps_an_optional_setting_that_only_some_set():
+    warmed = configs.override(DEFAULT_CONFIG, {('hparams', 'opt', 'warmup'): 5})
+    assert configs.create_grid([warmed, DEFAULT_CONFIG])['hparams']['opt']['warmup'] == [5, None]
+
 @pytest.mark.parametrize(('chosen', 'sections', 'message'), [
-    ([], None, 'configs for a sweep grid'),
-    ([DEFAULT_CONFIG], ['cores'], 'sweep grid section'),
+    ([], None, texts.VAL_ITER_NONEMPTY('configs for a sweep grid')),
+    ([DEFAULT_CONFIG], ['cores'], texts.VAL_ITER_ELEMENT('sweep grid section[0]', 'cores', ['core', 'hparams', 'modules', 'custom'], False)),
 ], ids = ['no-configs', 'unknown-section'])
 def test_create_grid_rejects(chosen: list[Config], sections: list[str] | None, message: str):
-    with pytest.raises(TMTError, match = message): configs.create_grid(chosen, sections = sections)
+    with helpers.fails(message): configs.create_grid(chosen, sections = sections)
 
 def test_override_parses_and_checks():
     changed = configs.override(DEFAULT_CONFIG, {('hparams', 'temp'): 1, ('custom', 'tmt0', 'spread'): 8})
     assert type(changed.hparams.temp) is float and changed.hparams.temp == 1.0
     assert changed.custom == (TMT0Config(spread = 8), )
 
-    with pytest.raises(TMTError, match = 'Expected positive number > 0 for config.core.dim'):
+    with helpers.fails(texts.VAL_NUMBER_POSITIVE('config.core.dim', 0, True)):
         configs.override(DEFAULT_CONFIG, {('core', 'dim'): 0})
+
+def test_parse_overrides():
+    config = helpers.MockConfig().config
+    changes = configs.parse_overrides(config, ['core.dim=8', 'custom.tmt0.spread=2', 'modules.loss=ceonly', 'hparams.temp=1'])
+    changed = configs.override(config, changes)
+
+    assert (changed.core.dim, changed.custom[0].spread, changed.modules.loss, changed.hparams.temp) == (8, 2, 'ceonly', 1.0)
+
+def test_parse_overrides_of_an_unset_optional_setting():
+    changed = configs.override(DEFAULT_CONFIG, configs.parse_overrides(DEFAULT_CONFIG, ['hparams.opt.warmup=5']))
+    assert changed.hparams.opt.warmup == 5
+
+@pytest.mark.parametrize(('entry', 'message'), [
+    ('core.dim', texts.CONFIG_SET_FORM('core.dim')),
+    ('core.dims=8', texts.CONFIG_SETTING_UNKNOWN('--set', 'core.dims')),
+    ('core.vocab=257', texts.CONFIG_SETTING_UNKNOWN('--set', 'core.vocab')),  # the tokenizer decides it
+    ('custom.tmt0=8', texts.CONFIG_SET_SECTION('custom.tmt0')),
+    ('modules.block=[tmt0]', texts.CONFIG_SET_JSON('modules.block', '["tmt0"]', '[tmt0]')),
+], ids = ['no-value', 'unknown', 'vocab', 'section', 'not-json'])
+def test_parse_overrides_invalid(entry: str, message: str):
+    with helpers.fails(message):
+        configs.parse_overrides(helpers.MockConfig().config, [entry])

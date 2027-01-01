@@ -10,23 +10,32 @@ import math
 from tmt.model import blocks, losses, tokenizers
 
 from tmt.util import validation, configs
-from tmt.util.base import types
+from tmt.util.base import types, errors, texts
 
 from typing import NamedTuple
 
 # config
 
 def validate(config: configs.Config) -> None:
-    '''Checks what parsing cannot: the whole config, that its modules exist, and that each one's custom format is in config.custom.'''
-
-    config.check()
+    '''Checks what a config cannot by itself: that its modules exist, and that each one's custom format is in config.custom.'''
 
     for name in config.modules.block:
-        validation.key_exists(name, blocks.BLOCKS)
+        validation.Mapping(blocks.BLOCKS, 'config.modules.block').has(name)
         config.read(blocks.BLOCKS[name].cls.customtype, f'block {name!r}')
 
-    validation.key_exists(config.modules.loss, losses.LOSSES)
+    validation.Mapping(losses.LOSSES, 'config.modules.loss').has(config.modules.loss)
     config.read(losses.LOSSES[config.modules.loss].cls.customtype, f'loss {config.modules.loss!r}')
+
+def blame(error: Exception, name: str, layer: int) -> None:
+    '''Names the block in an error raised while running it.'''
+    if isinstance(error, errors.TMTError): error.message = f'Block {name!r} (layer {layer}): {error.message}'
+    else: error.add_note(f'in block {name!r} (layer {layer})')
+
+def classes(config: configs.Config) -> dict[str, type]:
+    used = {name: blocks.BLOCKS[name].cls for name in config.stack}
+    used[f'loss:{config.modules.loss}'] = losses.LOSSES[config.modules.loss].cls
+
+    return used
 
 # model
 
@@ -103,7 +112,7 @@ class Model(nn.Module):
         if config.core.vocab is None: config = config.replace('core', vocab = self.tokenizer.size)
         validation.require(
             config.core.vocab == self.tokenizer.size,
-            f'config.core.vocab is {config.core.vocab}, but the tokenizer has {self.tokenizer.size} tokens'
+            lambda: texts.CONFIG_VOCAB(config.core.vocab, self.tokenizer.size)
         )
 
         validate(config)
@@ -118,14 +127,17 @@ class Model(nn.Module):
         self.loss: losses.Loss = losses.LOSSES[config.modules.loss].cls(config)
 
         for block in self.blocks:
-            validation.instance(block, blocks.Block, 'block')
+            validation.Value(block, 'block').instance(blocks.Block)
             block.create_schema()
 
-        validation.instance(self.loss, losses.Loss, 'loss')
+        validation.Value(self.loss, 'loss').instance(losses.Loss)
 
         mx.eval(self.parameters())
 
     # utility
+
+    @property
+    def opt_step(self) -> int: return int(self.optimizer.opt.state['step'].item())
 
     def count(self) -> int:
         return sum(value.size for _, value in util.tree_flatten(self.trainable_parameters()))
@@ -141,7 +153,7 @@ class Model(nn.Module):
         return [block.snapshot() for block in self.blocks]
 
     def restore(self, snapshot: list[types.Fields]):
-        validation.iterable_length(snapshot, self.blocks, 'Model snapshot')
+        validation.Iterable(snapshot, 'Model snapshot').length(len(self.blocks))
 
         for block, fields in zip(self.blocks, snapshot):
             block.validate(block.fields(), fields)
@@ -164,10 +176,15 @@ class Model(nn.Module):
 
         if not probes: probes = [block.probe() for block in self.blocks]
         for i, block in enumerate(self.blocks):
-            (x, state, kept) = block({'enc': enc, 'x': x}, probes[i])
-            block.validate_output(x, enc, state)
+            try:
+                (x, state, kept) = block({'enc': enc, 'x': x}, probes[i])
+                block.validate_output(x, enc, state)
 
-            if frozen: block.commit(state, {})
+                if frozen: block.commit(state, {})
+
+            except Exception as error:
+                blame(error, self.config.stack[i], i)
+                raise
 
             states.append(state)
             saved.append(kept)
@@ -203,30 +220,34 @@ class Model(nn.Module):
         self.update(params)
 
         for i, block in enumerate(self.blocks):
-            grad = grads['blocks'][i]
-            templates = dict(util.tree_flatten(grad))
+            try:
+                grad = grads['blocks'][i]
+                templates = dict(util.tree_flatten(grad))
 
-            adjusted, traces, encoder = block.grads(blocks.BwdInput(byte, states[i], saved[i]), grad, probegrads[i])
-            validation.arrays_match(dict(util.tree_flatten(adjusted)), templates, 'adjusted gradient')
+                adjusted, traces, encoder = block.grads(blocks.BwdInput(byte, states[i], saved[i]), grad, probegrads[i])
+                adjusted_arrays = dict(util.tree_flatten(adjusted))
 
-            grads['blocks'][i] = adjusted
+                validation.Mapping(adjusted_arrays, 'adjusted gradient').keys(templates)
+                for name, value in adjusted_arrays.items():
+                    validation.Array(value, f'adjusted gradient (\'{name}\')').like(templates[name])
 
-            if encoder is not None:
-                validation.instance(encoder, blocks.EncoderGrad, 'encoder gradient')
-                ids, rows = encoder
-                weight: mx.array = grads['encoder']['embed']['weight']
+                grads['blocks'][i] = adjusted
 
-                validation.array(ids)
-                validation.array(rows)
-                validation.expectall([
-                    lambda: validation.bounded(ids.ndim, 'eq', 1, 'Sparse encoder gradient ID ndim'),
-                    lambda: validation.equality(ids.dtype, mx.int32, 'Sparse encoder gradient ID dtype')
-                ])
-                validation.array_shape(rows, (ids.shape[0], weight.shape[1]), weight.dtype, 'Sparse encoder gradient rows')
+                if encoder is not None:
+                    validation.Value(encoder, 'encoder gradient').instance(blocks.EncoderGrad)
+                    ids, rows = encoder
+                    weight: mx.array = grads['encoder']['embed']['weight']
 
-                grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
+                    validation.Array(ids, 'Sparse encoder gradient IDs').shape((None, )).dtype(mx.int32)
+                    validation.Array(rows, 'Sparse encoder gradient rows').shape((ids.shape[0], weight.shape[1])).dtype(weight.dtype)
 
-            block.commit(states[i], traces)
+                    grads['encoder']['embed']['weight'] = weight.at[ids].add(rows)
+
+                block.commit(states[i], traces)
+
+            except Exception as error:
+                blame(error, self.config.stack[i], i)
+                raise
 
         self.evaluate()
 

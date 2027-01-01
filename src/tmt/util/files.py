@@ -2,6 +2,7 @@ from __future__ import annotations
 from tmt.util import validation
 
 import json
+import math
 import os
 import stat
 import tempfile
@@ -70,12 +71,31 @@ def read_json(path: types.FilePath) -> Any:
         with validation.trycatch((ValueError, RecursionError), texts.FILES_INVALID_JSON(path), True):
             return json.load(file)
 
-def write_json(path: types.FilePath, obj: Any, exclusive: bool = False) -> Any:
-    write_text(path, json.dumps(obj, indent = 4) + '\n', exclusive)
+def nullify(obj: Any) -> Any:
+    '''NaN and infinity become None, since JSON cannot hold them.'''
+    if isinstance(obj, float): return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict): return {key: nullify(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)): return [nullify(value) for value in obj]
     return obj
 
+def write_json(path: types.FilePath, obj: Any, exclusive: bool = False) -> Any:
+    write_text(path, json.dumps(nullify(obj), indent = 4) + '\n', exclusive)
+    return obj
+
+def jsonl(row: Any) -> str: return json.dumps(nullify(row)) + '\n'
+
+def write_jsonl(path: types.FilePath, rows: list[Any]) -> None:
+    write_text(path, ''.join(map(jsonl, rows)))
+
 def append_jsonl(path: types.FilePath, row: Any) -> Any:
-    with open(path, 'a') as file: file.write(json.dumps(row) + '\n')
+    with open(path, 'a+b') as file:
+        # a stopped process can leave half a line, which this row must not run on from
+        if file.tell():
+            file.seek(-1, os.SEEK_END)
+            if file.read(1) != b'\n': file.write(b'\n')
+
+        file.write(jsonl(row).encode())
+
     return row
 
 # folders
@@ -99,3 +119,15 @@ def stamp(mode: Literal['iso', 'file']):
     match mode:
         case 'iso': return now.isoformat()
         case 'file': return now.strftime('%Y%m%dT%H%M%S.%fZ')
+
+def read_jsonl(path: types.FilePath) -> list[dict[str, Any]]:
+    '''The rows of a log, without any line a stopped process left half written. A missing log has none.'''
+    if not Path(path).is_file(): return []
+    rows = []
+
+    for line in Path(path).read_text(encoding = 'utf-8', errors = 'replace').splitlines():
+        try: row = json.loads(line)
+        except ValueError: continue
+        if isinstance(row, dict): rows.append(row)
+
+    return rows

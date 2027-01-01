@@ -1,8 +1,10 @@
 from __future__ import annotations
+import itertools
 import json
 import math
 import random
 import signal
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -10,13 +12,15 @@ from types import SimpleNamespace
 from typing import Any
 from collections.abc import Callable
 
+import mlx.core as mx
 import pytest
 
 import helpers.util as helpers
 
-from tmt.runtime import checkpoint, runtime
+from tmt.runtime import checkpoint, report, runtime
+from tmt.util.base import texts
 from tmt.util.base.errors import TMTError
-from tmt.util import files, configs, validation
+from tmt.util import files, configs, progress, validation, interrupts
 
 type MakeRun = Callable[..., runtime.TrainingRun]
 
@@ -29,15 +33,16 @@ def rows(path: Path) -> list[dict[str, Any]]:
 def make_run(mock_workspace: helpers.MockWorkspace) -> MakeRun:
     def create(
         *, name: str = 'run', data: bytes = b'abcdef', updates: int = 3,
-        intervals: tuple[int, ...] = (2, 100, 100, 100), resume: bool = False, seed: int = 11, max_bytes: int = 4
+        intervals: tuple[int, ...] = (2, 100, 100, 100), resume: bool = False, seed: int = 11, max_bytes: int = 4,
+        callback: progress.Callback = progress.ignore, held: str = 'held.bin', file: str = 'model', **options: Any
     ) -> runtime.TrainingRun:
         if not mock_workspace.exists('train.bin'): mock_workspace.write('train.bin', data)
         if not mock_workspace.exists('held.bin'): mock_workspace.write('held.bin', b'WXYZ')
-        path = mock_workspace.get(f'{name}/model.safetensors')
+        path = mock_workspace.get(f'{name}/{file}.safetensors')
         return runtime.TrainingRun(
-            path, str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')),
+            path, str(mock_workspace.get('train.bin')), str(mock_workspace.get(held)),
             None if resume else helpers.MockConfig().config,
-            None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes
+            None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes, callback, **options
         )
 
     return create
@@ -58,6 +63,17 @@ def train_inputs(run: runtime.TrainingRun, monkeypatch: pytest.MonkeyPatch) -> l
         run.run()
 
     return inputs_seen
+
+def fail_after(run: runtime.TrainingRun, completed: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    '''Runs until a step fails, once this many have completed.'''
+    step = run.model.train_step
+
+    def fail(*args):
+        if run.completed == completed: raise RuntimeError('stopped')
+        return step(*args)
+
+    monkeypatch.setattr(run.model, 'train_step', fail)
+    with pytest.raises(RuntimeError, match = 'stopped'): run.run()
 
 def test_byte_pairs_resume_and_archives(
     make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, model_snapshot: helpers.SnapshotModel
@@ -97,7 +113,8 @@ def test_save_cadence_and_manifest(
     assert final['model'] == helpers.MockConfig().config.replace('core', vocab = 257).dump()
     assert final['intervals'] == {'log': 3, 'save': 2, 'eval': 100, 'sample': 100}
     assert final['sampling'] == {'prompt': 'A', 'seed': 7, 'length': 2}
-    assert final['training'] == {'seed': 11, 'updates': 5, 'resume': False}
+    assert [segment['end'] for segment in final['training'].pop('lineage')] == [5]
+    assert final['training'] == {'seed': 11, 'init_seed': 11, 'updates': 5, 'resume': False}
     assert final['data']['train']['files'] == [str(mock_workspace.resolve('train.bin'))]
     assert final['data']['eval']['files'] == [str(mock_workspace.resolve('held.bin'))]
     assert final['data']['eval']['max_bytes'] == 4
@@ -157,7 +174,10 @@ def test_failed_run_finalizes_progress(
     record = manifest(run)
     assert record['run']['status'] == ('interrupted' if resume else 'failed')
     assert record['run']['error'] == (None if resume else {'type': 'OSError', 'msg': 'injected update failure'})
-    assert record['progress'] == {'completed': 1, 'opt': {'initial': 2 if resume else 0, 'current': 3 if resume else 1}}
+    # nothing was saved, so the manifest is still about the weights the run started from, if any
+    start = 2 if resume else 0
+    assert record['progress'] == {'completed': 0, 'opt': {'initial': start, 'current': start}}
+    assert record['run']['checkpoint'] == (str(run.checkpoint.resolve()) if resume else None)
     row = rows(run.manifest_dir / 'loss.jsonl')[-1]
     assert (row['completed'], row['opt_step'], row['interval']) == (1, 3 if resume else 1, 1)
     if resume: assert run.checkpoint.read_bytes() == saved
@@ -167,7 +187,7 @@ def test_empty_and_one_byte_documents(
     make_run: MakeRun, mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch
 ):
     empty = make_run(data = b'', updates = 1)
-    with pytest.raises(TMTError, match = 'Failed to locate valid training targets'): empty.run()
+    with helpers.fails(texts.RUN_NO_TARGETS()): empty.run()
     assert manifest(empty)['run']['status'] == 'failed'
     assert manifest(empty)['progress']['completed'] == 0
     assert not empty.checkpoint.exists()
@@ -211,11 +231,11 @@ def test_sampling_and_evaluation_schedule_preserve_training(make_run: MakeRun, m
 
 def test_failed_run_records_plain_error(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     run = make_run()
-    monkeypatch.setattr(run.model, 'train_step', lambda *args, **kwargs: validation.positive(-1, 'Loss'))
+    monkeypatch.setattr(run.model, 'train_step', lambda *args, **kwargs: validation.Number(-1, 'Loss').positive())
 
     with pytest.raises(TMTError): run.run()
     assert manifest(run)['run']['error'] == {
-        'type': 'TMTError', 'msg': 'Expected positive number > 0 for Loss, instead of nonpositive number -1'
+        'type': 'TMTError', 'msg': texts.strip_markup(texts.VAL_NUMBER_POSITIVE('Loss', -1, True))
     }
 
 @pytest.mark.parametrize(('seed', 'updates', 'intervals', 'sampling'), [
@@ -238,24 +258,90 @@ def test_training_validation_before_file_work(
                             seed, updates, configs.Intervals(*intervals), configs.Sampling(*sampling))
     assert not list(mock_workspace.iterdir())
 
+@pytest.mark.parametrize(('time_limit', 'message'), [
+    (0, texts.VAL_NUMBER_POSITIVE('Time limit', 0, True)),
+    (math.nan, texts.VAL_NUMBER_FINITE('Time limit', math.nan)),
+], ids = ['zero', 'nan'])
+def test_training_refuses_a_time_limit(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    time_limit: float, message: str
+):
+    monkeypatch.setattr(checkpoint, 'ByteFiles', forbid_call)
+    with helpers.fails(message):
+        runtime.TrainingRun(
+            mock_workspace.get(mock_workspace.checkpoint), 'missing', 'missing', None, None,
+            11, 1, configs.Intervals(1, 1, 1, 1), SAMPLING, time_limit = time_limit
+        )
+
 @pytest.mark.parametrize(('held', 'merges', 'max_bytes', 'message'), [
-    (b'WXYZ', None, 1, r"Expected positive number > 0 for Byte documents \(eval glob '.*held.bin', byte budget 1\)"),
-    (b'AB', [[65, 66]], 2, r"Eval glob '.*held.bin' has no next-token target within the byte budget 2 after tokenization"),
+    (b'WXYZ', None, 1, lambda glob: texts.VAL_NUMBER_POSITIVE(f'Byte documents (eval glob {glob!r}, byte budget 1)', 0, True)),
+    (b'AB', [[65, 66]], 2, lambda glob: texts.RUN_NO_EVAL_TARGETS(glob, 2)),
 ], ids = ['byte', 'bpe'])
 def test_eval_budget_without_target_before_folders(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    held: bytes, merges: list[list[int]] | None, max_bytes: int, message: str
+    held: bytes, merges: list[list[int]] | None, max_bytes: int, message: Callable[[str], str]
 ):
     mock_workspace.write('train.bin', b'ABABC')
     mock_workspace.write('held.bin', held)
     if merges is None: monkeypatch.setattr(runtime.model, 'Model', forbid_call)
     path = mock_workspace.get('runs/r/model.safetensors')
-    with pytest.raises(TMTError, match = message):
+    with helpers.fails(message(str(mock_workspace.get('held.bin')))):
         runtime.TrainingRun(
             path, str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')), helpers.MockConfig().config, merges, 11, 1,
             configs.Intervals(1, 1, 1, 1), configs.Sampling('A', 1, 2), max_bytes = max_bytes
         )
     assert not mock_workspace.exists('runs')
+
+def test_interrupt_does_not_hide_a_failure(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    events = []
+    training = make_run(updates = 3, callback = events.append)
+    original = training.model.train_step
+
+    def interrupt(*args, **kwargs):
+        signal.raise_signal(signal.SIGINT)
+        return original(*args, **kwargs)
+
+    def full(*_) -> None: raise OSError(28, 'No space left on device')
+
+    monkeypatch.setattr(training.model, 'train_step', interrupt)
+    monkeypatch.setattr(checkpoint, 'save', full)
+
+    # still an interrupt, so that a sweep stops
+    with pytest.raises(KeyboardInterrupt): training.run()
+
+    warnings = [event.warning for event in events if event.warning]
+    assert len(warnings) == 1 and 'No space left on device' in warnings[0]
+
+def test_interrupt_while_the_record_is_written_is_not_lost(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    training = make_run(updates = 1)
+    original = training.write_manifest
+
+    def interrupt():
+        if training.status == 'complete': signal.raise_signal(signal.SIGINT)
+        original()
+
+    monkeypatch.setattr(training, 'write_manifest', interrupt)
+    with pytest.raises(KeyboardInterrupt): training.run()
+
+    assert manifest(training)['run']['status'] == 'complete'
+
+@pytest.mark.parametrize(('name', 'kept'), [
+    ('SIGINT', False), ('SIGHUP', True),
+])
+def test_ignored_signals(name: str, kept: bool):
+    signum = getattr(signal, name)
+    previous = signal.signal(signum, signal.SIG_IGN)
+    handler = lambda *_: None
+
+    try:
+        installed = interrupts.install(handler)
+        # nohup ignores a closed terminal, and that stays
+        assert signal.getsignal(signum) is (signal.SIG_IGN if kept else handler)
+
+        interrupts.restore(installed)
+        assert signal.getsignal(signum) is signal.SIG_IGN
+
+    finally: signal.signal(signum, previous)
 
 @pytest.mark.parametrize('resume', [False, True], ids = ['fresh', 'resume'])
 @pytest.mark.parametrize('phase', ['update', 'sample', 'eval', 'save'])
@@ -275,10 +361,12 @@ def test_interrupt_saves_completed_update(
         expected.reset()
     expected.train_step((65, 66, False))
 
+    events = []
     intervals = configs.Intervals(5, 1 if phase == 'save' else 5, 1 if phase == 'eval' else 5, 1 if phase == 'sample' else 5)
     training = runtime.TrainingRun(
         saved, str(train), str(held), None if resume else helpers.MockConfig().config, None, 11, 3,
-        intervals, SAMPLING._replace(seed = 11, length = 1), resume = resume, max_bytes = 8
+        intervals, SAMPLING._replace(seed = 11, length = 1), resume = resume, max_bytes = 8,
+        callback = events.append
     )
     target, name = {
         'update': (training.model, 'train_step'), 'sample': (training, 'report_sample'),
@@ -298,6 +386,7 @@ def test_interrupt_saves_completed_update(
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     with pytest.raises(KeyboardInterrupt): training.run()
     assert interrupted
+    assert events[-1].phase == 'interrupted, saving'
     assert all(signal.getsignal(sig) is handler for sig, handler in handlers.items())
 
     manifest = json.loads(mock_workspace.read('manifest/model/manifest.json'))
@@ -386,3 +475,259 @@ def test_loss_report_values(
         assert row['elapsed'] == number * 2
         assert row['updates_per_sec'] == count / 2
         previous = end
+
+def test_train_progress(make_run: MakeRun):
+    def steps(events: list[progress.Progress]) -> list[tuple[str | None, int, int]]:
+        # each scored target repeats the phase
+        rows = [(event.phase, event.count.done, event.opt_step) for event in events if event.count]
+        return [row for index, row in enumerate(rows) if index == 0 or row != rows[index - 1]]
+
+    events = []
+    make_run(updates = 3, intervals = (2, 2, 2, 2), callback = events.append).run()
+
+    assert events[0] == progress.Progress('loading')
+    assert steps(events) == [
+        (None, 0, 0), (None, 1, 1),
+        ('evaluating', 2, 2), ('sampling', 2, 2), ('saving', 2, 2), (None, 2, 2),
+        (None, 3, 3), ('evaluating', 3, 3), ('saving', 3, 3)
+    ]
+
+    assert all(event.count.total == 3 for event in events if event.count)
+    assert [event.part.done for event in events if event.part] == [1, 2, 3] * 2
+    assert [event.loss is None for event in events if event.count][:2] == [True, False]
+
+    # a resumed run counts its own steps, apart from the optimizer's
+    events.clear()
+    make_run(updates = 1, resume = True, callback = events.append).run()
+    assert steps(events) == [(None, 0, 3), (None, 1, 4), ('evaluating', 1, 4), ('saving', 1, 4)]
+
+def test_non_finite_loss_warns_once(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    events = []
+    run = make_run(updates = 3, intervals = (1, 100, 100, 100), callback = events.append)
+    original = run.model.train_step
+
+    def diverge(inputs, metrics = None):
+        _, outputs = original(inputs, metrics)
+        return mx.array(math.nan), outputs
+
+    monkeypatch.setattr(run.model, 'train_step', diverge)
+    run.run()
+
+    warnings = [event.warning for event in events if event.warning]
+    assert warnings == ['Training loss became nan at opt step 1, the run continues']
+    assert manifest(run)['run']['status'] == 'complete'
+    assert [row['loss'] for row in rows(run.manifest_dir / 'loss.jsonl')] == [None] * 3
+
+def test_non_finite_eval_score_warns(make_run: MakeRun, stub_scores: helpers.StubScores):
+    stub_scores(itertools.repeat(math.nan))
+    events = []
+    make_run(updates = 2, intervals = (100, 100, 1, 100), callback = events.append).run()
+
+    assert [event.warning for event in events if event.warning] == ['Eval bpb became nan at opt step 1, the run continues']
+
+def test_library_runs_record_no_command_line(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(sys, 'argv', ['mine.py', '--api-token', 'abc'])
+    run = make_run()
+    run.run()
+
+    assert manifest(run)['environment']['command'] is None
+
+def test_keep_best_across_resume(make_run: MakeRun, stub_scores: helpers.StubScores):
+    stub_scores([5.0, 3.0, math.nan, 4.0, 3.5, 2.0])
+
+    def train(**options) -> runtime.TrainingRun:
+        run = make_run(intervals = (10, 100, 1, 100), keep_best = True, **options)
+        run.run()
+        return run
+
+    first = train(updates = 4)
+    assert (first.best['bpb'], first.best['opt_step']) == (3.0, 2)
+    assert checkpoint.load(first.best_path).model.optimizer.opt.state['step'].item() == 2
+    assert first.opt_step == 4
+
+    # a resume does not replace the kept model with a worse one
+    resumed = train(updates = 1, resume = True)
+    assert (resumed.best['bpb'], resumed.best['opt_step']) == (3.0, 2)
+    assert train(updates = 1, resume = True).best['opt_step'] == 6
+
+@pytest.fixture
+def keep_best(make_run: MakeRun, stub_scores: helpers.StubScores) -> Callable[..., runtime.TrainingRun]:
+    def train(score: float, **options: Any) -> runtime.TrainingRun:
+        stub_scores(itertools.repeat(score))
+        run = make_run(updates = 1, intervals = (10, 100, 100, 100), **{'keep_best': True, **options})
+        run.run()
+        return run
+
+    return train
+
+def test_keep_best_never_keeps_a_diverged_score(keep_best: Callable[..., runtime.TrainingRun]):
+    run = keep_best(math.nan)
+    assert run.best is None and not run.best_path.exists() and not (run.manifest_dir / 'best.json').exists()
+
+    assert keep_best(3.0, resume = True).best['bpb'] == 3.0
+
+def test_keep_best_follows_moved_eval_data(mock_workspace: helpers.MockWorkspace, keep_best: Callable[..., runtime.TrainingRun]):
+    keep_best(3.0)
+    mock_workspace.write('moved.bin', mock_workspace.read('held.bin', binary = True))
+
+    assert keep_best(4.0, resume = True, held = 'moved.bin').best['bpb'] == 3.0
+
+def test_keep_best_starts_over_on_other_eval_data(
+    mock_workspace: helpers.MockWorkspace, keep_best: Callable[..., runtime.TrainingRun]
+):
+    keep_best(3.0)
+    mock_workspace.write('held.bin', b'QRST')
+
+    events = []
+    resumed = keep_best(4.0, resume = True, callback = events.append)
+
+    assert resumed.best['bpb'] == 4.0
+    assert len([event.warning for event in events if event.warning]) == 1
+
+@pytest.mark.parametrize('case', ['other-file', 'fresh-start', 'restarted'])
+def test_keep_best_never_replaces_another_best(
+    keep_best: Callable[..., runtime.TrainingRun], monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    case: str
+):
+    first = keep_best(3.0)
+
+    match case:
+        case 'other-file': first.best_path.write_bytes(first.best_path.read_bytes() + b' ')
+        case 'fresh-start': first.checkpoint.unlink()
+        case 'restarted': keep_best(5.0, keep_best = False)  # a new model under the same name, without --keep-best
+
+    kept = first.best_path.read_bytes()
+    monkeypatch.setattr(runtime.model.Model, 'train_step', forbid_call)
+
+    with helpers.fails(texts.RUN_KEEP_BEST(first.best_path)): keep_best(2.0, resume = case != 'fresh-start')
+    assert first.best_path.read_bytes() == kept
+
+def test_time_limit_counts_training_steps_only(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    clock = itertools.count()
+    events = []
+    run = make_run(updates = 100, intervals = (2, 100, 2, 100), time_limit = 3, callback = events.append)
+
+    # each reading of the clock moves it on a second, so a step measures one second
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(perf_counter = lambda: next(clock)))
+    run.run()
+
+    assert (run.completed, run.opt_step, run.trained) == (3, 3, 3)
+    assert manifest(run)['run']['status'] == 'complete'
+    training = manifest(run)['training']
+    segment, = training.pop('lineage')
+    assert (segment['end'], segment['asked']) == (3, {'updates': 100, 'time_limit': 3})
+    assert training == {'seed': 11, 'init_seed': 11, 'updates': 100, 'resume': False, 'time_limit': 3}
+    assert events[-1].time_left == 0
+
+def stretches(run: runtime.TrainingRun) -> list[tuple[int, dict[str, Any] | None]]:
+    return [(segment['end'], segment.get('asked')) for segment in manifest(run)['training']['lineage']]
+
+def test_resume_killed_before_its_first_write_keeps_the_manifest(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    make_run().run()
+    run = make_run(resume = True)
+    prior = manifest(run)
+
+    # a SystemExit that nothing in run() catches stands in for a kill, which would skip the finally block too
+    def killed(*args, **kwargs): raise SystemExit
+    monkeypatch.setattr(run, 'write_manifest', killed)
+    with pytest.raises(SystemExit): run.run()
+
+    assert manifest(run) == prior
+
+def test_manifest_and_logs_keep_to_the_saved_step(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    run = make_run(updates = 6, intervals = (1, 3, 1, 2))
+    fail_after(run, 5, monkeypatch)
+
+    def steps(name: str) -> list[int]: return [row['opt_step'] for row in rows(run.manifest_dir / f'{name}.jsonl')]
+
+    assert manifest(run)['progress'] == {'completed': 3, 'opt': {'initial': 0, 'current': 3}}
+    assert [segment['end'] for segment in manifest(run)['training']['lineage']] == [3]
+    assert steps('eval') == [1, 2, 3, 4, 5]
+
+    # readers stop at the saved step
+    found, = report.collect([run.checkpoint])
+    saved = rows(run.manifest_dir / 'eval.jsonl')[:3]
+    assert (found.step, found.history['bpb']) == (3, [row['full']['bpb'] for row in saved])
+    assert found.eval.bpb == saved[-1]['full']['bpb'] and len(found.history['loss']) == 3
+    assert found.sample.opt_step == 2
+
+    # and a resume drops what came after it, so no step is logged twice
+    make_run(updates = 1, resume = True, intervals = (1, 100, 1, 100)).run()
+    assert (steps('loss'), steps('eval'), steps('samples')) == ([1, 2, 3, 4], [1, 2, 3, 4], [2])
+
+def test_resume_of_an_older_checkpoint_sets_the_logs_aside_before_trimming_them(make_run: MakeRun):
+    every = (1, 1, 1, 1)
+    run = make_run(updates = 2, intervals = every)
+    run.run()
+    older = run.checkpoint.read_bytes()
+    make_run(updates = 2, resume = True, intervals = every).run()
+
+    logs = {name: (run.manifest_dir / f'{name}.jsonl').read_bytes() for name in ('loss', 'eval', 'samples')}
+    assert not list(run.manifest_dir.glob('*_old_*.jsonl'))  # nothing was trimmed yet
+
+    run.checkpoint.write_bytes(older)
+    events = []
+    make_run(updates = 1, resume = True, intervals = every, callback = events.append).run()
+
+    assert {path.name.split('_old_')[0]: path.read_bytes() for path in run.manifest_dir.glob('*_old_*.jsonl')} == logs
+    warning, = [event.warning for event in events if event.warning]
+    assert '6 log row(s)' in warning and str(run.manifest_dir) in warning
+
+# the kept best holds its weights whether or not the run got as far as saving that step
+@pytest.mark.parametrize(('save', 'change'), [(100, None), (3, 'data'), (3, 'file')], ids = ['before-any-save', 'other-data', 'other-file'])
+def test_best_counts_a_kept_best_newer_than_the_last_save(
+    make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, stub_scores: helpers.StubScores,
+    save: int, change: str | None
+):
+    stub_scores([5.0, 4.0, 3.0, 2.0, 1.0])
+    run = make_run(updates = 6, intervals = (1, save, 1, 100), keep_best = True)
+    fail_after(run, 5, monkeypatch)
+
+    if change == 'data': files.write_json(run.manifest_dir / 'best.json', {**run.best, 'data': 'sha256:other'})
+    if change == 'file': run.best_path.write_bytes(run.best_path.read_bytes() + b' ')
+
+    found, = report.collect([run.checkpoint.parent])  # there is no checkpoint if nothing was saved
+    assert (found.best and found.best.bpb) == (1.0 if change is None else 3.0)
+
+def test_lineage_keeps_each_resume_apart(make_run: MakeRun):
+    make_run(updates = 2).run()
+    run = make_run(updates = 3, resume = True)
+    run.run()
+
+    # the resume started the data again, which one run of 5 steps would not have
+    assert stretches(run) == [(2, None), (5, None)]
+
+def test_lineage_of_a_kept_best_stops_at_its_step(
+    make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, stub_scores: helpers.StubScores
+):
+    stub_scores([5.0, 1.0, 5.0, 5.0, 5.0])
+
+    # a step measures one second, so a limit of 4 stops the run after 4 steps
+    monkeypatch.setattr(runtime, 'time', SimpleNamespace(perf_counter = itertools.count().__next__))
+    make_run(updates = 100, intervals = (100, 100, 1, 100), keep_best = True, time_limit = 4).run()
+
+    run = make_run(updates = 1, resume = True, file = 'model.best')
+    assert run.opt_step == 2
+    run.run()
+    assert stretches(run) == [(2, None), (3, None)]
+
+def test_lineage_says_what_a_run_was_asked_only_if_it_finished(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    run = make_run(updates = 100, intervals = (2, 2, 100, 100), time_limit = 100)
+    fail_after(run, 2, monkeypatch)
+
+    assert stretches(run) == [(2, None)]
+
+def test_lineage_that_cannot_reach_the_checkpoint_is_unknown(make_run: MakeRun):
+    first = make_run()
+    first.run()
+
+    record = manifest(first)
+    record['training']['lineage'] = []
+    (first.manifest_dir / 'manifest.json').write_text(json.dumps(record))
+
+    for _ in range(2):  # it stays unknown
+        run = make_run(resume = True)
+        run.run()
+        assert manifest(run)['training']['lineage'] is None
+
+    assert manifest(run)['training']['init_seed'] == 11

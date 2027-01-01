@@ -4,13 +4,14 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as opt
 
-from tmt.util import validation, configs, files
+from tmt.util import validation, configs, files, progress, environment
 from tmt.util.base import types, texts
 
 from tmt.runtime import checkpoint
 from tmt.model import model
 
 import math
+from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Sequence
 
 # CoLA
@@ -32,26 +33,29 @@ class CoLAHead(nn.Module):
         loss = nn.losses.cross_entropy(choice[None, :], mx.array([label])).mean()
         return loss, choice
 
+def cola_row(line: str, row: int) -> tuple[bytes, int]:
+    split = line.split('\t')
+
+    validation.require(len(split) == 4, lambda: texts.COLA_COLUMNS(row, len(split)))
+    _, raw_label, _, sentence = split
+
+    with validation.trycatch(ValueError, texts.COLA_LABEL(raw_label)):
+        label = int(raw_label)
+
+    validation.Value(label, 'CoLA row label').one_of((0, 1))
+    validation.String(sentence.strip(), 'CoLA row sentence').nonempty()
+
+    return files.encode_text(sentence, f'CoLA row {row} sentence'), label
+
 def cola_load(path: types.FilePath) -> CoLAData:
     data = []
 
     # reading in text mode turns \r\n and \r into \n, so splitting on \n keeps the file's own rows
     for row, line in enumerate(files.read_text(path).split('\n'), start = 1):
         if not line.strip(): continue
-        split = line.split('\t')
+        with validation.from_file(path): data.append(cola_row(line, row))
 
-        validation.bounded(len(split), 'eq', 4, 'CoLA row column count')
-        _, raw_label, _, sentence = split  # source, label, original label, sentence
-
-        with validation.trycatch(ValueError, f'CoLA row label \'{texts.escape(raw_label)}\' could not be converted to integer'):
-            label = int(raw_label)
-
-        validation.iterable_elements((label, ), (0, 1), 'CoLA row label')
-        validation.iterable_nonempty(sentence.strip(), 'CoLA row sentence')
-
-        data.append((files.encode_text(sentence, f'CoLA row {row} sentence'), label))
-
-    validation.bounded(len(data), 'ge', 2, 'CoLA data 4-column row count')
+    validation.Number(len(data), 'CoLA data 4-column row count').at_least(2)
     return data
 
 def cola_mcc(tp: int, tn: int, fp: int, fn: int) -> float:
@@ -65,18 +69,19 @@ def cola_rollout(model: model.Model, sentence: bytes) -> mx.array:
     for token in model.tokenizer.encode(sentence): (x, _, _), _ = model.step(mx.array(token), frozen = True)
 
     features = model.blocks[-1].features(x)
-    validation.instance(features, mx.array, 'CoLA features')
-
-    validation.equality(tuple(features.shape), (model.config.core.dim, ), 'CoLA features shape')
+    validation.Array(features, 'CoLA features').shape((model.config.core.dim, ))
 
     model.evaluate()
     mx.eval(features)
     return features
 
-def cola_score(model: model.Model, data: CoLAData, head: CoLAHead, train: bool) -> dict[str, Any]:
+def cola_score(
+    model: model.Model, data: CoLAData, head: CoLAHead, train: bool,
+    callback: progress.Callback = progress.ignore
+) -> dict[str, Any]:
     tp = tn = fp = fn = 0
 
-    for sentence, label in data:
+    for index, (sentence, label) in enumerate(data, 1):
         if len(sentence) == 0: continue
         state = cola_rollout(model, sentence)
 
@@ -96,6 +101,8 @@ def cola_score(model: model.Model, data: CoLAData, head: CoLAHead, train: bool) 
             case (0, 0): tn += 1
             case (1, 0): fp += 1
             case (0, 1): fn += 1
+
+        callback(progress.Progress(count = progress.Count('sentence', index, len(data))))
 
     return {'tp': tp, 'tn': tn, 'fp': fp, 'fn': fn, 'mcc': cola_mcc(tp, tn, fp, fn)}
 
@@ -132,15 +139,19 @@ def bpb_targets(model: model.Model, documents: Iterable[bytes], encoded: list[Se
 
     return targets
 
-def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int, ...] = ()) -> dict[str, Any]:
-    validation.expectall([
-        lambda w = window: validation.positive(w, 'BPB eval window')
-        for window in windows
-    ])
+def require_targets(model: model.Model, documents: list[bytes], message: str) -> None:
+    '''The model's tokenizer has to leave these documents something to score.'''
+    validation.require(bpb_targets(model, documents, [model.tokenizer.encode(document) for document in documents]), message)
+
+def bpb_score(
+    model: model.Model, documents: Iterable[bytes], windows: tuple[int, ...] = (),
+    callback: progress.Callback = progress.ignore
+) -> dict[str, Any]:
+    validation.Iterable(windows, 'BPB eval window').each(validation.Number().positive())
 
     encoded = [model.tokenizer.encode(document) for document in documents]
     targets = bpb_targets(model, documents, encoded)
-    validation.iterable_nonempty(targets, 'BPB eval byte pair targets')
+    validation.Iterable(targets, 'BPB eval byte pair targets').nonempty()
 
     common_start = max(windows, default = None)
     common = [
@@ -161,6 +172,9 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
     def nll(logits: mx.array, target: mx.array) -> float:
         return float((mx.logsumexp(logits) - logits[target]).item())
 
+    def scored(done: int) -> None:
+        callback(progress.Progress(count = progress.Count('target', done, len(targets) * (1 + len(windows)))))
+
     def bpb(losses: list[float], common_only = False) -> float | None:
         if common_only:
             if not common_bytes: return None
@@ -177,13 +191,16 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
             logits = None
 
             for index, current in enumerate(tokens):
-                if index: full.append(nll(logits, current))
+                if index:
+                    full.append(nll(logits, current))
+                    scored(len(full))
+
                 logits = eval(current)
 
             model.evaluate()
 
         by_window = []
-        for window in windows:
+        for index, window in enumerate(windows, 1):
             losses = []
 
             for target in targets:
@@ -192,6 +209,7 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 
                 for current in model.tokenizer.encode(context): logits = eval(current)
                 losses.append(nll(logits, target.token))
+                scored(index * len(targets) + len(losses))
 
             by_window.append(losses)
         
@@ -231,15 +249,15 @@ def bpb_score(model: model.Model, documents: Iterable[bytes], windows: tuple[int
 
 def benchmark(
         model: model.Model, cola: types.FilePath,
-        seed: int, epochs: int = 1, split: float = 0.5
+        seed: int, epochs: int = 1, split: float = 0.5,
+        callback: progress.Callback = progress.ignore
     ):
-    validation.seed(seed)
-    validation.positive(split, 'Split', strict = False)
-    validation.bounded(split, 'le', 1, 'Split')
-    validation.positive(epochs, 'Epochs')
+    validation.Number(seed, 'Seed').valid_seed()
+    validation.Number(split, 'Split').nonnegative().at_most(1)
+    validation.Number(epochs, 'Epochs').positive()
 
     model.freeze()
-    bpb = bpb_score(model, BPB_SENTENCES, BPB_WINDOWS)
+    bpb = bpb_score(model, BPB_SENTENCES, BPB_WINDOWS, callback = progress.tag(callback, phase = 'bit-per-byte'))
 
     data = cola_load(cola)
 
@@ -252,9 +270,21 @@ def benchmark(
 
     cola_scores = []
     for epoch in range(epochs):
-        train_score = cola_score(model, train, head, train = True)
-        held_score = cola_score(model, held, head, train = False)
+        phase = f'CoLA epoch {epoch + 1} / {epochs}'
+        train_score = cola_score(model, train, head, train = True, callback = progress.tag(callback, phase = f'{phase}, training'))
+        held_score = cola_score(model, held, head, train = False, callback = progress.tag(callback, phase = f'{phase}, held-out'))
         
         cola_scores.append({'epoch': epoch + 1, 'train': train_score, 'held': held_score})
 
     return {'cola': cola_scores, 'bpb': bpb}
+
+# provenance
+
+def source(path: types.FilePath, loaded: model.Model, data: list[str], **settings: Any) -> dict[str, Any]:
+    '''What a benchmark result was measured on, and with.'''
+    return {
+        'checkpoint': str(Path(path).resolve()),
+        'opt_step': loaded.opt_step,
+        **settings,
+        'environment': environment.record(model.classes(loaded.config), data)
+    }

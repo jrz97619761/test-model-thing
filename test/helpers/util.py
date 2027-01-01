@@ -1,13 +1,25 @@
 from __future__ import annotations
 from typing import NamedTuple, Any, NoReturn, TYPE_CHECKING, Generator
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tmt.util.base import types
+import pytest
+
+from tmt.util.base import types, texts
+from tmt.util.base.errors import TMTError
 from tmt.util import configs
 
 if TYPE_CHECKING: from tmt.model.model import Model
+
+# errors
+
+@contextmanager
+def fails(message: str) -> Generator[pytest.ExceptionInfo[TMTError], None, None]:
+    '''Expects a TMTError that holds the given text, which a template in texts.py makes.'''
+    with pytest.raises(TMTError) as info: yield info
+    assert texts.strip_markup(message) in str(info.value)
 
 # cli result
 
@@ -40,9 +52,6 @@ class CLIResult(NamedTuple):
     @staticmethod
     def exists(received: str, expected: str) -> bool: return bool(received)
 
-    @staticmethod
-    def notexists(received: str, expected: str) -> bool: return not bool(received)
-
     def check(
         self, expected: CLIResult,
         stdout: Callable[[str, str], bool] | None = None,
@@ -70,6 +79,10 @@ class CLIResult(NamedTuple):
     def error(self, err: str, code: int = 1) -> bool:
         '''Shortcut for ```CLIResult.check(CLIResult(code, stderr = err)).```'''
         return self.check(CLIResult(code, stderr = err))
+
+    def fails(self, message: str) -> bool:
+        '''```CLIResult.error``` for a message that a template in texts.py makes.'''
+        return self.error(texts.strip_markup(message))
     
 type CLIFixture = Callable[..., CLIResult]
 
@@ -173,6 +186,7 @@ class MockConfig:
 
 type ForbidCall = Callable[..., NoReturn]
 type CreateModel = Callable[..., Model]
+type StubScores = Callable[[Iterable[float]], None]
 type SnapshotModel = Callable[[Model], dict[str, Any]]
 type AssertSnapshots = Callable[[dict[str, Any], dict[str, Any]], None]
 

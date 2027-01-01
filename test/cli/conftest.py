@@ -63,7 +63,7 @@ def plain_output(monkeypatch: pytest.MonkeyPatch) -> None:
     # subprocesses inherit the plain environment,
     # but rich-click and the shared console read it at import
 
-    for name in ('GITHUB_ACTIONS', 'FORCE_COLOR', 'PY_COLORS'):
+    for name in ('GITHUB_ACTIONS', 'FORCE_COLOR', 'PY_COLORS', 'TTY_COMPATIBLE'):
         monkeypatch.delenv(name, raising = False)
 
     monkeypatch.setattr(rich_click.rich_click, 'FORCE_TERMINAL', None)

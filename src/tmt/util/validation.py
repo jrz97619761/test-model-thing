@@ -1,12 +1,19 @@
 from __future__ import annotations
 
-from typing import Any, Generator, Literal, TYPE_CHECKING, cast
-from collections.abc import Mapping, Iterable, Callable
+from typing import Any, Generator, Self, TYPE_CHECKING
+from collections import abc
+from collections.abc import Callable
 
+import copy
+import dataclasses
+import functools
 import math
+import os
+import pathlib
+import typing
 
-from pathlib import Path
 from contextlib import contextmanager
+from types import UnionType
 
 from tmt.util.base import types, errors, texts
 
@@ -27,267 +34,247 @@ def trycatch(errs: type | tuple[type, ...], msg: str, trace: bool = False) -> Ge
     except errs as e:
         raise errors.TMTError.error(texts.VAL_TRYCATCH(e, msg)) from (e if trace else None)
     
-def expectall(fns: list[Callable[..., None]], msg: str = '', or_gate: bool = False, mute: bool = False, show_trace: bool = True) -> None:
-    '''When ```or_gate``` is false (default), expect all sub-conditions to be true (and gate). Otherwise expect any sub-condition to be true (or gate). Wrap all sub-validations with lambda.'''
+@contextmanager
+def from_file(path: types.FilePath) -> Generator[None, None, None]:
+    '''Turns a failed check on a file's contents into a short error that names the file.'''
+    try: yield
 
-    caught = []
-    trace = []
+    except errors.TMTError as e:
+        message = e.format_message()
+        if str(path) not in message: message = f'{message} (in {texts.escape(path)})'
+        raise errors.TMTError.error(message) from None
 
-    for fn in fns:
-        try: fn()
-        except errors.TMTError as e:
-            caught.append(e.format_message())
-            if e.__cause__ is not None: trace.append(e.__cause__)
+# checks
 
-    if or_gate: minerrs = len(fns)
-    else: minerrs = 1 # and gate
+type Check = Callable[[Any, str], None]  # takes a value and its name, and raises if the value is wrong
 
-    if len(caught) < minerrs: return
-    raise errors.TMTError.error(texts.VAL_EXPECTALL(caught, msg, or_gate, mute)) from ((ExceptionGroup('Nested traceback', trace) if len(trace) > 1 else trace[0]) if ((trace and not mute) and show_trace) else None)
+UNSET: Any = object()
 
-# basic comparisons
+def fits(value: Any, tp: Any) -> bool:
+    '''isinstance(), except that a bool is not taken for an int.'''
+    if not isinstance(value, tp): return False
+    if not isinstance(value, bool): return True
 
-def instance(obj: Any, tp: Any, name: str) -> None:
-    tp = types.convert(tp)
-    require(isinstance(obj, tp), lambda: texts.VAL_INSTANCE(name, types.convert(type(obj)), tp))
+    allowed = typing.get_args(tp) or (tp, )
+    return bool in allowed or int not in allowed
 
-def none(value: Any, name: str, invert: bool = False) -> None:
-    require((value is not None) if invert else (value is None), lambda: texts.VAL_NONE(name, value, invert))
+class Value:
+    '''A type check and the checks chained after it.
 
-def equality(a: Any, b: Any, name: str, invert: bool = False) -> None:
-    if a is None: return none(b, name, invert)
-    if b is None: return none(a, name, invert)
+    With a value, as in Number(5, 'dim').positive(), each check runs at once. Without one it is a template, for
+    Annotated fields of a Validated dataclass and for each().'''
 
-    require((a != b) if invert else (a == b), lambda: texts.VAL_EQUALITY(name, a, b, invert))
+    type: Any = object
 
-# numbers
+    def __init__(self, value: Any = UNSET, name: str | None = None) -> None:
+        self.value, self.name = value, name or type(self).__name__
+        self.checks: tuple[Check, ...] = ()
 
-def number(value: Any, name: str = 'Number', floats: bool = True) -> None:
-    tp = (int | float) if floats else (int)
+        if value is not UNSET: self.typed(value, self.name)
 
-    # checked in one go rather than through instance(), which converts the type hint on every call
-    require(isinstance(value, tp) and not isinstance(value, bool), lambda: texts.VAL_INSTANCE(name, type(value), tp))
+    def __call__(self, value: Any, name: str) -> None:
+        self.typed(value, name)
+        for check in self.checks: check(value, name)
 
-def finite(value: Any, name: str = 'Number') -> None:
-    number(value, name)
-    require(math.isfinite(value), lambda: texts.VAL_NUMBER_FINITE(name, value))
+    def typed(self, value: Any, name: str) -> None:
+        require(fits(value, self.type), lambda: texts.VAL_INSTANCE(name, type(value), self.type))
 
-def bounded(
-    value: Any, mode: Literal['ge', 'le', 'gt', 'lt', 'eq', 'ne'], comp: Any,
-    name: str = 'Number', err: Message | None = None
-) -> None:
-    number(value, name)
-    number(comp, 'Bound')
+    def then(self, check: Check) -> Self:
+        if self.value is not UNSET:
+            check(self.value, self.name)
+            return self
 
-    cond: bool
-    s: str
+        chained = copy.copy(self)  # so extending a shared template leaves it as it was
+        chained.checks += (check, )
+        return chained
 
-    match mode:
-        case 'ge': cond, s = value >= comp, f'>= {comp}'
-        case 'le': cond, s = value <= comp, f'<= {comp}'
-        case 'gt': cond, s = value > comp, f'> {comp}'
-        case 'lt': cond, s = value < comp, f'< {comp}'
-        case 'eq': cond, s = value == comp, f'== {comp}'
-        case 'ne': cond, s = value != comp, f'!= {comp}'
-        case _: cond, s = False, 'Invalid'
+    def expect(self, passes: Callable[[Any], Any], text: Callable[[str, Any], str]) -> Self:
+        return self.then(lambda value, name: require(passes(value), lambda: text(name, value)))
 
-    require(cond, err if err is not None else lambda: texts.VAL_NUMBER_BOUNDED(name, value, s))
+    def instance(self, tp: Any) -> Self:
+        tp = types.convert(tp)
+        return self.expect(lambda v: fits(v, tp), lambda n, v: texts.VAL_INSTANCE(n, type(v), tp))
 
-def positive(value: Any, name: str = 'Number', strict = True) -> None:
-    bounded(
-        value, 'gt' if strict else 'ge', 0,
-        name, lambda: texts.VAL_NUMBER_POSITIVE(name, value, strict)
-    )
+    def equals(self, other: Any) -> Self:
+        return self.expect(lambda v: v == other, lambda n, v: texts.VAL_EQUALITY(n, v, other, False))
 
-def seed(value: Any, name: str = 'Seed') -> None:
-    number(value, name, floats = False)
-    bounded(value, 'ge', 0, name, lambda: texts.VAL_NUMBER_SEED(name, value))
-    bounded(value, 'lt', 2 ** 64, name, lambda: texts.VAL_NUMBER_SEED(name, value))
+    def not_equals(self, other: Any) -> Self:
+        return self.expect(lambda v: v != other, lambda n, v: texts.VAL_EQUALITY(n, v, other, True))
 
-# lists and dicts
+    def one_of(self, options: abc.Collection) -> Self:
+        return self.expect(lambda v: v in options, lambda n, v: texts.VAL_ITER_ELEMENT(n, v, options, False))
 
-def mapping(value: Any, name: str = 'Mapping') -> None:
-    instance(value, Mapping, name)
+    def not_in(self, options: abc.Collection) -> Self:
+        return self.expect(lambda v: v not in options, lambda n, v: texts.VAL_ITER_ELEMENT(n, v, options, True))
 
-def iterable(value: Any, name: str = 'Iterable') -> None:
-    instance(value, Iterable, name)
+class Number(Value):
+    type = int | float
 
-def iterable_nonempty(value: Any, name: str = 'Iterable', invert: bool = False) -> None:
-    iterable(value)
-    require((not value) if invert else value, lambda: texts.VAL_ITER_NONEMPTY(name, invert))
+    def integer(self) -> Self: return self.instance(int)
+    def finite(self) -> Self: return self.expect(math.isfinite, texts.VAL_NUMBER_FINITE)
 
-def iterable_length(actual: Any, expected: Any, name: str = 'Iterable') -> None:
-    iterable(actual)
-    iterable(expected)
+    def positive(self) -> Self: return self.expect(lambda v: v > 0, lambda n, v: texts.VAL_NUMBER_POSITIVE(n, v, True))
+    def nonnegative(self) -> Self: return self.expect(lambda v: v >= 0, lambda n, v: texts.VAL_NUMBER_POSITIVE(n, v, False))
 
-    require(len(actual) == len(expected), lambda: texts.VAL_ITER_LENGTH(name, len(actual), len(expected)))
+    def greater_than(self, bound: int | float) -> Self:
+        return self.expect(lambda v: v > bound, lambda n, v: texts.VAL_NUMBER_BOUNDED(n, v, f'> {bound}'))
 
-def iterable_elements(elements: Any, iter: Any, name: str = 'Element', exclude: bool = False) -> None:
-    iterable(elements)
-    expectall([
-        lambda e = element: require(
-            (e not in iter) if exclude else (e in iter),
-            lambda: texts.VAL_ITER_ELEMENT(name, e, elements if exclude else iter, exclude)
-        ) for element in elements
-    ])
+    def at_least(self, bound: int | float) -> Self:
+        return self.expect(lambda v: v >= bound, lambda n, v: texts.VAL_NUMBER_BOUNDED(n, v, f'>= {bound}'))
 
-def set_comparison(
-    a: Any, mode: Literal['eq', 'ne', 'sub', 'psub', 'sup', 'psup', 'dj'], b: Any,
-    name: str = 'Set', err: Message | None = None
-) -> None:
-    instance(a, set, name)
-    instance(b, set, name)
+    def less_than(self, bound: int | float) -> Self:
+        return self.expect(lambda v: v < bound, lambda n, v: texts.VAL_NUMBER_BOUNDED(n, v, f'< {bound}'))
 
-    _a: set = a
-    _b: set = b
+    def at_most(self, bound: int | float) -> Self:
+        return self.expect(lambda v: v <= bound, lambda n, v: texts.VAL_NUMBER_BOUNDED(n, v, f'<= {bound}'))
 
-    cond: bool
-    s: str
+    def valid_seed(self) -> Self: return self.integer().expect(lambda v: 0 <= v < 2 ** 64, texts.VAL_NUMBER_SEED)
 
-    match mode:
-        case 'eq': cond, s = a == b, f'a == b'
-        case 'ne': cond, s = a != b, f'a != b'
-        case 'sub': cond, s = a <= b, f'a <= b'
-        case 'psub': cond, s = a < b, f'a < b'
-        case 'sup': cond, s = a >= b, f'a >= b'
-        case 'psup': cond, s = a > b, f'a > b'
-        case 'dj': cond, s = _a.isdisjoint(_b), f'a disjoint to b'
-        case _: cond, s = False, 'Invalid'
+class Sized(Value):
+    def nonempty(self) -> Self: return self.expect(len, lambda n, _: texts.VAL_ITER_NONEMPTY(n))
 
-    require(cond, err if err is not None else lambda: texts.VAL_SET_COMPARISON(name, a, b, s))
+    def length(self, size: int) -> Self:
+        return self.expect(lambda v: len(v) == size, lambda n, v: texts.VAL_ITER_LENGTH(n, len(v), size))
 
-def key_exists(key: Any, map: Any, name: str = 'Key') -> None:
-    mapping(map)
-    instance(key, str, name)
+# leaves room under the usual 255-byte limit for what tmt adds to a name, such as .best.safetensors
+FILENAME_BYTES = 200
 
-    require(key in map, lambda: texts.VAL_DICT_KEY(name, key, map))
+class String(Sized):
+    type = str
 
-def key_difference(actual: Any, expected: Any, name: str, missing = True, extra = True, banned: Any = []) -> None:
-    mapping(actual)
-    iterable(expected)
-    iterable(banned)
+    def public(self) -> Self:
+        return self.expect(lambda v: not v.startswith('_'), lambda n, v: texts.VAL_STR_PUBLICVAR(v, n))
 
-    if missing:
-        absent = texts.ordered(set(expected) - set(actual))
-        require(not absent, lambda: texts.VAL_DICT_DIFF_MISSING(name, absent, expected))
+    def valid_filename(self) -> Self:
+        import unicodedata
 
-    if banned:
-        found = set(actual) & set(banned)
-        require(not found, lambda: texts.VAL_DICT_DIFF_BANNED(name, found, expected))
+        def rule(passes: Callable[[str], Any], why: str) -> Check:
+            return lambda value, name: require(passes(value), lambda: texts.VAL_STR_FILENAME(value, why))
 
-    if extra:
-        unknown = texts.ordered(set(actual) - set(expected))
-        require(not unknown, lambda: texts.VAL_DICT_DIFF_EXTRA(name, unknown, expected))
+        return (
+            self.then(rule(len, 'it is empty'))
+            .then(rule(lambda v: v not in ('.', '..'), 'it stands for a folder'))
+            .then(rule(lambda v: not set(v) & set('/\\\0'), 'it holds a slash or a null character'))
+            # control characters and line breaks, which would split the rows of a listing
+            .then(rule(lambda v: not any(unicodedata.category(c) in ('Cc', 'Zl', 'Zp') for c in v), 'it holds control characters'))
+            .then(rule(lambda v: len(v.encode(errors = 'surrogateescape')) <= FILENAME_BYTES, f'it is over {FILENAME_BYTES} bytes'))
+        )
 
-def key_optional(actual: Any, required: Any, optional: Any, name: str, banned: Any = []) -> None:
-    key_difference(actual, required, name, extra = False, banned = banned)
-    key_difference(actual, [*required, *optional], name, missing = False)
+class Iterable(Sized):
+    type = abc.Iterable
 
-# mlx arrays
+    def unique(self) -> Self:
+        return self.expect(lambda v: len(set(v)) == len(v), lambda n, v: texts.VAL_ITER_LENGTH(n, len(v), len(set(v))))
 
-def array(arr: Any, name: str = 'Array') -> None:
-    import mlx.core as mx
-    instance(arr, mx.array, name)
+    def each(self, check: Check) -> Self:
+        def every(value: Any, name: str) -> None:
+            for index, item in enumerate(value): check(item, f'{name}[{index}]')
 
-def array_shape(arr: Any, shape: types.ArrayShape, dtype: mx.Dtype, name: str = 'Array') -> None:
-    array(arr)
-    a: mx.array = arr
+        return self.then(every)
 
-    # blocks check their fields on every step, so the itemised checks below only run to explain a mismatch
-    if a.dtype == dtype and len(a.shape) == len(shape) and all(e is None or s == e for s, e in zip(a.shape, shape)): return
+class Mapping(Sized):
+    type = dict
 
-    expectall([
-        lambda: iterable_length(a.shape, shape, name),
-        lambda: equality(a.dtype, dtype, f'{name} Dtype'),
-        lambda: expectall([
-            lambda: expectall([
-                lambda e = expected: none(e, f'{name} shape parameter'),
-                lambda a = actual, e = expected: equality(a, e, f'{name} shape parameter')
-            ], or_gate = True) for actual, expected in zip(a.shape, shape)
-        ])
-    ], msg = texts.VAL_ARR_SHAPE(name, a.shape, shape, a.dtype, dtype))
+    def has(self, key: Any) -> Self: return self.expect(lambda v: key in v, lambda n, v: texts.VAL_DICT_KEY(n, key, v))
 
-def array_match(arr: Any, expected: Any, name: str) -> None:
-    array(expected)
-    e: mx.array = expected
-    
-    array_shape(arr, e.shape, e.dtype, name)
+    def keys(
+        self, required: abc.Collection, optional: abc.Collection = (), banned: abc.Collection = (), extra: bool = False
+    ) -> Self:
+        known = [*required, *optional]
 
-def arrays_match(actual: Any, expected: Any, name: str) -> None:
-    mapping(actual)
-    mapping(expected)
+        checked = (
+            self.expect(lambda v: v.keys() >= set(required), lambda n, v: texts.VAL_DICT_DIFF_MISSING(n, set(required) - set(v), required))
+            .expect(lambda v: v.keys().isdisjoint(banned), lambda n, v: texts.VAL_DICT_DIFF_BANNED(n, set(v) & set(banned), required))
+        )
+        if extra: return checked
 
-    key_difference(actual, expected, name)
-    expectall([
-        lambda k = key: array_match(actual[k], expected[k], f'{name} (\'{k}\')')
-        for key in expected
-    ])
+        return checked.expect(lambda v: v.keys() <= set(known), lambda n, v: texts.VAL_DICT_DIFF_EXTRA(n, set(v) - set(known), known))
 
-# strings
+class Array(Value):
+    @property
+    def type(self) -> Any:
+        import mlx.core as mx
+        return mx.array
 
-def string(value: Any, name: str = 'String') -> None:
-    instance(value, str, name)
+    def shape(self, shape: types.ArrayShape) -> Self:
+        '''An axis that is None can have any size.'''
 
-def string_filename(filename: Any, name: str = 'Filename') -> None:
-    string(filename, name)
-    expectall([
-        lambda: iterable_nonempty(filename, name),
-        lambda: iterable_elements((filename, ), ('.', '..'), name, exclude = True),
-        lambda: iterable_elements(('/', '\\', '\0'), filename, f'{name} Character', exclude = True)
-    ], msg = texts.VAL_STR_FILENAME(filename))
+        return self.expect(
+            lambda v: len(v.shape) == len(shape) and all(size is None or size == actual for actual, size in zip(v.shape, shape)),
+            lambda n, v: texts.VAL_ARR_SHAPE(n, v.shape, shape)
+        )
 
-def string_publicvar(value: Any, name: str = 'Name') -> None:
-    string(value, name)
-    val: str = value
+    def dtype(self, dtype: mx.Dtype) -> Self:
+        return self.expect(lambda v: v.dtype == dtype, lambda n, v: texts.VAL_ARR_DTYPE(n, v.dtype, dtype))
 
-    require(not val.startswith('_'), lambda: texts.VAL_STR_PUBLICVAR(value, name))
+    def like(self, other: mx.array) -> Self: return self.shape(other.shape).dtype(other.dtype)
 
-# paths
+class Path(Value):
+    type = types.convert(types.FilePath)
 
-def path(value: Any, name: str = 'Path') -> None:
-    instance(value, types.FilePath, name)
+    def holds(self, passes: Callable[[pathlib.Path], Any], text: Callable[[types.FilePath], str]) -> Self:
+        return self.expect(lambda v: passes(pathlib.Path(v)), lambda _, v: text(v))
 
-def path_notexists(p: Any) -> None:
-    path(p)
-    require(not Path(p).exists(), lambda: texts.VAL_PATH_NOTEXISTS(p))
+    def exists(self) -> Self: return self.holds(pathlib.Path.exists, texts.VAL_PATH_EXISTS)
+    def missing(self) -> Self: return self.holds(lambda p: not p.exists(), texts.VAL_PATH_NOTEXISTS)
 
-def path_exists(p: Any) -> None:
-    path(p)
-    require(Path(p).exists(), lambda: texts.VAL_PATH_EXISTS(p))
+    def file(self) -> Self: return self.exists().holds(pathlib.Path.is_file, texts.VAL_PATH_NOTFILE)
+    def parent(self) -> Self: return self.holds(lambda p: p.parent.is_dir(), texts.VAL_PATH_PARENT)
 
-def path_file(p: Any) -> None:
-    path_exists(p)
-    require(Path(p).is_file(), lambda: texts.VAL_PATH_NOTFILE(p))
+    def writable(self) -> Self:
+        '''The folder a file would be written in exists and can be written to.'''
+        def folder(path: types.FilePath) -> pathlib.Path: return pathlib.Path(path).resolve().parent  # a symlinked output is written where it points
 
-def path_dir(p: Any) -> None:
-    path_exists(p)
-    require(Path(p).is_dir(), lambda: texts.VAL_PATH_NOTDIR(p))
+        return self.parent().holds(lambda p: os.access(folder(p), os.W_OK), lambda p: texts.VAL_PATH_UNWRITABLE(folder(p)))
 
-def path_nonempty(p: Any) -> None:
-    path_dir(p)
-    require(any(Path(p).iterdir()), lambda: texts.VAL_PATH_NONEMPTY(p))
+    def differs_from(self, source: types.FilePath) -> Self:
+        return self.holds(lambda p: not (p.exists() and p.samefile(source)), texts.VAL_PATH_OUTPUT)
 
-def path_empty(p: Any) -> None:
-    path_dir(p)
-    require(not any(Path(p).iterdir()), lambda: texts.VAL_PATH_EMPTY(p))
+    def not_checkpoint(self, belongs: str) -> Self:
+        return self.holds(lambda p: p.suffix != '.safetensors', lambda p: texts.VAL_PATH_CHECKPOINT(p, belongs))
 
-def path_parent(p: Any) -> None:
-    path(p)
-    require(Path(p).parent.is_dir(), lambda: texts.VAL_PATH_PARENT(p))
+# dataclasses
 
-def path_output(out: Any, src: Any) -> None:
-    path_parent(out)
-    path(src)
-    
-    output = Path(out)
-    require(not (output.exists() and output.samefile(src)), lambda: texts.VAL_PATH_OUTPUT(str(out)))
+@functools.cache
+def declared(cls: type) -> list[tuple[str, Any, list[Value]]]:
+    '''Each field of a dataclass with its type hint and the checks in its Annotated.'''
+    hints = typing.get_type_hints(cls, include_extras = True)
+
+    def checks(hint: Any) -> list[Value]:
+        # Annotated[int, ...] | None holds its checks one level down
+        parts = typing.get_args(hint) if typing.get_origin(hint) in (typing.Union, UnionType) else (hint, )
+        return [check for part in parts for check in getattr(part, '__metadata__', ()) if isinstance(check, Value)]
+
+    return [(field.name, hints[field.name], checks(hints[field.name])) for field in dataclasses.fields(cls)]
+
+class Validated:
+    '''Base for a dataclass that checks its fields whenever one is built. `label` is what errors call it.'''
+
+    def __init_subclass__(cls, label: str | None = None) -> None:
+        super().__init_subclass__()
+        cls._label = label or cls.__name__
+
+    def __post_init__(self) -> None:
+        for field, tp, checks in declared(type(self)):
+            value, name = getattr(self, field), f'{self._label}.{field}'
+            Value(value, name).instance(tp)
+
+            if value is None: continue  # the hint allows it, so the field is optional
+            for check in checks: check(value, name)
+
+        self.check()
+
+    def check(self) -> None:
+        '''For rules between fields. Runs once each field is valid by itself.'''
+
+# globs
 
 def globs(**patterns: str) -> None:
     import glob
-    import os.path
 
     for role, pattern in patterns.items():
         matched = [path for path in glob.iglob(pattern, recursive = True) if os.path.isfile(path)]
 
-        require(matched, lambda: texts.VAL_GLOB_NONE(role, pattern))
-        require(any(os.path.getsize(path) for path in matched), lambda: texts.VAL_GLOB_EMPTY(role, pattern))
+        hint = 'Add text files that match it, or give another glob (--help lists the option)'
+        require(matched, lambda: texts.VAL_GLOB_NONE(role, pattern), hint)
+        require(any(os.path.getsize(path) for path in matched), lambda: texts.VAL_GLOB_EMPTY(role, pattern), hint)

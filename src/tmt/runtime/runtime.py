@@ -2,21 +2,24 @@ from __future__ import annotations
 
 from tmt.model import model, tokenizers
 
-from tmt.runtime import benchmark, checkpoint
+from tmt.runtime import benchmark, check, checkpoint, records
+from tmt.runtime.lineage import Inherited, Lineage, extend_lineage, inherited
 
-from tmt.util import validation, files, configs
-from tmt.util.base import types, texts
+# not used here, but part of what this module offers
+from tmt.runtime.lineage import lineage_to
+from tmt.runtime.records import manifest_settings, recorded_reporting, recorded_settings
+
+from tmt.util import validation, files, configs, progress, environment, interrupts
+from tmt.util.base import types, texts, errors
 
 import mlx.core as mx
 
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import itertools
 import math
 import time
-import threading
-import signal
+import sys
 
 # util
 
@@ -25,19 +28,24 @@ class Stamp(NamedTuple):
     iso: str
     file: str
 
-def sample(model: model.Model, prompt: str, steps: int, seed: int):
-    validation.seed(seed, 'sampling seed')
+def sample(model: model.Model, prompt: str, steps: int, seed: int, callback: progress.Callback = progress.ignore):
+    validation.Number(seed, 'sampling seed').valid_seed()
     snapshot = model.snapshot()
 
     try:
         model.reset()
+        generated = bytearray()
+
+        def report() -> None: callback(progress.Progress(count = progress.Count('byte', len(generated), steps)))
+
         for token in model.tokenizer.encode(files.encode_text(prompt, 'Sample prompt')):
+            report()
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
         key = mx.random.key(seed)
-        generated = bytearray()
 
         while len(generated) < steps:
+            report()
             key, sample_key = mx.random.split(key)
 
             token = int(model.sample(logits, key = sample_key).item())
@@ -53,13 +61,16 @@ def sample(model: model.Model, prompt: str, steps: int, seed: int):
         model.restore(snapshot)
         model.evaluate()
 
-def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float = -1.0):
-    validation.seed(seed)
-    validation.finite(temp, 'Temperature')
+def generate(
+    model: model.Model, prompt: str, steps: int, seed: int, temp: float = -1.0,
+    callback: progress.Callback = progress.ignore
+):
+    validation.Number(seed, 'Seed').valid_seed()
+    validation.Number(temp, 'Temperature').finite()
 
-    validation.iterable_nonempty(prompt, 'Prompt')
+    validation.String(prompt, 'Prompt').nonempty()
     data = files.encode_text(prompt, 'Prompt')
-    validation.positive(steps, 'Generation length', strict = False)
+    validation.Number(steps, 'Generation length').nonnegative()
 
     model.reset()
     if temp >= 0.0: model.config = model.config.replace('hparams', temp = temp)
@@ -68,47 +79,69 @@ def generate(model: model.Model, prompt: str, steps: int, seed: int, temp: float
     with checkpoint.preserve_seed():
         mx.random.seed(seed)
 
+        callback(progress.Progress('reading prompt'))
         for token in model.tokenizer.encode(data):
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
-        for _ in range(steps):
+        while len(generated) < steps:
             token = int(model.sample(logits).item())
             if token == 256: break
 
             generated.extend(model.tokenizer.decode(token)[:steps - len(generated)])
+            callback(progress.Progress(count = progress.Count('byte', len(generated), steps)))
             _, (logits, _) = model.step(mx.array(token), frozen = True)
 
     return bytes(generated)
 
 # training run
 
+class Abandoned(Exception):
+    '''Raised inside an eval or sample by an interrupt, which drops it so that the run can save and stop.'''
+
+def drop_unsaved(log: Path, opt_step: int, stamp: str) -> int:
+    '''Removes the rows past opt_step, which the checkpoint does not hold, and says how many. The log is
+    copied aside first, since the checkpoint may be an older copy put back by hand.'''
+    rows = files.read_jsonl(log)
+    kept = [row for row in rows if not (isinstance(step := row.get('opt_step'), int) and step > opt_step)]
+
+    if dropped := len(rows) - len(kept):
+        files.write_bytes(log.with_name(f'{log.stem}_old_{stamp}.jsonl'), log.read_bytes())
+        files.write_jsonl(log, kept)
+
+    return dropped
+
+def training_options(keep_best: bool, time_limit: float | None) -> dict[str, Any]:
+    '''The optional settings a manifest records, only when they are on.'''
+    options = {'keep_best': keep_best, 'time_limit': time_limit}
+    return {name: value for name, value in options.items() if value}
+
 def run_manifest(
     config: configs.Config,
     train_files: checkpoint.ByteFiles, eval_files: checkpoint.ByteFiles,
 
-    seed: int, updates: int, resume: bool,
+    seed: int, init_seed: int | None, lineage: Lineage | None, updates: int, resume: bool,
     intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
     
     completed: int, initial_opt_step: int, opt_step: int,
-    start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str
+    start: str, checkpoint_path: str, status: str, error_type: str, error_msg: str, param_count: int,
+    tokenizer: str | None, made_with: dict[str, Any], options: dict[str, Any] = {}
 ) -> dict[str, Any]:
     return {
         'model': checkpoint.validate_config(config).dump(),
+        'param_count': param_count,
+        'tokenizer': tokenizer,  # a hash of the merges, or None for bytes
+        'environment': made_with,
         'data': {
-            'train': {
-                'glob': train_files.pattern,
-                'files': train_files.filenames()
-            },
-            'eval': {
-                'glob': eval_files.pattern,
-                'files': eval_files.filenames(),
-                'max_bytes': max_bytes
-            }
+            'train': checkpoint.data_record(train_files),
+            'eval': checkpoint.data_record(eval_files, max_bytes)
         },
         'training': {
             'seed': seed,
+            'init_seed': init_seed,  # the seed the model was built with, which a resume carries forward
+            'lineage': lineage,
             'updates': updates,
             'resume': resume,
+            **options
         },
         'intervals': intervals._asdict(),
         'sampling': sampling._asdict(),
@@ -123,10 +156,7 @@ def run_manifest(
             'start': start,
             'checkpoint': checkpoint_path,
             'status': status,
-            'error': {
-                'type': error_type,
-                'msg': error_msg
-            } if error_type else None
+            'error': records.error_record(error_type, error_msg)
         }
     }
 
@@ -136,9 +166,11 @@ class TrainingRun:
             path: types.FilePath, data: types.FilePath, eval_data: types.FilePath,
             config: configs.Config | None, merges: tokenizers.Merges | None, seed: int, updates: int,
             intervals: configs.Intervals, sampling: configs.Sampling,
-            resume: bool = False, max_bytes: int = -1
+            resume: bool = False, max_bytes: int = -1, callback: progress.Callback = progress.ignore,
+            keep_best: bool = False, time_limit: float | None = None
         ):
-        TrainingRun.validate(seed, updates, intervals, sampling)
+        TrainingRun.validate(seed, updates, intervals, sampling, time_limit)
+        callback(progress.Progress('loading'))
 
         # options
 
@@ -151,6 +183,7 @@ class TrainingRun:
 
         self.resume = resume
         self.max_bytes = max_bytes
+        self.callback = callback
 
         # file handling
 
@@ -159,28 +192,41 @@ class TrainingRun:
 
         if resume: self.model, self.config = checkpoint.load(self.path)
         else:
-            validation.none(config, 'New model config', invert = True)
             checkpoint.validate_config(config)
 
-            with checkpoint.preserve_seed():
-                checkpoint.seed(self.seed)
-                self.model = model.Model(config, merges)
-                self.config = self.model.config  # with core.vocab filled in from the tokenizer
+            self.model = check.build(config, merges, self.seed)
+            self.config = self.model.config  # with core.vocab filled in from the tokenizer
 
         # BPE can merge a short eval budget into single tokens, which leaves eval nothing to score;
         # check before training so the first eval cannot fail after steps that were never saved
-        documents = list(self.eval_files.get(self.max_bytes))
-        validation.require(
-            benchmark.bpb_targets(self.model, documents, [self.model.tokenizer.encode(document) for document in documents]),
-            f'Eval glob {texts.escape(repr(self.eval_files.pattern))} has no next-token target within the byte budget {self.max_bytes} after tokenization'
+        benchmark.require_targets(
+            self.model, list(self.eval_files.get(self.max_bytes)),
+            texts.RUN_NO_EVAL_TARGETS(self.eval_files.pattern, self.max_bytes)
         )
+
+        self.tokenizer = tokenizers.merges_hash(self.model.tokenizer.mergelist())
+        self.environment = environment.record(model.classes(self.config), [*self.files.filenames(), *self.eval_files.filenames()])
+        self.eval_identity = environment.data_identity(self.eval_files.filenames(), self.environment['data'], self.max_bytes)
+        # sorted, since the seed shuffles the files
+        self.train_identity = environment.data_identity(sorted(self.files.filenames()), self.environment['data'])
+
+        # the kept best, checked before anything is written
+
+        self.checkpoint = Path(path)
+        self.manifest_dir = records.manifest_dir(self.checkpoint)
+        self.inherited = inherited(self.checkpoint, self.opt_step) if resume else Inherited(seed, [])
+
+        self.keep_best = keep_best
+        self.best_path = records.best_path(self.checkpoint)
+        self.best = self.recorded_best() if keep_best else None
+
+        self.owner = records.kept_by(self.checkpoint) if resume else None
+        if self.owner is not None and (records.manifest_dir(self.owner) / 'best.json').is_file():
+            callback(progress.Progress(warning = f'Resuming overwrites {path}, the best checkpoint kept by {self.owner}'))
 
         # directories
 
-        self.checkpoint = Path(path)
         self.checkpoint.parent.mkdir(parents = True, exist_ok = True)
-
-        self.manifest_dir = self.checkpoint.parent / 'manifest' / self.checkpoint.name.removesuffix('.safetensors')
         self.manifest_dir.mkdir(parents = True, exist_ok = True)
 
         self.sample_dir = self.manifest_dir / 'samples' / files.stamp('file')
@@ -194,6 +240,11 @@ class TrainingRun:
         self.nll_sum = 0.0
         self.nll_bytes = 0
         self.loss_components = {}
+        self.eval_bpb: float | None = None  # the latest score
+
+        self.time_limit = time_limit
+        self.trained = 0.0  # seconds spent on training steps alone, measured only under a time limit
+        self.saved_step: int | None = None
 
         self.stamp = Stamp(files.stamp('iso'), files.stamp('file'))
         self.start = self.last_report = time.perf_counter()
@@ -202,23 +253,51 @@ class TrainingRun:
         self.error_type = self.error_msg = ''
 
         self.interrupted = False
+        self.warned = False
 
     @property
-    def opt_step(self) -> int: return int(self.model.optimizer.opt.state['step'].item())
+    def opt_step(self) -> int: return self.model.opt_step
 
     @staticmethod
-    def validate(seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling):
-        validation.seed(seed)
-        validation.seed(sampling.seed)
-        validation.iterable_nonempty(sampling.prompt, 'Sample prompt')
+    def validate(
+        seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling, time_limit: float | None = None
+    ):
+        if time_limit is not None:
+            validation.Number(time_limit, 'Time limit').finite().positive()
+
+        validation.Number(seed, 'Seed').valid_seed()
+        validation.Number(sampling.seed, 'Seed').valid_seed()
+        validation.String(sampling.prompt, 'Sample prompt').nonempty()
         files.encode_text(sampling.prompt, 'Sample prompt')
 
         for name, value in zip(
             ('updates', 'sample_length', 'log_interval', 'save_interval', 'eval_interval', 'sample_interval'),
             (updates, sampling.length, *intervals)
-        ): validation.positive(value, name)
+        ): validation.Number(value, name).positive()
 
     # logging and saving
+
+    def notify(self, phase: str | None = None, part: progress.Count | None = None) -> None:
+        if self.interrupted: phase = f'interrupted, {phase or 'stopping'}'
+
+        # every update is one optimizer step, so the count needs no read from the optimizer state
+        self.callback(progress.Progress(
+            phase, progress.Count('step', self.completed, self.updates), part,
+            opt_step = self.initial_opt_step + self.completed,
+            loss = self.loss if self.completed else None,
+            time_left = None if self.time_limit is None else max(self.time_limit - self.trained, 0.0)
+        ))
+
+    def abandon_if_interrupted(self, event: progress.Progress) -> None:
+        if self.interrupted: raise Abandoned
+
+    def check_finite(self, value: float, name: str) -> None:
+        if math.isfinite(value) or self.warned: return
+
+        self.warned = True
+        self.callback(progress.Progress(
+            warning = f'{name} became {value} at opt step {self.initial_opt_step + self.completed}, the run continues'
+        ))
 
     def report(self, file: str, data: dict[str, Any]) -> dict[str, Any]:
         files.append_jsonl(self.manifest_dir / file, {
@@ -258,7 +337,13 @@ class TrainingRun:
         self.nll_bytes = 0
 
     def report_sample(self) -> None:
-        sampled = sample(self.model, self.sampling.prompt, self.sampling.length, self.sampling.seed)
+        self.notify('sampling')
+
+        try: sampled = sample(
+            self.model, self.sampling.prompt, self.sampling.length, self.sampling.seed, self.abandon_if_interrupted
+        )
+        except Abandoned: return
+
         step = self.opt_step
 
         self.sample_dir.mkdir(parents = True, exist_ok = True)
@@ -275,26 +360,92 @@ class TrainingRun:
         })
 
     def report_eval(self) -> None:
-        bpb = benchmark.bpb_score(self.model, list(self.eval_files.get(self.max_bytes)))
-        self.report('eval.jsonl', bpb)
+        self.notify('evaluating')
+
+        def scored(event: progress.Progress) -> None:
+            self.abandon_if_interrupted(event)
+            self.notify('evaluating', event.count)
+
+        try: bpb = benchmark.bpb_score(self.model, list(self.eval_files.get(self.max_bytes)), callback = scored)
+        except Abandoned: return
+
+        self.report('eval.jsonl', {**bpb, 'data': self.eval_identity})
+        self.eval_bpb = score = bpb['full']['bpb']
+        self.check_finite(score, 'Eval bpb')
+
+        if self.keep_best and math.isfinite(score) and (self.best is None or score < self.best['bpb']): self.save_best(score)
 
         self.evaluated = self.completed
 
+    def recorded_best(self) -> dict[str, Any] | None:
+        '''The best an earlier run kept, unless it was scored on other data. Refuses to replace any other file.'''
+        if not self.best_path.exists(): return None
+
+        best = records.kept_record(self.checkpoint) if self.resume else None
+        validation.require(best is not None, lambda: texts.RUN_KEEP_BEST(self.best_path))
+
+        if best.get('data') == self.eval_identity: return best
+
+        self.callback(progress.Progress(
+            warning = f'The eval data is not what the kept best (bpb {best['bpb']:.4f}) was scored on, starting a new best'
+        ))
+        return None
+
+    def save_best(self, score: float) -> None:
+        self.notify('saving best')
+        checkpoint.save(self.best_path, self.model, self.config, self.model.tokenizer.mergelist())
+
+        # a manifest under the best's own name describes weights that are gone now
+        stale = records.manifest_path(self.best_path)
+        if stale.is_file(): stale.rename(stale.with_name(f'manifest_old_{self.stamp.file}.json'))
+
+        self.best = files.write_json(self.manifest_dir / 'best.json', {
+            'bpb': score, 'opt_step': self.opt_step,
+            'files': self.eval_files.filenames(), 'max_bytes': self.max_bytes, 'data': self.eval_identity,
+            'sha256': environment.content_hash(self.best_path)
+        })
+
     def save(self) -> None:
+        self.notify('saving')
         checkpoint.save(self.checkpoint, self.model, self.config, self.model.tokenizer.mergelist())
+        self.saved_step = self.opt_step
+
+        # the owner's record would now claim a score this file no longer holds
+        if self.owner is not None: (records.manifest_dir(self.owner) / 'best.json').unlink(missing_ok = True)
+
+        self.write_manifest()
+
+    def lineage(self, opt_step: int) -> Lineage | None:
+        if self.inherited.lineage is None: return None
+
+        # a run stopped any other way is described by where it got to, not by what was asked of it
+        asked = None
+        if self.time_limit and self.status == 'complete': asked = {'updates': self.updates, 'time_limit': self.time_limit}
+
+        return extend_lineage(self.inherited.lineage, self.train_identity, self.environment['sources'], opt_step, asked)
+
+    def write_manifest(self) -> None:
+        # it describes the checkpoint on disk, so it names no step or file that was never saved
+        step = self.initial_opt_step if self.saved_step is None else self.saved_step
+        saved = self.resume or self.saved_step is not None
 
         files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
             self.config, self.files, self.eval_files,
-            self.seed, self.updates, self.resume,
+            self.seed, self.inherited.init_seed, self.lineage(step), self.updates, self.resume,
 
             self.intervals, self.sampling,
 
-            self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-            self.stamp.iso, str(self.checkpoint.resolve()),
-            self.status, self.error_type, self.error_msg
+            self.max_bytes, step - self.initial_opt_step, self.initial_opt_step, step,
+            self.stamp.iso, str(self.checkpoint.resolve()) if saved else None,
+            self.status, self.error_type, self.error_msg, self.model.count(), self.tokenizer, self.environment,
+            training_options(self.keep_best, self.time_limit)
         ))
 
     # training
+
+    @property
+    def finished(self) -> bool:
+        return self.completed >= self.updates or (self.time_limit is not None and self.trained >= self.time_limit)
 
     def check_interrupt(self) -> None:
         if self.interrupted:
@@ -323,12 +474,15 @@ class TrainingRun:
                 components: dict[str, float] = {}
 
                 target = 256 if end else data[index + 1]
+                if self.time_limit is not None: began = time.perf_counter()
                 loss, (_, _) = self.model.train_step(model.ModelInputs(data[index], target, end), components)
 
                 self.completed += 1
 
                 self.loss = float(loss.item())
+                if self.time_limit is not None: self.trained += time.perf_counter() - began
                 self.loss_sum += self.loss
+                self.check_finite(self.loss, 'Training loss')
 
                 for name, value in components.items():
                     total = self.loss_components.get(name, 0.0)
@@ -340,52 +494,55 @@ class TrainingRun:
                     self.nll_bytes += len(self.model.tokenizer.decode(target))
 
                 self.check_intervals()
+                self.notify()
 
-                if self.completed >= self.updates: break
+                if self.finished: break
                 
-            if self.completed >= self.updates: break
+            if self.finished: break
 
         self.check_interrupt()
-        validation.bounded(self.completed, 'ne', start, err = 'Failed to locate valid training targets')
+        validation.require(self.completed != start, texts.RUN_NO_TARGETS)
+
+    def prepare_logs(self) -> None:
+        '''Starts empty logs, or on a resume drops the rows the checkpoint does not hold.'''
+        dropped = 0
+
+        for name in ('loss.jsonl', 'samples.jsonl', 'eval.jsonl'):
+            log = self.manifest_dir / name
+            if self.resume:
+                dropped += drop_unsaved(log, self.initial_opt_step, self.stamp.file)
+                with log.open('a'): pass
+            else:
+                files.write_text(log, '')
+
+        if dropped: self.callback(progress.Progress(warning =
+            f'Set aside {dropped} log row(s) past opt step {self.initial_opt_step}, which the checkpoint does not hold. '
+            f'The logs as they were are the *_old_{self.stamp.file}.jsonl files in {self.manifest_dir}'
+        ))
 
     def run(self) -> model.Model:
         def interrupt(*_): self.interrupted = True
 
         # interrupt handler
 
-        handlers = {}
-        if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                handler = signal.getsignal(signum)
-                if handler is not None:
-                    handlers[signum] = handler
-                    signal.signal(signum, interrupt)
+        handlers = interrupts.install(interrupt)
 
         # training run
 
         try:
-            if self.resume and (self.manifest_dir / 'manifest.json').exists():
-                (self.manifest_dir / 'manifest.json').rename(self.manifest_dir / f'manifest_old_{self.stamp.file}.json')
+            # archived as a copy, so that a kill before the rewrite does not hide the run
+            if self.resume and (current := self.manifest_dir / 'manifest.json').exists():
+                files.write_bytes(self.manifest_dir / f'manifest_old_{self.stamp.file}.json', current.read_bytes())
 
-            for name in ('loss.jsonl', 'samples.jsonl', 'eval.jsonl'):
-                log = self.manifest_dir / name
-                if self.resume:
-                    with log.open('a'): pass
-                else:
-                    files.write_text(log, '')
+            self.prepare_logs()
 
-            files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
-                self.config, self.files, self.eval_files,
-                self.seed, self.updates, self.resume,
+            # a record left by an earlier run of this name would let a resume replace that run's best
+            if not self.resume: (self.manifest_dir / 'best.json').unlink(missing_ok = True)
 
-                self.intervals, self.sampling,
+            self.write_manifest()
 
-                self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                self.stamp.iso, str(self.checkpoint.resolve()) if self.resume else None,
-                self.status, self.error_type, self.error_msg
-            ))
-
-            while self.completed < self.updates: self.single_pass()
+            self.notify()
+            while not self.finished: self.single_pass()
 
             if self.completed != self.evaluated: self.report_eval()
             self.check_interrupt()
@@ -408,21 +565,20 @@ class TrainingRun:
 
         finally:
             try:
-                files.write_json(self.manifest_dir / 'manifest.json', run_manifest(
-                    self.config, self.files, self.eval_files,
-                    self.seed, self.updates, self.resume,
-
-                    self.intervals, self.sampling,
-
-                    self.max_bytes, self.completed, self.initial_opt_step, self.opt_step,
-                    self.stamp.iso, str(self.checkpoint.resolve()),
-                    self.status, self.error_type, self.error_msg
-                ))
+                self.write_manifest()
 
                 if self.completed != self.logged: self.report_loss()
 
             finally:
-                for signum, handler in handlers.items(): signal.signal(signum, handler)
+                interrupts.restore(handlers)
+
+                # one that came while the record was written would be lost, and a sweep would carry on
+                if self.interrupted:
+                    # the interrupt takes the place of an error on its way out, so that is reported first
+                    if isinstance(error := sys.exception(), Exception):
+                        self.callback(progress.Progress(warning = f'The run also failed: {check.describe(error)}'))
+
+                    raise KeyboardInterrupt
 
         return self.model
 
@@ -430,239 +586,26 @@ def inspect(path: types.FilePath) -> dict[str, Any]:
     model, config = checkpoint.load(path)
 
     summary = {
-        'opt_step': int(model.optimizer.opt.state['step'].item()),
+        'opt_step': model.opt_step,
         'param_count': model.count(),
         'config': checkpoint.validate_config(config).dump(),
         'run': None
     }
 
-    manifest = Path(path).parent / 'manifest' / Path(path).name.removesuffix('.safetensors') / 'manifest.json'
-    if manifest.is_file():
-        data = files.read_json(manifest)
-        validation.instance(data, dict, 'manifest')
-        for key in ('run', 'training', 'progress'): validation.instance(data.get(key), dict, f'manifest.{key}')
+    with validation.from_file(records.manifest_path(path)): data = records.read_manifest(path)
 
+    if data is not None:
         summary['run'] = {
             'status': data['run'].get('status'),
-            'seed': data['training'].get('seed'),
+            'seed': data['training'].get('init_seed'),
             'completed': data['progress'].get('completed')
         }
 
+    # a kept best has no manifest, and what its owner's last scores say is not about these weights
+    elif owner := records.kept_by(path):
+        try: best = records.kept_record(owner) or {}
+        except errors.TMTError: best = {}
+
+        summary['kept_best_of'] = {'checkpoint': str(owner), 'bpb': best.get('bpb'), 'opt_step': best.get('opt_step')}
+
     return summary
-
-# sweep run
-
-def validate_grid(grid: Any, config: configs.Config) -> configs.GridAxes:
-    axes = configs.grid_axes(grid, config)
-    for value in axes.get(('seed', ), []): validation.seed(value, 'Sweep grid seed')
-
-    # settings can depend on each other (opt.lower < opt.upper), so check every candidate before the first run
-    paths = [path for path in axes if path != ('seed', )]
-    for values in itertools.product(*(axes[path] for path in paths)):
-        checkpoint.validate_config(configs.override(config, dict(zip(paths, values))))
-
-    return axes
-
-def sweep_manifest(
-    config: configs.Config, grid: configs.Grid,
-    train_files: checkpoint.ByteFiles, eval_files: checkpoint.ByteFiles, dev_files: checkpoint.ByteFiles,
-
-    seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int,
-    completed: int, current: int, start: str, status: str, error_type: str, error_msg: str
-) -> dict[str, Any]:
-    return {
-        'model': checkpoint.validate_config(config).dump(),
-        'grid': grid,
-        'data': {
-            'train': {
-                'glob': train_files.pattern,
-                'files': train_files.filenames()
-            },
-            'eval': {
-                'glob': eval_files.pattern,
-                'files': eval_files.filenames(),
-                'max_bytes': max_bytes
-            },
-            'dev': {
-                'glob': dev_files.pattern,
-                'files': dev_files.filenames(),
-                'max_bytes': max_bytes
-            }
-        },
-        'training': {
-            'seed': seed,
-            'updates': updates
-        },
-        'intervals': intervals._asdict(),
-        'sampling': sampling._asdict(),
-        'progress': {
-            'completed': completed,
-            'current': current
-        },
-        'run': {
-            'start': start,
-            'status': status,
-            'error': {
-                'type': error_type,
-                'msg': error_msg
-            } if error_type else None
-        }
-    }
-
-class SweepCandidate(NamedTuple):
-    index: int
-    seed: int
-    config: configs.Config
-
-class SweepRun(NamedTuple):
-    model: model.Model
-    checkpoint: Path
-    score: dict[str, Any]
-
-def sweep_candidate(
-    index: int, seed: int, paths: list[configs.SettingPath], values: tuple[Any, ...], config: configs.Config
-) -> SweepCandidate:
-    overrides = dict(zip(paths, values))
-    run_seed = overrides.pop(('seed', ), seed)
-
-    return SweepCandidate(index, run_seed, configs.override(config, overrides))
-
-def sweep_run(
-    candidate: SweepCandidate, output: Path, name: str,
-    data: checkpoint.ByteFiles, eval_data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
-
-    updates: int, intervals: configs.Intervals, sampling: configs.Sampling, max_bytes: int
-) -> SweepRun:
-    run_path = output / f'{name}_{candidate.index:04d}'
-    run_path.mkdir(parents = True, exist_ok = True)
-
-    manifest_dir = run_path / 'manifest' / f'{name}_{candidate.index:04d}'
-    manifest_dir.mkdir(parents = True, exist_ok = True)
-    files.write_json(
-        manifest_dir / 'model.json',
-        checkpoint.validate_config(candidate.config).dump()
-    )
-
-    checkpoint_dir = run_path / f'{name}_{candidate.index:04d}.safetensors'
-
-    model = TrainingRun(
-        checkpoint_dir, data.pattern, eval_data.pattern,
-        candidate.config, None, candidate.seed,
-        updates, intervals, sampling, False, max_bytes
-    ).run()
-
-    score = benchmark.bpb_score(model, list(dev_data.get(max_bytes)))
-    return SweepRun(model, checkpoint_dir, score)
-
-def sweep_result(
-    candidate: SweepCandidate, run: SweepRun,
-    data: checkpoint.ByteFiles, dev_data: checkpoint.ByteFiles,
-    updates: int, max_bytes: int
-) -> dict[str, Any]:
-    return {
-        'model': checkpoint.validate_config(candidate.config).dump(),
-        'param_count': run.model.count(),
-        'data': {
-            'train': {'glob': data.pattern},
-            'dev': {'glob': dev_data.pattern, 'max_bytes': max_bytes}
-        },
-        'training': {
-            'seed': candidate.seed,
-            'updates': updates
-        },
-        'eval': run.score,
-        'run': {
-            'index': candidate.index,
-            'checkpoint': str(run.checkpoint.resolve())
-        }
-    }
-
-def sweep(
-    data: types.FilePath, eval_data: types.FilePath, dev_data: types.FilePath,
-    grid_path: types.FilePath, config_path: types.FilePath, output_path: types.FilePath,
-
-    name: str, seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling,
-    max_bytes: int = -1
-) -> dict[str, Any]:    
-    validation.string_filename(name)
-    TrainingRun.validate(seed, updates, intervals, sampling)
-    config = checkpoint.load_config(config_path)
-
-    grid = files.read_json(grid_path)
-    axes = validate_grid(grid, config)
-    paths = list(axes)
-
-    train_files = checkpoint.ByteFiles(data)
-    eval_files = checkpoint.ByteFiles(eval_data).validate(max_bytes, 'eval')
-    dev_files = checkpoint.ByteFiles(dev_data).validate(max_bytes, 'dev')
-
-    output = Path(output_path)
-    validation.expectall([
-        lambda: validation.path_notexists(output),
-        lambda: validation.path_empty(output)
-    ], or_gate = True, msg = f'Sweep output folder \'{texts.escape(output)}\' is non-empty, choose a different folder')
-
-    output.mkdir(parents = True, exist_ok = True)
-    rows = []
-
-    completed = current = 0
-
-    start = files.stamp('iso')
-    status = 'running'
-    error_type = error_msg = ''
-
-    files.write_json(output / 'sweep.json', sweep_manifest(
-        config, grid,
-        train_files, eval_files, dev_files,
-        seed, updates, intervals, sampling, max_bytes,
-        completed, current, start, status, error_type, error_msg
-    ))
-
-    try:
-        for index, values in enumerate(
-            itertools.product(*(axes[path] for path in paths)), 1
-        ):
-            current = index
-            candidate = sweep_candidate(index, seed, paths, values, config)
-
-            run = sweep_run(
-                candidate, output, name,
-                train_files, eval_files, dev_files,
-                updates, intervals, sampling, max_bytes
-            )
-
-            row = sweep_result(candidate, run, train_files, dev_files, updates, max_bytes)
-            files.append_jsonl(output / 'results.jsonl', row)
-            rows.append(row)
-
-            completed += 1
-            files.write_json(output / 'sweep.json', sweep_manifest(
-                config, grid,
-                train_files, eval_files, dev_files,
-                seed, updates, intervals, sampling, max_bytes,
-                completed, current, start, status, error_type, error_msg
-            ))
-
-        status = 'complete'
-
-    except KeyboardInterrupt:
-        status = 'interrupted'
-        raise
-
-    except Exception as error:
-        status = 'failed'
-
-        error_type = type(error).__name__
-        error_msg = str(error)
-
-        raise
-
-    finally:
-        files.write_json(output / 'sweep.json', sweep_manifest(
-            config, grid,
-            train_files, eval_files, dev_files,
-            seed, updates, intervals, sampling, max_bytes,
-            completed, current, start, status, error_type, error_msg
-        ))
-
-    return min(rows, key = lambda row: row['eval']['full']['bpb'])
