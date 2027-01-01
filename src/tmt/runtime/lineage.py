@@ -51,7 +51,7 @@ def inherited(path: types.FilePath, opt_step: int) -> Inherited:
         training = records.read_manifest(source)['training']
         seed, lineage = training.get('init_seed'), training.get('lineage')
 
-        validation.seed(seed)
+        validation.Number(seed, 'Seed').valid_seed()
         if lineage is not None: lineage = lineage_to(lineage, opt_step)
 
     except (errors.TMTError, KeyError, TypeError): return Inherited()

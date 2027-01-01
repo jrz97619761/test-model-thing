@@ -7,6 +7,7 @@ import helpers.util as helpers
 from helpers.cli import LONG
 
 from tmt.runtime import sweep
+from tmt.util.base import texts
 
 @pytest.mark.parametrize('args', [
     (), ('nested/ws', )
@@ -80,7 +81,7 @@ def test_init_without_an_answer(
     mock_workspace.write(mock_workspace.config, 'existing')
 
     result = run_cli('init')
-    assert result.error('No input to answer') and 'interrupted' not in result.stderr, result.stderr
+    assert result.fails(texts.NO_ANSWER('Overwrite file', mock_workspace.resolve(mock_workspace.config))) and 'interrupted' not in result.stderr, result.stderr
     assert mock_workspace.read(mock_workspace.config) == 'existing'
 
 def test_init_skips_wiping_symlinks(
@@ -111,7 +112,6 @@ def test_init_prints_paths(
     path: str
 ):
     # brackets in the path would be read as rich markup and dropped from the output
-    from tmt.util.base import texts
 
     grid = f'{path}/{mock_workspace.grid}'
     mock_workspace.mkdir(path)

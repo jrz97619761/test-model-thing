@@ -29,7 +29,7 @@ class Stamp(NamedTuple):
     file: str
 
 def sample(model: model.Model, prompt: str, steps: int, seed: int, callback: progress.Callback = progress.ignore):
-    validation.seed(seed, 'sampling seed')
+    validation.Number(seed, 'sampling seed').valid_seed()
     snapshot = model.snapshot()
 
     try:
@@ -65,12 +65,12 @@ def generate(
     model: model.Model, prompt: str, steps: int, seed: int, temp: float = -1.0,
     callback: progress.Callback = progress.ignore
 ):
-    validation.seed(seed)
-    validation.finite(temp, 'Temperature')
+    validation.Number(seed, 'Seed').valid_seed()
+    validation.Number(temp, 'Temperature').finite()
 
-    validation.iterable_nonempty(prompt, 'Prompt')
+    validation.String(prompt, 'Prompt').nonempty()
     data = files.encode_text(prompt, 'Prompt')
-    validation.positive(steps, 'Generation length', strict = False)
+    validation.Number(steps, 'Generation length').nonnegative()
 
     model.reset()
     if temp >= 0.0: model.config = model.config.replace('hparams', temp = temp)
@@ -192,7 +192,6 @@ class TrainingRun:
 
         if resume: self.model, self.config = checkpoint.load(self.path)
         else:
-            validation.none(config, 'New model config', invert = True)
             checkpoint.validate_config(config)
 
             self.model = check.build(config, merges, self.seed)
@@ -202,7 +201,7 @@ class TrainingRun:
         # check before training so the first eval cannot fail after steps that were never saved
         benchmark.require_targets(
             self.model, list(self.eval_files.get(self.max_bytes)),
-            f'Eval glob {texts.escape(repr(self.eval_files.pattern))} has no next-token target within the byte budget {self.max_bytes} after tokenization'
+            texts.RUN_NO_EVAL_TARGETS(self.eval_files.pattern, self.max_bytes)
         )
 
         self.tokenizer = tokenizers.merges_hash(self.model.tokenizer.mergelist())
@@ -264,18 +263,17 @@ class TrainingRun:
         seed: int, updates: int, intervals: configs.Intervals, sampling: configs.Sampling, time_limit: float | None = None
     ):
         if time_limit is not None:
-            validation.finite(time_limit, 'Time limit')
-            validation.positive(time_limit, 'Time limit')
+            validation.Number(time_limit, 'Time limit').finite().positive()
 
-        validation.seed(seed)
-        validation.seed(sampling.seed)
-        validation.iterable_nonempty(sampling.prompt, 'Sample prompt')
+        validation.Number(seed, 'Seed').valid_seed()
+        validation.Number(sampling.seed, 'Seed').valid_seed()
+        validation.String(sampling.prompt, 'Sample prompt').nonempty()
         files.encode_text(sampling.prompt, 'Sample prompt')
 
         for name, value in zip(
             ('updates', 'sample_length', 'log_interval', 'save_interval', 'eval_interval', 'sample_interval'),
             (updates, sampling.length, *intervals)
-        ): validation.positive(value, name)
+        ): validation.Number(value, name).positive()
 
     # logging and saving
 
@@ -384,11 +382,7 @@ class TrainingRun:
         if not self.best_path.exists(): return None
 
         best = records.kept_record(self.checkpoint) if self.resume else None
-        validation.require(
-            best is not None,
-            lambda: f'--keep-best would replace {texts.escape(self.best_path)}, which is not a best this run saved. '
-            'Move that file or pass --no-keep-best'
-        )
+        validation.require(best is not None, lambda: texts.RUN_KEEP_BEST(self.best_path))
 
         if best.get('data') == self.eval_identity: return best
 
@@ -507,7 +501,7 @@ class TrainingRun:
             if self.finished: break
 
         self.check_interrupt()
-        validation.bounded(self.completed, 'ne', start, err = 'Failed to locate valid training targets')
+        validation.require(self.completed != start, texts.RUN_NO_TARGETS)
 
     def prepare_logs(self) -> None:
         '''Starts empty logs, or on a resume drops the rows the checkpoint does not hold.'''

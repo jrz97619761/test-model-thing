@@ -36,16 +36,14 @@ class CoLAHead(nn.Module):
 def cola_row(line: str, row: int) -> tuple[bytes, int]:
     split = line.split('\t')
 
-    validation.require(len(split) == 4, lambda: (
-        f'CoLA row {row} should have 4 tab-separated columns (source, label, original label, sentence), not {len(split)}'
-    ))
+    validation.require(len(split) == 4, lambda: texts.COLA_COLUMNS(row, len(split)))
     _, raw_label, _, sentence = split
 
-    with validation.trycatch(ValueError, f'CoLA row label \'{texts.escape(raw_label)}\' could not be converted to integer'):
+    with validation.trycatch(ValueError, texts.COLA_LABEL(raw_label)):
         label = int(raw_label)
 
-    validation.iterable_elements((label, ), (0, 1), 'CoLA row label')
-    validation.iterable_nonempty(sentence.strip(), 'CoLA row sentence')
+    validation.Value(label, 'CoLA row label').one_of((0, 1))
+    validation.String(sentence.strip(), 'CoLA row sentence').nonempty()
 
     return files.encode_text(sentence, f'CoLA row {row} sentence'), label
 
@@ -57,7 +55,7 @@ def cola_load(path: types.FilePath) -> CoLAData:
         if not line.strip(): continue
         with validation.from_file(path): data.append(cola_row(line, row))
 
-    validation.bounded(len(data), 'ge', 2, 'CoLA data 4-column row count')
+    validation.Number(len(data), 'CoLA data 4-column row count').at_least(2)
     return data
 
 def cola_mcc(tp: int, tn: int, fp: int, fn: int) -> float:
@@ -71,9 +69,7 @@ def cola_rollout(model: model.Model, sentence: bytes) -> mx.array:
     for token in model.tokenizer.encode(sentence): (x, _, _), _ = model.step(mx.array(token), frozen = True)
 
     features = model.blocks[-1].features(x)
-    validation.instance(features, mx.array, 'CoLA features')
-
-    validation.equality(tuple(features.shape), (model.config.core.dim, ), 'CoLA features shape')
+    validation.Array(features, 'CoLA features').shape((model.config.core.dim, ))
 
     model.evaluate()
     mx.eval(features)
@@ -151,14 +147,11 @@ def bpb_score(
     model: model.Model, documents: Iterable[bytes], windows: tuple[int, ...] = (),
     callback: progress.Callback = progress.ignore
 ) -> dict[str, Any]:
-    validation.expectall([
-        lambda w = window: validation.positive(w, 'BPB eval window')
-        for window in windows
-    ])
+    validation.Iterable(windows, 'BPB eval window').each(validation.Number().positive())
 
     encoded = [model.tokenizer.encode(document) for document in documents]
     targets = bpb_targets(model, documents, encoded)
-    validation.iterable_nonempty(targets, 'BPB eval byte pair targets')
+    validation.Iterable(targets, 'BPB eval byte pair targets').nonempty()
 
     common_start = max(windows, default = None)
     common = [
@@ -259,10 +252,9 @@ def benchmark(
         seed: int, epochs: int = 1, split: float = 0.5,
         callback: progress.Callback = progress.ignore
     ):
-    validation.seed(seed)
-    validation.positive(split, 'Split', strict = False)
-    validation.bounded(split, 'le', 1, 'Split')
-    validation.positive(epochs, 'Epochs')
+    validation.Number(seed, 'Seed').valid_seed()
+    validation.Number(split, 'Split').nonnegative().at_most(1)
+    validation.Number(epochs, 'Epochs').positive()
 
     model.freeze()
     bpb = bpb_score(model, BPB_SENTENCES, BPB_WINDOWS, callback = progress.tag(callback, phase = 'bit-per-byte'))

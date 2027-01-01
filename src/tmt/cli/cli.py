@@ -111,8 +111,8 @@ def train_start(
         import tmt.runtime.checkpoint as checkpoint_tmt
         import tmt.runtime.runtime as runtime
 
-    if run is not None: validation.string_filename(run)
-    validation.string_filename(name)
+    if run is not None: validation.String(run).valid_filename()
+    validation.String(name).valid_filename()
 
     setup.check_training(seed, intervals, sample, length, steps, time_limit)
     validation.globs(train = data, eval = eval_data)
@@ -123,7 +123,7 @@ def train_start(
         loaded_config = checkpoint_tmt.load_config(config, overrides)
         merges = tokenizers.load_merges(bpe)
 
-        validation.path_notexists(checkpoint_path)
+        validation.Path(checkpoint_path).missing()
 
         status.title = 'Training model'
         return runtime.TrainingRun(
@@ -245,7 +245,7 @@ def check_config(
         import tmt.runtime.checkpoint as checkpoint_tmt
         import tmt.cli.view as view
 
-    validation.positive(steps, '--steps')
+    validation.Number(steps, '--steps').positive()
 
     with setup.Status('Checking model') as status:
         status.report(progress.Progress('loading'))
@@ -283,7 +283,7 @@ def config_grid(paths: tuple[Path, ...], seeds: tuple[int, ...]):
     with interrupts.held():
         import tmt.runtime.checkpoint as checkpoint_tmt
 
-    for seed in seeds: validation.seed(seed, '--seed')
+    for seed in seeds: validation.Number(seed, '--seed').valid_seed()
     loaded = [checkpoint_tmt.load_config(path) for path in paths]
 
     sections = ['core', 'modules', 'custom']
@@ -357,7 +357,7 @@ def bench_bench(checkpoint: Path, output: Path, seed: int, data: str, epochs: in
 
     setup.check_bench(seed, epochs, split)
     setup.check_output(output, checkpoint, [data])
-    validation.path_file(data)
+    validation.Path(data).file()
 
     with setup.Status('Benchmarking model') as status:
         status.report(progress.Progress('loading'))

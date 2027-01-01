@@ -147,7 +147,7 @@ def test_create_grid_keeps_an_optional_setting_that_only_some_set():
 
 @pytest.mark.parametrize(('chosen', 'sections', 'message'), [
     ([], None, texts.VAL_ITER_NONEMPTY('configs for a sweep grid', False)),
-    ([DEFAULT_CONFIG], ['cores'], texts.VAL_ITER_ELEMENT('sweep grid section', 'cores', ['core', 'hparams', 'modules', 'custom'], False)),
+    ([DEFAULT_CONFIG], ['cores'], texts.VAL_ITER_ELEMENT('sweep grid section[0]', 'cores', ['core', 'hparams', 'modules', 'custom'], False)),
 ], ids = ['no-configs', 'unknown-section'])
 def test_create_grid_rejects(chosen: list[Config], sections: list[str] | None, message: str):
     with helpers.fails(message): configs.create_grid(chosen, sections = sections)

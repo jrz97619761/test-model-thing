@@ -91,7 +91,7 @@ class SweepPlan(NamedTuple):
 
 def validate_grid(grid: Any, config: configs.Config) -> configs.GridAxes:
     axes = configs.grid_axes(grid, config)
-    for value in axes.get(('seed', ), []): validation.seed(value, 'Sweep grid seed')
+    for value in axes.get(('seed', ), []): validation.Number(value, 'Sweep grid seed').valid_seed()
 
     # settings can depend on each other (opt.lower < opt.upper), so check every candidate before the first run
     paths = [path for path in axes if path != ('seed', )]
@@ -141,7 +141,7 @@ def sweep_record(plan: SweepPlan) -> dict[str, Any]:
 def read_recorded(output: Path) -> dict[str, Any]:
     '''The record of a sweep that can be resumed.'''
     recorded = records.read_sweep(output)
-    validation.require(recorded is not None, f'The sweep in {texts.escape(output)} was made by an older tmt and cannot be resumed')
+    validation.require(recorded is not None, lambda: texts.SWEEP_OLD(output))
 
     return recorded
 
@@ -182,17 +182,17 @@ def sweep_differences(recorded: dict[str, Any], expected: dict[str, Any]) -> lis
 
 def finished_rows(output: Path, expected: dict[str, Any]) -> list[dict[str, Any]]:
     '''The candidates a sweep folder already holds, once its settings are known to match this sweep's.'''
-    validation.path_file(output / 'sweep.json')
+    validation.Path(output / 'sweep.json').file()
 
     expected = json.loads(json.dumps(expected))  # compare as written
     differing = sweep_differences(read_recorded(output), expected)
     validation.require(
         not differing,
-        lambda: f'--resume needs the settings of the sweep in {texts.escape(output)}, but these differ: {texts.escape(', '.join(differing))}'
+        lambda: texts.SWEEP_DIFFERS(output, differing)
     )
 
     results = records.read_results(output)
-    validation.require(not results.damaged, f'results.jsonl in {texts.escape(output)} has rows that are not sweep results')
+    validation.require(not results.damaged, lambda: texts.SWEEP_DAMAGED(output))
 
     return results.rows
 
@@ -285,13 +285,13 @@ def preflight_plan(plan: SweepPlan, callback: progress.Callback) -> SweepPlan:
     return plan._replace(candidates = checked)
 
 def plan_sweep(settings: SweepSettings, callback: progress.Callback = progress.ignore, resume: bool = False) -> SweepPlan:
-    validation.string_filename(settings.name)
+    validation.String(settings.name).valid_filename()
     runtime.TrainingRun.validate(
         settings.seed, settings.updates, settings.intervals, settings.sampling, settings.time_limit
     )
     config = checkpoint.load_config(settings.config_path, settings.overrides)
 
-    validation.not_checkpoint(settings.grid_path, 'a grid JSON such as grid.json')
+    validation.Path(settings.grid_path).not_checkpoint('a grid JSON such as grid.json')
     grid = files.read_json(settings.grid_path)
     axes = validate_grid(grid, config)
 
@@ -301,11 +301,8 @@ def plan_sweep(settings: SweepSettings, callback: progress.Callback = progress.i
 
     output = Path(settings.output_path)
 
-    if not resume:
-        validation.expectall([
-            lambda: validation.path_notexists(output),
-            lambda: validation.path_empty(output)
-        ], or_gate = True, msg = f'Sweep output folder \'{texts.escape(output)}\' is non-empty, choose a different folder or --resume it')
+    if not resume and output.exists():
+        validation.require(output.is_dir() and not any(output.iterdir()), lambda: texts.SWEEP_OUTPUT(output))
 
     warn_unused(settings, axes, callback)
     candidates = grid_candidates(settings, config, axes)
@@ -389,9 +386,7 @@ def sweep(
 
     if not keep_going:
         listed = ''.join(f'\n\n    {candidate.index} ({candidate.described}): {candidate.error}' for candidate in plan.failed)
-        validation.require(not plan.failed, lambda: texts.escape(
-            f'Sweep preflight failed for {len(plan.failed)} of {len(plan.candidates)} candidates, nothing was trained:{listed}'
-        ))
+        validation.require(not plan.failed, lambda: texts.SWEEP_PREFLIGHT(len(plan.failed), len(plan.candidates), listed))
 
     output = plan.output
     output.mkdir(parents = True, exist_ok = True)

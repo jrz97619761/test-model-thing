@@ -22,8 +22,8 @@ def read_manifest(path: types.FilePath) -> dict[str, Any] | None:
     if not manifest.is_file(): return None
 
     data = files.read_json(manifest)
-    validation.instance(data, dict, 'manifest')
-    for key in ('run', 'training', 'progress'): validation.member(data, key, dict, f'manifest.{key}')
+    validation.Mapping(data, 'manifest')
+    for key in ('run', 'training', 'progress'): validation.Mapping(data.get(key), f'manifest.{key}')
 
     return data
 
@@ -54,21 +54,21 @@ def recorded_data(path: types.FilePath) -> RecordedData:
     with validation.from_file(manifest_path(source)):
         manifest = read_manifest(source)
         data = manifest.get('data', {})
-        validation.instance(data, dict, 'manifest.data')
+        validation.Mapping(data, 'manifest.data')
 
         for role, entry in data.items():
-            validation.instance(entry, dict, f'manifest.data.{role}')
-            for file in validation.member(entry, 'files', list, f'manifest.data.{role}.files'):
-                validation.instance(file, str, f'manifest.data.{role}.files')
+            validation.Mapping(entry, f'manifest.data.{role}')
+            for file in validation.Value(entry.get('files'), f'manifest.data.{role}.files').instance(list).value:
+                validation.String(file, f'manifest.data.{role}.files')
 
         made = manifest.get('environment', {})
-        validation.instance(made, dict, 'manifest.environment')
+        validation.Mapping(made, 'manifest.environment')
         hashed = made.get('data', {})
-        validation.instance(hashed, dict, 'manifest.environment.data')
+        validation.Mapping(hashed, 'manifest.environment.data')
 
         for entry in hashed.values():
-            validation.instance(entry, dict, 'manifest.environment.data')
-            validation.member(entry, 'sha256', str, 'manifest.environment.data.sha256')
+            validation.Mapping(entry, 'manifest.environment.data')
+            validation.String(entry.get('sha256'), 'manifest.environment.data.sha256')
 
         return RecordedData(
             [file for entry in data.values() for file in entry['files']], {entry['sha256'] for entry in hashed.values()}
@@ -82,9 +82,8 @@ def recorded_reporting(record: dict[str, Any], name: str) -> dict[str, Any]:
     for option, key, cls in (('intervals', 'intervals', configs.Intervals), ('sample', 'sampling', configs.Sampling)):
         if (values := record.get(key)) is None: continue
 
-        validation.instance(values, dict, f'{name}.{key}')
-        validation.key_difference(values, cls._fields, f'{name}.{key}')
-        for field, tp in typing.get_type_hints(cls).items(): validation.instance(values[field], tp, f'{name}.{key}.{field}')
+        validation.Mapping(values, f'{name}.{key}').keys(cls._fields)
+        for field, tp in typing.get_type_hints(cls).items(): validation.Value(values[field], f'{name}.{key}.{field}').instance(tp)
         settings[option] = cls(**values)
 
     return settings
@@ -101,13 +100,13 @@ def manifest_settings(manifest: dict[str, Any], keep_best: bool) -> dict[str, An
     if keep_best and manifest['training'].get('keep_best'): settings['keep_best'] = True
 
     if (data := manifest.get('data')) is not None:
-        validation.instance(data, dict, 'manifest.data')
+        validation.Mapping(data, 'manifest.data')
         for name, role in (('data', 'train'), ('eval_data', 'eval')):
-            entry = validation.member(data, role, dict, f'manifest.data.{role}')
-            settings[name] = validation.member(entry, 'glob', str, f'manifest.data.{role}.glob')
+            entry = validation.Mapping(data.get(role), f'manifest.data.{role}').value
+            settings[name] = validation.String(entry.get('glob'), f'manifest.data.{role}.glob').value
 
         budget = data['eval'].get('max_bytes')
-        validation.number(budget, 'manifest.data.eval.max_bytes', floats = False)
+        validation.Number(budget, 'manifest.data.eval.max_bytes').integer()
         if budget > 0: settings['length'] = budget  # a library run can read whole files, which no --length says
 
     return {**settings, **recorded_reporting(manifest, 'manifest')}
@@ -120,11 +119,10 @@ def read_best(path: types.FilePath) -> dict[str, Any] | None:
 
     with validation.from_file(record):
         best = files.read_json(record)
-        validation.instance(best, dict, 'best.json')
+        validation.Mapping(best, 'best.json')
         # bounded, so that a number too large for a float is refused here rather than fail where it is printed
-        validation.bounded(best.get('bpb'), 'ge', 0, 'best.json bpb')
-        validation.bounded(best['bpb'], 'le', sys.float_info.max, 'best.json bpb')
-        validation.number(best.get('opt_step'), 'best.json opt_step', floats = False)
+        validation.Number(best.get('bpb'), 'best.json bpb').at_least(0).at_most(sys.float_info.max)
+        validation.Number(best.get('opt_step'), 'best.json opt_step').integer()
 
     return best
 
@@ -145,8 +143,8 @@ def read_sweep(output: Path) -> dict[str, Any] | None:
     '''A sweep's record with the values a reader uses checked, or None if an older tmt made it.'''
     with validation.from_file(output / 'sweep.json'):
         recorded = files.read_json(output / 'sweep.json')
-        validation.instance(recorded, dict, 'sweep.json')
-        for key in ('model', 'training', 'data'): validation.member(recorded, key, dict, f'sweep.json {key}')
+        validation.Mapping(recorded, 'sweep.json')
+        for key in ('model', 'training', 'data'): validation.Mapping(recorded.get(key), f'sweep.json {key}')
 
         if 'name' not in recorded or 'environment' not in recorded: return None
         check_sweep_contents(recorded)
@@ -156,24 +154,24 @@ def read_sweep(output: Path) -> dict[str, Any] | None:
 def check_sweep_contents(recorded: dict[str, Any]) -> None:
     '''The nested values, each checked so that a damaged one is named rather than crashed on.'''
     custom = recorded['model'].get('custom', [])
-    validation.instance(custom, list, 'sweep.json model.custom')
+    validation.Value(custom, 'sweep.json model.custom').instance(list)
 
     for entry in custom:
-        validation.instance(entry, dict, 'sweep.json model.custom')
-        validation.member(entry, 'type', str, 'sweep.json model.custom.type')
-        validation.member(entry, 'data', dict, 'sweep.json model.custom.data')
+        validation.Mapping(entry, 'sweep.json model.custom')
+        validation.String(entry.get('type'), 'sweep.json model.custom.type')
+        validation.Mapping(entry.get('data'), 'sweep.json model.custom.data')
 
     made = recorded['environment']
-    validation.instance(made, dict, 'sweep.json environment')
-    for key in ('data', 'sources'): validation.member(made, key, dict, f'sweep.json environment.{key}')
+    validation.Mapping(made, 'sweep.json environment')
+    for key in ('data', 'sources'): validation.Mapping(made.get(key), f'sweep.json environment.{key}')
 
     for role in ('train', 'eval', 'dev'):
-        entry = validation.member(recorded['data'], role, dict, f'sweep.json data.{role}')
+        entry = validation.Mapping(recorded['data'].get(role), f'sweep.json data.{role}').value
 
-        for path in validation.member(entry, 'files', list, f'sweep.json data.{role}.files'):
-            validation.instance(path, str, f'sweep.json data.{role}.files')
-            hashed = validation.member(made['data'], path, dict, f'sweep.json environment.data.{path}')
-            validation.member(hashed, 'sha256', str, f'sweep.json environment.data.{path}.sha256')
+        for path in validation.Value(entry.get('files'), f'sweep.json data.{role}.files').instance(list).value:
+            validation.String(path, f'sweep.json data.{role}.files')
+            hashed = validation.Mapping(made['data'].get(path), f'sweep.json environment.data.{path}').value
+            validation.String(hashed.get('sha256'), f'sweep.json environment.data.{path}.sha256')
 
 def is_result(row: dict[str, Any]) -> bool:
     return (

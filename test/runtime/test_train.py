@@ -18,6 +18,7 @@ import pytest
 import helpers.util as helpers
 
 from tmt.runtime import checkpoint, report, runtime
+from tmt.util.base import texts
 from tmt.util.base.errors import TMTError
 from tmt.util import files, configs, progress, validation, interrupts
 
@@ -186,7 +187,7 @@ def test_empty_and_one_byte_documents(
     make_run: MakeRun, mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch
 ):
     empty = make_run(data = b'', updates = 1)
-    with pytest.raises(TMTError, match = 'Failed to locate valid training targets'): empty.run()
+    with helpers.fails(texts.RUN_NO_TARGETS()): empty.run()
     assert manifest(empty)['run']['status'] == 'failed'
     assert manifest(empty)['progress']['completed'] == 0
     assert not empty.checkpoint.exists()
@@ -230,11 +231,11 @@ def test_sampling_and_evaluation_schedule_preserve_training(make_run: MakeRun, m
 
 def test_failed_run_records_plain_error(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     run = make_run()
-    monkeypatch.setattr(run.model, 'train_step', lambda *args, **kwargs: validation.positive(-1, 'Loss'))
+    monkeypatch.setattr(run.model, 'train_step', lambda *args, **kwargs: validation.Number(-1, 'Loss').positive())
 
     with pytest.raises(TMTError): run.run()
     assert manifest(run)['run']['error'] == {
-        'type': 'TMTError', 'msg': 'Expected positive number > 0 for Loss, instead of nonpositive number -1'
+        'type': 'TMTError', 'msg': texts.strip_markup(texts.VAL_NUMBER_POSITIVE('Loss', -1, True))
     }
 
 @pytest.mark.parametrize(('seed', 'updates', 'intervals', 'sampling'), [
@@ -257,31 +258,34 @@ def test_training_validation_before_file_work(
                             seed, updates, configs.Intervals(*intervals), configs.Sampling(*sampling))
     assert not list(mock_workspace.iterdir())
 
-@pytest.mark.parametrize('time_limit', [0, math.nan])
+@pytest.mark.parametrize(('time_limit', 'message'), [
+    (0, texts.VAL_NUMBER_POSITIVE('Time limit', 0, True)),
+    (math.nan, texts.VAL_NUMBER_FINITE('Time limit', math.nan)),
+], ids = ['zero', 'nan'])
 def test_training_refuses_a_time_limit(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    time_limit: float
+    time_limit: float, message: str
 ):
     monkeypatch.setattr(checkpoint, 'ByteFiles', forbid_call)
-    with pytest.raises(TMTError, match = 'Time limit'):
+    with helpers.fails(message):
         runtime.TrainingRun(
             mock_workspace.get(mock_workspace.checkpoint), 'missing', 'missing', None, None,
             11, 1, configs.Intervals(1, 1, 1, 1), SAMPLING, time_limit = time_limit
         )
 
 @pytest.mark.parametrize(('held', 'merges', 'max_bytes', 'message'), [
-    (b'WXYZ', None, 1, r"Expected positive number > 0 for Byte documents \(eval glob '.*held.bin', byte budget 1\)"),
-    (b'AB', [[65, 66]], 2, r"Eval glob '.*held.bin' has no next-token target within the byte budget 2 after tokenization"),
+    (b'WXYZ', None, 1, lambda glob: texts.VAL_NUMBER_POSITIVE(f'Byte documents (eval glob {glob!r}, byte budget 1)', 0, True)),
+    (b'AB', [[65, 66]], 2, lambda glob: texts.RUN_NO_EVAL_TARGETS(glob, 2)),
 ], ids = ['byte', 'bpe'])
 def test_eval_budget_without_target_before_folders(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    held: bytes, merges: list[list[int]] | None, max_bytes: int, message: str
+    held: bytes, merges: list[list[int]] | None, max_bytes: int, message: Callable[[str], str]
 ):
     mock_workspace.write('train.bin', b'ABABC')
     mock_workspace.write('held.bin', held)
     if merges is None: monkeypatch.setattr(runtime.model, 'Model', forbid_call)
     path = mock_workspace.get('runs/r/model.safetensors')
-    with pytest.raises(TMTError, match = message):
+    with helpers.fails(message(str(mock_workspace.get('held.bin')))):
         runtime.TrainingRun(
             path, str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')), helpers.MockConfig().config, merges, 11, 1,
             configs.Intervals(1, 1, 1, 1), configs.Sampling('A', 1, 2), max_bytes = max_bytes
@@ -595,7 +599,7 @@ def test_keep_best_never_replaces_another_best(
     kept = first.best_path.read_bytes()
     monkeypatch.setattr(runtime.model.Model, 'train_step', forbid_call)
 
-    with pytest.raises(TMTError, match = 'is not a best this run saved'): keep_best(2.0, resume = case != 'fresh-start')
+    with helpers.fails(texts.RUN_KEEP_BEST(first.best_path)): keep_best(2.0, resume = case != 'fresh-start')
     assert first.best_path.read_bytes() == kept
 
 def test_time_limit_counts_training_steps_only(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):

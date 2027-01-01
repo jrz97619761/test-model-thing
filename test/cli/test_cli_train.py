@@ -1,7 +1,7 @@
 from __future__ import annotations
 import json
 from pathlib import Path
-from types import SimpleNamespace
+from types import NoneType, SimpleNamespace
 
 import pytest
 
@@ -9,6 +9,7 @@ import helpers.util as helpers
 from helpers.cli import INTERVALS, LONG, SAMPLE, TRAIN_START, start_run
 
 from tmt.model.blocks import BLOCKS
+from tmt.util.base import texts
 from tmt.util.base.types import Entry
 from tmt.util.base.errors import TMTError
 
@@ -27,29 +28,38 @@ def test_train_invalid_run_name(
     before = set(base_workspace.iterdir())
 
     result = run_cli(*TRAIN_START, option, name)
-    assert result.error('Received invalid filename:')
+    assert result.fails(texts.VAL_STR_FILENAME(name))
 
     assert set(base_workspace.iterdir()) == before
 
-@pytest.mark.parametrize(('seed', 'options', 'fragment'), [
-    ('-1', (), "Expected valid seed >= 0"), (str(2**64), (), "Expected valid seed >= 0"),
-    ('11', ('--sample', 'The ', '-1', '4'), '--sample SEED'), ('11', ('--sample', 'The ', str(2**64), '4'), '--sample SEED'),
-    ('11', ('--steps', '0'), '--steps'), ('11', ('--length', '0'), '--length'),
-    ('11', ('--intervals', '0', '1', '1', '1'), '--intervals LOG'), ('11', ('--intervals', '1', '-1', '1', '1'), '--intervals SAVE'),
-    ('11', ('--intervals', '1', '1', '0', '1'), '--intervals EVAL'), ('11', ('--intervals', '1', '1', '1', '0'), '--intervals SAMPLE'),
-    ('11', ('--sample', 'The ', '11', '0'), '--sample LENGTH'), ('11', ('--sample', '', '11', '4'), '--sample PROMPT'),
+@pytest.mark.parametrize(('seed', 'options', 'message'), [
+    ('-1', (), texts.VAL_NUMBER_SEED('Seed', -1)),
+    (str(2**64), (), texts.VAL_NUMBER_SEED('Seed', 2**64)),
+    ('11', ('--sample', 'The ', '-1', '4'), texts.VAL_NUMBER_SEED('--sample SEED', -1)),
+    ('11', ('--sample', 'The ', str(2**64), '4'), texts.VAL_NUMBER_SEED('--sample SEED', 2**64)),
+    ('11', ('--steps', '0'), texts.VAL_NUMBER_POSITIVE('--steps', 0, True)),
+    ('11', ('--length', '0'), texts.VAL_NUMBER_POSITIVE('--length', 0, True)),
+    ('11', ('--intervals', '0', '1', '1', '1'), texts.VAL_NUMBER_POSITIVE('--intervals LOG', 0, True)),
+    ('11', ('--intervals', '1', '-1', '1', '1'), texts.VAL_NUMBER_POSITIVE('--intervals SAVE', -1, True)),
+    ('11', ('--intervals', '1', '1', '0', '1'), texts.VAL_NUMBER_POSITIVE('--intervals EVAL', 0, True)),
+    ('11', ('--intervals', '1', '1', '1', '0'), texts.VAL_NUMBER_POSITIVE('--intervals SAMPLE', 0, True)),
+    ('11', ('--sample', 'The ', '11', '0'), texts.VAL_NUMBER_POSITIVE('--sample LENGTH', 0, True)),
+    ('11', ('--sample', '', '11', '4'), texts.VAL_ITER_NONEMPTY('--sample PROMPT', False)),
+], ids = [
+    'seed-low', 'seed-high', 'sample-seed-low', 'sample-seed-high', 'steps', 'length', 'log', 'save', 'eval', 'sample',
+    'sample-length', 'sample-prompt'
 ])
 def test_train_invalid_inputs(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
     monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    seed: str, options: helpers.CLIArgs, fragment: str
+    seed: str, options: helpers.CLIArgs, message: str
 ):
     monkeypatch.setattr(runtime.model, 'Model', forbid_call)
 
     args = ['train', 'start', '--data', 'train.bin', '--eval-data', 'eval.bin', '--run', 'bad', *options]
 
     result = run_cli(*args, '--', 'model.json', seed)
-    assert result.error(fragment)
+    assert result.fails(message), result.stderr
 
     assert not base_workspace.exists(base_workspace.runs)
 
@@ -66,24 +76,24 @@ def test_train_start_preserves_checkpoint(
     monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
 
     result = run_cli(*TRAIN_START, '--run', 'named')
-    assert result.error('Received existing path')
+    assert result.fails(texts.VAL_PATH_NOTEXISTS(checkpoint))
 
     assert base_workspace.read(checkpoint, binary = True) == b'original checkpoint'
     assert list(base_workspace.iterdir(folder)) == [base_workspace.get(checkpoint)]
 
-@pytest.mark.parametrize('contents', [
-    '[]', '"merges"', 'null'
+@pytest.mark.parametrize(('contents', 'tp'), [
+    ('[]', list), ('"merges"', str), ('null', NoneType)
 ], ids = ['list', 'string', 'null'])
 def test_train_invalid_bpe(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
     monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    contents: str
+    contents: str, tp: type
 ):
     monkeypatch.setattr(runtime, 'TrainingRun', forbid_call)
     base_workspace.write('bpe.json', contents)
 
     result = run_cli(*TRAIN_START, '--bpe', 'bpe.json')
-    assert result.error('Expected type dict for BPE tokenizer bpe.json')
+    assert result.fails(texts.VAL_INSTANCE('BPE tokenizer bpe.json', tp, dict))
     assert result.notraceback()
     
     assert not base_workspace.exists(base_workspace.runs)
@@ -114,14 +124,14 @@ def test_train_invalid_data(
     assert manifest['run']['status'] == 'complete'
     assert manifest['progress']['completed'] == 1
 
-@pytest.mark.parametrize(('eval_data', 'extra', 'fragment'), [
-    (b'efgh', ('--length', '1'), 'Byte documents (eval glob \'eval.bin\', byte budget 1)'),
-    (b'AB', ('--length', '2', '--bpe', 'bpe.json'), 'Eval glob \'eval.bin\' has no next-token target within the byte budget 2 after tokenization'),
+@pytest.mark.parametrize(('eval_data', 'extra', 'message'), [
+    (b'efgh', ('--length', '1'), texts.VAL_NUMBER_POSITIVE("Byte documents (eval glob 'eval.bin', byte budget 1)", 0, True)),
+    (b'AB', ('--length', '2', '--bpe', 'bpe.json'), texts.RUN_NO_EVAL_TARGETS('eval.bin', 2)),
 ], ids = ['byte', 'bpe'])
 def test_train_empty_eval_targets(
     base_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
     monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    eval_data: bytes, extra: helpers.CLIArgs, fragment: str
+    eval_data: bytes, extra: helpers.CLIArgs, message: str
 ):
     base_workspace.write('eval.bin', eval_data)
     base_workspace.write('bpe.json', json.dumps({'merges': [[65, 66]]}))
@@ -129,7 +139,7 @@ def test_train_empty_eval_targets(
     monkeypatch.setattr(runtime.model.Model, 'train_step', forbid_call)
 
     result = run_cli(*TRAIN_START, '--run', 'short', *extra)
-    assert result.error(fragment)
+    assert result.fails(message), result.stderr
 
     assert not base_workspace.exists(base_workspace.runs)
 
@@ -181,7 +191,7 @@ def test_train_start_overrides(base_workspace: helpers.MockWorkspace, run_cli: h
     model = json.loads(base_workspace.read('runs/r/manifest/model/manifest.json'))['model']
     assert (model['core']['dim'], model['custom'][0]['data']['spread']) == (8, 2)
 
-    assert run_cli(*TRAIN_START, '--run', 'q', '--set', 'core.dim=big').error('config.core.dim')
+    assert run_cli(*TRAIN_START, '--run', 'q', '--set', 'core.dim=big').fails(texts.VAL_INSTANCE('config.core.dim', str, int))
     assert not base_workspace.exists('runs/q')
 
 ## resume ##
@@ -256,7 +266,7 @@ def test_train_resume_of_a_kept_best(base_workspace: helpers.MockWorkspace, run_
     assert not base_workspace.exists('runs/r/manifest/model/best.json')
 
     # the run still keeps its best, but that file has been trained on by itself since
-    assert resume(main).error('is not a best this run saved')
+    assert resume(main).fails(texts.RUN_KEEP_BEST(best))
 
     # a new best takes the name, so the manifest of the weights that were there is set aside
     base_workspace.unlink(best)
@@ -280,7 +290,7 @@ def test_train_resume_damaged_manifest(
     assert result.zero(), result.stderr
 
     # one setting left to the record
-    assert run_cli(*typed[:-1]).error('manifest/model/manifest.json')
+    assert run_cli(*typed[:-1]).fails(texts.FILES_INVALID_JSON('manifest/model/manifest.json'))
 
     with pytest.raises(TMTError) as error: runtime.recorded_settings(checkpoint)
     assert error.value.__cause__ is None  # no traceback
@@ -356,20 +366,26 @@ def test_inspect_checkpoint_manifest(
 
     assert json.loads(result.stdout)['run'] == {'status': 'complete', 'seed': 17, 'completed': 23}
 
-@pytest.mark.parametrize('record', ['{', '[]', '{}', '{"run": {}, "training": [], "progress": {}}'])
+@pytest.mark.parametrize(('record', 'message'), [
+    ('{', texts.FILES_INVALID_JSON('manifest/model/manifest.json')),
+    ('[]', texts.VAL_INSTANCE('manifest', list, dict)),
+    ('{}', texts.VAL_INSTANCE('manifest.run', NoneType, dict)),
+    ('{"run": {}, "training": [], "progress": {}}', texts.VAL_INSTANCE('manifest.training', list, dict)),
+], ids = ['broken', 'list', 'no-run', 'training-list'])
 def test_inspect_invalid_manifest(
     base_workspace: helpers.MockWorkspace, checkpoint: Path,
     run_cli: helpers.CLIFixture,
-    record: str
+    record: str, message: str
 ):
     manifest = base_workspace.set_cwd('manifest/model')
     manifest.mkdir('')
     manifest.write('manifest.json', record)
 
-    result = run_cli('train', 'inspect', str(checkpoint))
-    assert result.check(helpers.CLIResult(1, stderr = 'of type'), stdout = result.notexists)
+    result = run_cli('train', 'inspect', checkpoint.name)
+    assert result.fails(message) and not result.stdout, result.stderr
 
-    with pytest.raises(TMTError, match = 'manifest.json') as error: runtime.inspect(checkpoint)
+    with helpers.fails(message) as error: runtime.inspect(checkpoint.name)
+    assert 'manifest/model/manifest.json' in str(error.value)
     assert error.value.__cause__ is None  # no traceback
 
 def test_inspect_invalid_checkpoint(
@@ -378,4 +394,4 @@ def test_inspect_invalid_checkpoint(
     base_workspace.write('invalid.safetensors', b'invalid')
     
     result = run_cli('train', 'inspect', 'invalid.safetensors')
-    assert result.check(helpers.CLIResult(1, stderr = 'Checkpoint header length'), stdout = result.notexists)
+    assert result.fails(texts.VAL_EQUALITY('Checkpoint header length (truncated!)', 7, 8, False)) and not result.stdout, result.stderr

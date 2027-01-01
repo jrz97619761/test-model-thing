@@ -11,7 +11,7 @@ import helpers.util as helpers
 from tmt.util import files
 
 from tmt.util.files import read_json, read_text, write_text
-from tmt.util.base.errors import TMTError
+from tmt.util.base import texts
 
 
 def test_read_json_decodes_utf8(mock_workspace: helpers.MockWorkspace):
@@ -20,15 +20,14 @@ def test_read_json_decodes_utf8(mock_workspace: helpers.MockWorkspace):
     assert read_json(path) == {'prompt': 'café'}
 
 @pytest.mark.parametrize(('contents', 'error'), [
-    (b'{', 'JSONDecodeError'),
-    ('{"prompt": "café"}'.encode('latin-1'), 'UnicodeDecodeError'),
-    (b'1' * 5000, 'ValueError'),
+    (b'{', json.JSONDecodeError('', '', 0)),
+    ('{"prompt": "café"}'.encode('latin-1'), UnicodeDecodeError('utf-8', b'', 0, 0, '')),
+    (b'1' * 5000, ValueError()),
 ], ids = ['broken', 'latin-1', 'long-int'])
-def test_read_json_rejects_invalid(mock_workspace: helpers.MockWorkspace, contents: bytes, error: str):
+def test_read_json_rejects_invalid(mock_workspace: helpers.MockWorkspace, contents: bytes, error: Exception):
     path = mock_workspace.get('data.json')
     mock_workspace.write('data.json', contents)
-    with pytest.raises(TMTError, match = f'{error}.*Received invalid JSON data:.*data\\.json'):
-        read_json(path)
+    with helpers.fails(texts.VAL_TRYCATCH(error, texts.FILES_INVALID_JSON(path))): read_json(path)
 
 def test_read_json_rejects_nested(mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch):
     from tmt.util import files
@@ -39,8 +38,7 @@ def test_read_json_rejects_nested(mock_workspace: helpers.MockWorkspace, monkeyp
     monkeypatch.setattr(files.json, 'load', deep)
     path = mock_workspace.get('data.json')
     mock_workspace.write('data.json', b'[[]]')
-    with pytest.raises(TMTError, match = 'RecursionError.*Received invalid JSON data:.*data\\.json'):
-        read_json(path)
+    with helpers.fails(texts.VAL_TRYCATCH(RecursionError(), texts.FILES_INVALID_JSON(path))): read_json(path)
 
 def test_text_round_trip(mock_workspace: helpers.MockWorkspace):
     path = mock_workspace.get('note.txt')
@@ -49,7 +47,8 @@ def test_text_round_trip(mock_workspace: helpers.MockWorkspace):
     with pytest.raises(FileExistsError): write_text(path, 'x', exclusive = True)
 
     path.write_bytes('café'.encode('latin-1'))
-    with pytest.raises(TMTError, match = 'UnicodeDecodeError.*Received invalid UTF8 text:'): read_text(path)
+    error = UnicodeDecodeError('utf-8', b'', 0, 0, '')
+    with helpers.fails(texts.VAL_TRYCATCH(error, texts.FILES_INVALID_UTF8(path))): read_text(path)
 
 def test_write_json_round_trip_and_keeps_mode(mock_workspace: helpers.MockWorkspace):
     path = mock_workspace.get('data.json')

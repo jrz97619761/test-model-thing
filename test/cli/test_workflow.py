@@ -12,6 +12,8 @@ import pytest
 import helpers.util as helpers
 from helpers.cli import SWEEP
 
+from tmt.util.base import texts
+
 ## helpers ##
 
 def default_signals() -> None:
@@ -259,7 +261,7 @@ def test_benchmark_invalid_cola(
     base_workspace.write('bad.tsv', 'toy\t2\t\tWe run.\n')
 
     result = run_cli(*benchmark_args, '--data', 'bad.tsv')
-    assert result.check(helpers.CLIResult(1, stderr = 'Expected valid values in \'0\', \'1\' for CoLA row label, instead of unknown value 2'))
+    assert result.fails(texts.VAL_ITER_ELEMENT('CoLA row label', 2, (0, 1), False)), result.stderr
     assert result.notraceback()
 
     assert not base_workspace.exists('benchmark.json')

@@ -3,6 +3,7 @@ import itertools
 import json
 import math
 import statistics
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from helpers.cli import SWEEP, change_json, change_log, start_run, start_sweep
 
 from tmt.model.blocks import BLOCKS
 from tmt.util import files
+from tmt.util.base import texts
 from tmt.util.base.types import Entry
 
 from tmt.runtime import runtime
@@ -165,7 +167,7 @@ def test_runs_and_inspect_point_from_a_kept_best_to_its_run(
     change_json(base_workspace, 'runs/r/manifest/model/best.json', lambda record: record.update(bpb = 10 ** 400))
     result = run_cli('runs', best)
     assert result.zero() and 'bpb' not in result.stderr and main in result.stderr, result.stderr
-    assert run_cli('train', 'resume', main, '11', '--steps', '1').error('best.json bpb')
+    assert run_cli('train', 'resume', main, '11', '--steps', '1').fails(texts.VAL_NUMBER_BOUNDED('best.json bpb', 10 ** 400, f'<= {sys.float_info.max}'))
     assert [row['status'] for row in json.loads(run_cli('runs', '--format', 'json').stdout)] == ['complete']
 
     # without a record that describes the file, no score is claimed for it

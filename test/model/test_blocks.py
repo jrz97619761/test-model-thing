@@ -12,11 +12,12 @@ from tmt.model.losses import LOSSES, Loss, CEOnlyLoss
 from tmt.model.model import Model
 from tmt.runtime import check
 from tmt.runtime.checkpoint import validate_config
-from tmt.util.base.errors import TMTError
+from tmt.util.base import texts
 from tmt.util.base.types import Entry, Fields
 from tmt.util.configs import VERSION, Config, TMT0Config
 
 from typing import Any
+from types import NoneType
 from collections.abc import Callable
 
 import dataclasses
@@ -107,7 +108,7 @@ def test_block_custom_config():
     assert Block(BLOCK_CONFIG).custom is None
     assert TMT0Block(BLOCK_CONFIG).custom == TMT0Config(spread = 4)
 
-    with pytest.raises(TMTError, match = "block needs a config\\.custom entry of type 'tmt0'"):
+    with helpers.fails(texts.CONFIG_CUSTOM_MISSING('block', 'tmt0')):
         TMT0Block(dataclasses.replace(BLOCK_CONFIG, custom = ()))
 
 @pytest.mark.parametrize('operation', ['commit', 'result', 'restore'])
@@ -116,7 +117,7 @@ def test_block_lazy_validation(operation: str):
     assert block.schema is None
 
     states = mx.zeros((2, ))
-    with pytest.raises(TMTError, match = 'non-matching array shape/dtype'):
+    with helpers.fails(texts.VAL_ARR_SHAPE("Block field name 'states'", (2, ), (4, ))):
         match operation:
             case 'commit': block.commit({'states': states}, {})
             case 'result': block.validate_output(mx.zeros((4, )), mx.zeros((4, )), {'states': states})
@@ -366,8 +367,8 @@ def test_loss_custom_config(monkeypatch: pytest.MonkeyPatch, model_create: helpe
 
 @pytest.mark.parametrize('check', [Model, validate_config], ids = ['model', 'checkpoint'])
 @pytest.mark.parametrize(('block', 'loss', 'message'), [
-    (['noweights'], 'customloss', "loss 'customloss' needs a config\\.custom entry of type 'tmt0'"),
-    (['noweights', 'tmt0'], 'ceonly', "block 'tmt0' needs a config\\.custom entry of type 'tmt0'"),
+    (['noweights'], 'customloss', texts.CONFIG_CUSTOM_MISSING("loss 'customloss'", 'tmt0')),
+    (['noweights', 'tmt0'], 'ceonly', texts.CONFIG_CUSTOM_MISSING("block 'tmt0'", 'tmt0')),
 ], ids = ['loss', 'second-block'])
 def test_custom_config_missing(
     monkeypatch: pytest.MonkeyPatch,
@@ -378,11 +379,11 @@ def test_custom_config_missing(
 
     # noweights reads no custom entry, so only a later block or the loss can fail
     config = helpers.MockConfig().override({'modules.block': block, 'modules.loss': loss, 'core.layers': 2}).config
-    with pytest.raises(TMTError, match = message): check(dataclasses.replace(config, custom = ()))
+    with helpers.fails(message): check(dataclasses.replace(config, custom = ()))
 
 @pytest.mark.parametrize(('blocktype', 'message'), [
-    (Unfrozen, 'Frozen block field name'),
-    (Duplicate, 'Unique block fields')
+    (Unfrozen, texts.VAL_ITER_ELEMENT('Frozen block field name', 'cache', ['cache', 'proj.weight'], True)),
+    (Duplicate, texts.VAL_ITER_LENGTH('Unique block fields', 3, 2))
 ], ids = ['unfrozen', 'duplicate'])
 def test_block_invalid_def(
     monkeypatch: pytest.MonkeyPatch, model_create: helpers.CreateModel,
@@ -390,14 +391,19 @@ def test_block_invalid_def(
 ):
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(blocktype, ''))
 
-    with pytest.raises(TMTError, match = message):
+    with helpers.fails(message):
         model_create({'modules.block': ['invalid']})
 
-@pytest.mark.parametrize(
-    'fault', ['missing', 'shape', 'dtype', 'output'],
-    ids = ['missing-state', 'wrong-state-shape', 'wrong-state-dtype', 'wrong-output-shape']
-)
-def test_block_invalid_fwd(monkeypatch: pytest.MonkeyPatch, model_create: helpers.CreateModel, fault: str):
+@pytest.mark.parametrize(('fault', 'message'), [
+    ('missing', texts.VAL_DICT_DIFF_MISSING('Block field names and values', ['cache'], ['matrix', 'cache'])),
+    ('shape', texts.VAL_ARR_SHAPE("Block field name 'matrix'", (4, ), (4, 4))),
+    ('dtype', texts.VAL_ARR_DTYPE("Block field name 'cache'", mx.float16, mx.float32)),
+    ('output', texts.VAL_ARR_SHAPE('Block output x', (1, 4), (4, ))),
+], ids = ['missing-state', 'wrong-state-shape', 'wrong-state-dtype', 'wrong-output-shape'])
+def test_block_invalid_fwd(
+    monkeypatch: pytest.MonkeyPatch, model_create: helpers.CreateModel,
+    fault: str, message: str
+):
     class Invalid(MatrixCache):
         def __call__(self, inputs: Fields, probe: mx.array):
             output, state, saved = super().__call__(inputs, probe)
@@ -413,16 +419,16 @@ def test_block_invalid_fwd(monkeypatch: pytest.MonkeyPatch, model_create: helper
     monkeypatch.setitem(BLOCKS, 'invalid', Entry(Invalid, ''))
     model: Model = model_create({'modules.block': ['invalid']})
 
-    with pytest.raises(TMTError, match = 'Block'): model.step(mx.array(65), frozen = True)
+    with helpers.fails(message): model.step(mx.array(65), frozen = True)
 
 @pytest.mark.parametrize(('fault', 'message'), [
-    ('missing', 'adjusted gradient'),
-    ('shape', 'adjusted gradient'),
-    ('dtype', 'adjusted gradient'),
-    ('nonarray', 'Expected type'),
-    ('encoder', 'Sparse encoder gradient rows'),
-    ('encoder-type', 'Expected type'),
-    ('trace', 'history')
+    ('missing', texts.VAL_DICT_DIFF_MISSING('adjusted gradient', ['proj.weight'], ['proj.weight'])),
+    ('shape', texts.VAL_ARR_SHAPE("adjusted gradient ('proj.weight')", (1, ), (4, 4))),
+    ('dtype', texts.VAL_ARR_DTYPE("adjusted gradient ('proj.weight')", mx.float16, mx.float32)),
+    ('nonarray', texts.VAL_INSTANCE("adjusted gradient ('proj.weight')", NoneType, mx.array)),
+    ('encoder', texts.VAL_ARR_SHAPE('Sparse encoder gradient rows', (1, ), (1, 4))),
+    ('encoder-type', texts.VAL_INSTANCE('encoder gradient', tuple, EncoderGrad)),
+    ('trace', texts.VAL_ARR_SHAPE("Block field name 'history'", (2, ), (4, )))
 ], ids = [
     'missing-gradient', 'gradient-shape', 'gradient-dtype',
     'non-array-gradient', 'encoder-gradient', 'encoder-type', 'trace-shape'
@@ -450,7 +456,7 @@ def test_block_invalid_bwd(
     model: Model = model_create({'modules.block': ['invalid'], 'core.layers': 2})
     
     monkeypatch.setattr(model.optimizer, 'apply', forbid_call)
-    with pytest.raises(TMTError, match = message): model.train_step((65, 66, False))
+    with helpers.fails(message): model.train_step((65, 66, False))
 
 def test_block_feature_shape(monkeypatch: pytest.MonkeyPatch, block_init: BlockInit):
     from tmt.runtime.benchmark import cola_rollout
@@ -458,7 +464,7 @@ def test_block_feature_shape(monkeypatch: pytest.MonkeyPatch, block_init: BlockI
     model: Model = block_init('matrixcache')
     monkeypatch.setattr(model.blocks[-1], 'features', lambda _: mx.zeros((4, 4)))
 
-    with pytest.raises(TMTError, match = 'CoLA features shape'): cola_rollout(model, b'ABC')
+    with helpers.fails(texts.VAL_ARR_SHAPE('CoLA features', (4, 4), (4, ))): cola_rollout(model, b'ABC')
 
 def test_block_init_step_pure(block_init: BlockInit, model_snapshot: helpers.SnapshotModel):
     def shared(model: Model):

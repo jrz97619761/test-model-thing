@@ -79,23 +79,17 @@ DAMAGE = (errors.TMTError, OSError, KeyError, TypeError, ValueError, AttributeEr
 def number(value: Any) -> float:
     if value is None: return math.nan  # logs hold NaN as null
 
-    validation.number(value)
-    return float(value)
+    return float(validation.Number(value).value)
 
 def whole(value: Any) -> int:
-    validation.number(value, floats = False)
-    validation.bounded(value, 'ge', 0)
-    validation.bounded(value, 'lt', 2 ** 63)
-
-    return value
+    return validation.Number(value).integer().at_least(0).less_than(2 ** 63).value
 
 def logged(folder: Path, name: str, opt_step: int) -> list[dict[str, Any]]:
     '''A log's rows up to opt_step. Later ones describe weights that were never saved.'''
     return [row for row in files.read_jsonl(folder / name) if whole(row.get('opt_step')) <= opt_step]
 
 def recorded_sample(folder: Path, row: dict[str, Any]) -> Sample | None:
-    validation.string(row.get('path'), 'samples.jsonl path')
-    recorded = Path(row['path'])
+    recorded = Path(validation.String(row.get('path'), 'samples.jsonl path').value)
 
     # found by name in this run's own folder, so a moved workspace works and no other file is ever read
     samples = folder.resolve() / 'samples'
@@ -132,7 +126,7 @@ def find(paths: Iterable[types.FilePath]) -> list[Path]:
     found = {}
 
     for path in map(Path, paths):
-        validation.path_exists(path)
+        validation.Path(path).exists()
 
         folders = [records.manifest_dir(path)] if path.is_file() else sorted(manifest_folders(path))
 
@@ -184,7 +178,7 @@ def sweep_scores(sweep: Path, warn: Callable[[str], None]) -> dict[tuple[str, st
 def origin(manifest: dict[str, Any]) -> Origin | None:
     training = manifest['training']
     if training.get('init_seed') is None or training.get('lineage') is None or 'tokenizer' not in manifest: return None
-    validation.seed(training['init_seed'])
+    validation.Number(training['init_seed'], 'Seed').valid_seed()
 
     segments, reached = [], 0
     for segment in training['lineage']:
@@ -217,12 +211,12 @@ def load(folder: Path) -> Run:
         run.step = whole(manifest['progress']['opt']['current'])
         if (params := manifest.get('param_count')) is not None: run.params = whole(params)
 
-        if (seed := manifest['training'].get('init_seed')) is not None: validation.seed(seed)
+        if (seed := manifest['training'].get('init_seed')) is not None: validation.Number(seed, 'Seed').valid_seed()
         run.settings = {**configs.flatten_settings(manifest['model']), 'seed': seed}
 
         sources = manifest.get('environment', {}).get('sources', {})
-        validation.instance(sources, dict, 'manifest.environment.sources')
-        for value in sources.values(): validation.string(value, 'manifest.environment.sources')
+        validation.Mapping(sources, 'manifest.environment.sources')
+        for value in sources.values(): validation.String(value, 'manifest.environment.sources')
         run.sources = sources
 
         run.origin = origin(manifest)
@@ -232,8 +226,7 @@ def load(folder: Path) -> Run:
 
         # a score logged without its data cannot be compared with any other
         if rows and 'data' in rows[-1]:
-            on = rows[-1]['data']
-            validation.string(on, 'eval.jsonl data')
+            on = validation.String(rows[-1]['data'], 'eval.jsonl data').value
             run.eval = Score(scores[-1], on)
 
             # a resume can change the eval data or byte budget
@@ -249,9 +242,7 @@ def load(folder: Path) -> Run:
 
         if samples := logged(folder, 'samples.jsonl', run.step): run.sample = recorded_sample(folder, samples[-1])
 
-        status = manifest['run']['status']
-        validation.string(status, 'manifest.run.status')
-        run.status = status
+        run.status = validation.String(manifest['run']['status'], 'manifest.run.status').value
 
     # one damaged run should not hide the others
     except DAMAGE: run.status = 'unreadable'

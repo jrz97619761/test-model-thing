@@ -41,19 +41,7 @@ def something(**changes: Any) -> Something:
 
 def test_utf8():
     assert files.encode_text('café', 'prompt') == 'café'.encode('utf-8')
-    with pytest.raises(TMTError, match = "Received invalid UTF8 text: prompt"): files.encode_text('\udcff', 'prompt')
-
-@pytest.mark.parametrize(('actual', 'missing', 'extra'), [
-    ({'a': 1, 'b': 2}, True, False),
-    ({}, False, True),
-], ids = ['allow-extra', 'allow-missing'])
-def test_key_difference_flags(actual: dict[str, int], missing: bool, extra: bool):
-    validation.key_difference(actual, ['a'], 'map', missing = missing, extra = extra)
-
-def test_keys():
-    validation.key_optional({'a': 1, 'b': 2}, ['a'], ['b'], 'map')
-    with helpers.fails(texts.VAL_DICT_DIFF_MISSING('map', ['a'], ['a'])): validation.key_optional({'b': 2}, ['a'], ['b'], 'map')
-    with helpers.fails(texts.VAL_DICT_DIFF_EXTRA('map', ['c'], ['a', 'b'])): validation.key_optional({'a': 1, 'c': 3}, ['a'], ['b'], 'map')
+    with helpers.fails(texts.FILES_INVALID_UTF8('prompt')): files.encode_text('\udcff', 'prompt')
 
 def test_passing_checks_build_no_message(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
@@ -61,50 +49,25 @@ def test_passing_checks_build_no_message(
     for name in dir(texts):
         if name.startswith('VAL_'): monkeypatch.setattr(texts, name, forbid_call)
 
-    validation.instance(1, int, 'n')
-    validation.none(None, 'n')
-    validation.equality(1, 1, 'n')
-    validation.finite(1.5)
-    validation.bounded(1, 'eq', 1)
-    validation.positive(1)
-    validation.seed(0)
-    validation.iterable_nonempty([1])
-    validation.iterable_length([1], [2])
-    validation.iterable_elements((1, ), [1])
-    validation.set_comparison({1}, 'eq', {1})
-    validation.key_exists('a', {'a': 1})
-    validation.key_difference({'a': 1}, ['a'], 'map', banned = ['b'])
-    validation.string_publicvar('a')
-    validation.path_dir(mock_workspace.cwd)
-
     Value(1).instance(int).equals(1).not_equals(2).one_of([1]).not_in([2])
     Number(1).integer().finite().positive().nonnegative().greater_than(0).at_least(1).less_than(2).at_most(1).valid_seed()
     String('a').nonempty().length(1).public().valid_filename()
     Iterable([1]).unique().each(Number().positive())
     Mapping({'a': 1}).has('a').keys(['a'], banned = ['b'])
     Array(mx.zeros((2, ))).shape((None, )).dtype(mx.float32).like(mx.zeros((2, )))
-    Path(mock_workspace.cwd).exists().directory().empty().parent().writable().not_checkpoint('a config')
+    Path(mock_workspace.cwd).exists().parent().writable().not_checkpoint('a config')
     Path(mock_workspace.get('absent')).missing().differs_from(mock_workspace.cwd)
     something()
 
-def test_array_shape_itemises_only_a_mismatch(monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall):
-    array = mx.zeros((2, 3))
-
-    with helpers.fails(texts.VAL_ARR_SHAPE('weights', (2, 3), (None, 4), mx.float32, mx.float32)):
-        validation.array_shape(array, (None, 4), mx.float32, 'weights')
-
-    monkeypatch.setattr(validation, 'expectall', forbid_call)
-    validation.array_shape(array, (None, 3), mx.float32, 'weights')
-
 def test_error_str_has_no_markup():
-    with pytest.raises(TMTError) as info: validation.positive(-1, 'Loss')
+    with pytest.raises(TMTError) as info: Number(-1, 'Loss').positive()
 
     assert str(info.value) == 'Expected positive number > 0 for Loss, instead of nonpositive number -1'
     assert '[bold]' in info.value.format_message()
 
 @pytest.mark.parametrize('check', [
-    validation.path_exists,
-    lambda text: validation.key_difference({text: 1}, [], 'config'),
+    lambda text: Path(text).exists(),
+    lambda text: Mapping({text: 1}, 'config').keys([]),
 ], ids = ['received', 'expected'])
 @pytest.mark.parametrize('text', [
     'data/[ab].tx', 'data/[/x]*', 'x\\[red]', 'end\\'
@@ -121,12 +84,12 @@ def test_error_prints_user_text_as_typed(
     assert text in capsys.readouterr().err
 
 def test_checks_accept_mixed_types():
-    validation.iterable_elements(('a', ), ['a', 1])
-    validation.key_difference({'a': 0, 1: 0}, ['a', 1], 'map')
+    Value('a').one_of(['a', 1])
+    Mapping({'a': 0, 1: 0}).keys(['a', 1])
 
-    with helpers.fails(texts.VAL_ITER_ELEMENT('Element', 'z', ['a', 1], False)): validation.iterable_elements(('z', ), ['a', 1])
-    with helpers.fails(texts.VAL_DICT_DIFF_EXTRA('map', ['b', 1], [])): validation.key_difference({'b': 0, 1: 0}, [], 'map')
-    with helpers.fails(texts.VAL_DICT_DIFF_MISSING('map', ['a', 1], ['a', 1])): validation.key_difference({}, ['a', 1], 'map')
+    with helpers.fails(texts.VAL_ITER_ELEMENT('n', 'z', ['a', 1], False)): Value('z', 'n').one_of(['a', 1])
+    with helpers.fails(texts.VAL_DICT_DIFF_EXTRA('map', ['b', 1], [])): Mapping({'b': 0, 1: 0}, 'map').keys([])
+    with helpers.fails(texts.VAL_DICT_DIFF_MISSING('map', ['a', 1], ['a', 1])): Mapping({}, 'map').keys(['a', 1])
 
 # chained checks
 
@@ -145,7 +108,7 @@ def test_validated_accepts(name: str):
     ({'text': ''}, texts.VAL_ITER_NONEMPTY('Something.text', False)),
     ({'nested': {'size': 2}}, texts.VAL_INSTANCE('Something.nested', dict, Nested)),
     ({'array': [0.0]}, texts.VAL_INSTANCE('Something.array', list, mx.array)),
-    ({'array': mx.zeros((2, ), dtype = mx.int32)}, texts.VAL_ARR_SHAPE('Something.array', (2, ), (2, ), mx.int32, mx.float32)),
+    ({'array': mx.zeros((2, ), dtype = mx.int32)}, texts.VAL_ARR_DTYPE('Something.array', mx.int32, mx.float32)),
     ({'inside': 0}, texts.VAL_NUMBER_POSITIVE('Something.inside', 0, True)),
     ({'outside': 0}, texts.VAL_NUMBER_POSITIVE('Something.outside', 0, True)),
     ({'outside': 1.5}, texts.VAL_INSTANCE('Something.outside', float, int | None)),
@@ -218,16 +181,16 @@ ARRAY = mx.zeros((2, 3))
     ),
 
     (lambda v: Array(v, 'n'), ARRAY, [1], texts.VAL_INSTANCE('n', list, mx.array)),
-    (lambda v: Array(v, 'n').shape((None, 3)), ARRAY, ARRAY.T, texts.VAL_ARR_SHAPE('n', (3, 2), (None, 3), mx.float32, mx.float32)),
-    (lambda v: Array(v, 'n').shape((2, 3)), ARRAY, ARRAY[0], texts.VAL_ARR_SHAPE('n', (3, ), (2, 3), mx.float32, mx.float32)),
+    (lambda v: Array(v, 'n').shape((None, 3)), ARRAY, ARRAY.T, texts.VAL_ARR_SHAPE('n', (3, 2), (None, 3))),
+    (lambda v: Array(v, 'n').shape((2, 3)), ARRAY, ARRAY[0], texts.VAL_ARR_SHAPE('n', (3, ), (2, 3))),
     (
         lambda v: Array(v, 'n').dtype(mx.float32),
-        ARRAY, ARRAY.astype(mx.int32), texts.VAL_ARR_SHAPE('n', (2, 3), (2, 3), mx.int32, mx.float32)
+        ARRAY, ARRAY.astype(mx.int32), texts.VAL_ARR_DTYPE('n', mx.int32, mx.float32)
     ),
-    (lambda v: Array(v, 'n').like(ARRAY), ARRAY + 1, ARRAY.T, texts.VAL_ARR_SHAPE('n', (3, 2), (2, 3), mx.float32, mx.float32)),
+    (lambda v: Array(v, 'n').like(ARRAY), ARRAY + 1, ARRAY.T, texts.VAL_ARR_SHAPE('n', (3, 2), (2, 3))),
     (
         lambda v: Array(v, 'n').like(ARRAY),
-        ARRAY + 1, ARRAY.astype(mx.int32), texts.VAL_ARR_SHAPE('n', (2, 3), (2, 3), mx.int32, mx.float32)
+        ARRAY + 1, ARRAY.astype(mx.int32), texts.VAL_ARR_DTYPE('n', mx.int32, mx.float32)
     ),
 
     (lambda v: Path(v, 'n'), 'a', 1, texts.VAL_INSTANCE('n', int, str | os.PathLike)),
@@ -249,9 +212,6 @@ def test_checks(check: Callable[[Any], Any], valid: Any, invalid: Any, message: 
     (lambda path: path.missing(), 'absent', 'file', texts.VAL_PATH_NOTEXISTS),
     (lambda path: path.file(), 'file', 'empty', texts.VAL_PATH_NOTFILE),
     (lambda path: path.file(), 'file', 'absent', texts.VAL_PATH_EXISTS),
-    (lambda path: path.directory(), 'empty', 'file', texts.VAL_PATH_NOTDIR),
-    (lambda path: path.directory(), 'empty', 'absent', texts.VAL_PATH_EXISTS),
-    (lambda path: path.empty(), 'empty', '', texts.VAL_PATH_EMPTY),
     (lambda path: path.parent(), 'absent', 'absent/file', texts.VAL_PATH_PARENT),
     (lambda path: path.writable(), 'empty/file', 'locked/file', lambda path: texts.VAL_PATH_UNWRITABLE(path.resolve().parent)),
     (lambda path: path.differs_from(path.value.with_name('file')), 'absent', 'file', texts.VAL_PATH_OUTPUT),
@@ -260,8 +220,7 @@ def test_checks(check: Callable[[Any], Any], valid: Any, invalid: Any, message: 
         'model.json', 'model.safetensors', lambda path: texts.VAL_PATH_CHECKPOINT(path, 'a config')
     ),
 ], ids = [
-    'exists', 'missing', 'file', 'file-absent', 'directory', 'directory-absent', 'empty', 'parent', 'writable',
-    'differs-from', 'not-checkpoint'
+    'exists', 'missing', 'file', 'file-absent', 'parent', 'writable', 'differs-from', 'not-checkpoint'
 ])
 def test_path_checks(
     mock_workspace: helpers.MockWorkspace,

@@ -43,8 +43,7 @@ class Section(validation.Validated):
         hints = typing.get_type_hints(cls)
         names = [field.name for field in dataclasses.fields(cls)]
 
-        validation.instance(data, dict, name)
-        validation.key_optional(data, [key for key in names if key not in cls.optional], cls.optional, name)
+        validation.Mapping(data, name).keys([key for key in names if key not in cls.optional], cls.optional)
 
         values = {key: parse_value(hints[key], data[key], f'{name}.{key}') for key in names if key in data}
 
@@ -87,7 +86,7 @@ def parse_value(hint: Any, value: Any, name: str) -> Any:
 
     # a tuple[item, ...] setting is a JSON list
     if typing.get_origin(hint) is tuple:
-        validation.instance(value, list, name)
+        validation.Value(value, name).instance(list)
         item, _ = typing.get_args(hint)
         return tuple(parse_value(item, entry, f'{name}[{index}]') for index, entry in enumerate(value))
 
@@ -150,15 +149,14 @@ class TMT0Config(CustomConfig):
 CUSTOM: dict[str, type[CustomConfig]] = {cls.type: cls for cls in (TMT0Config, )}
 
 def parse_custom(data: Any) -> tuple[CustomConfig, ...]:
-    validation.instance(data, list, 'config.custom')
+    validation.Value(data, 'config.custom').instance(list)
 
     entries = []
     for index, entry in enumerate(data):
         name = f'config.custom[{index}]'
 
-        validation.instance(entry, dict, name)
-        validation.key_difference(entry, ['type', 'data'], name)
-        validation.instance(entry['type'], str, f'{name}.type')
+        validation.Mapping(entry, name).keys(['type', 'data'])
+        validation.String(entry['type'], f'{name}.type')
         validation.require(entry['type'] in CUSTOM, lambda: texts.CONFIG_CUSTOM_UNKNOWN(f'{name}.type', entry['type'], CUSTOM))
 
         entries.append(CUSTOM[entry['type']].parse(entry['data']))
@@ -178,8 +176,7 @@ class Config(Section, label = 'config'):
 
     @classmethod
     def parse(cls, data: Any) -> Config:
-        validation.instance(data, dict, 'config')
-        validation.key_optional(data, ['core', 'hparams', 'modules'], ['custom'], 'config')
+        validation.Mapping(data, 'config').keys(['core', 'hparams', 'modules'], ['custom'])
 
         return cls(
             Core.parse(data['core']),
@@ -243,24 +240,24 @@ type Grid = dict[str, Any]
 def grid_axis(path: SettingPath, values: Any, setting: Any = None) -> GridAxis:
     name = '.'.join(path)
 
-    validation.instance(values, list, f'sweep grid axis {name!r}')
-    validation.require(values, f'sweep grid axis {name!r} must be nonempty')
+    validation.Value(values, f'sweep grid axis {name!r}').instance(list)
+    validation.Iterable(values, f'sweep grid axis {name!r}').nonempty()
 
     # a list setting such as modules.block sweeps whole lists: [['tmt0'], ['tmt0', 'swa']]
     if isinstance(setting, list):
         validation.require(
             all(isinstance(item, list) for item in values),
-            f'sweep grid axis {name!r} should hold lists, one per candidate, such as [{setting!r}]'
+            lambda: texts.CONFIG_GRID_LISTS(name, setting)
         )
 
     return values
 
 def grid_section(node: Any, settings: dict[str, Any], path: SettingPath) -> GridAxes:
-    validation.instance(node, dict, f'sweep grid section {'.'.join(path)!r}')
+    validation.Mapping(node, f'sweep grid section {'.'.join(path)!r}')
     axes: GridAxes = {}
 
     for key, value in node.items():
-        validation.instance(key, str, 'sweep grid key')
+        validation.String(key, 'sweep grid key')
         subpath = (*path, key)
 
         # a misspelled key would otherwise sweep nothing, and every candidate would match
@@ -272,7 +269,7 @@ def grid_section(node: Any, settings: dict[str, Any], path: SettingPath) -> Grid
     return axes
 
 def grid_custom(entries: Any, config: Config) -> GridAxes:
-    validation.instance(entries, list, 'sweep grid custom')
+    validation.Value(entries, 'sweep grid custom').instance(list)
 
     settings = all_settings(config)['custom']
     axes: GridAxes = {}
@@ -280,9 +277,8 @@ def grid_custom(entries: Any, config: Config) -> GridAxes:
     for index, entry in enumerate(entries):
         name = f'sweep grid custom[{index}]'
 
-        validation.instance(entry, dict, name)
-        validation.key_difference(entry, ['type', 'data'], name)
-        validation.instance(entry['type'], str, f'{name}.type')
+        validation.Mapping(entry, name).keys(['type', 'data'])
+        validation.String(entry['type'], f'{name}.type')
         validation.require(entry['type'] in settings, lambda: texts.CONFIG_GRID_CUSTOM(name, entry['type']))
 
         axes.update(grid_section(entry['data'], settings[entry['type']], ('custom', entry['type'])))
@@ -292,13 +288,13 @@ def grid_custom(entries: Any, config: Config) -> GridAxes:
 def grid_axes(grid: Any, config: Config) -> GridAxes:
     '''The grid's axes by path. A grid has model.json's shape with a list of values at each swept setting, and a top-level seed list.'''
 
-    validation.instance(grid, dict, 'sweep grid')
+    validation.Mapping(grid, 'sweep grid')
 
     settings = all_settings(config)
     axes: GridAxes = {}
 
     for key, value in grid.items():
-        validation.instance(key, str, 'sweep grid key')
+        validation.String(key, 'sweep grid key')
 
         if key == 'seed': axes[('seed', )] = grid_axis(('seed', ), value)
         elif key == 'custom': axes.update(grid_custom(value, config))
@@ -329,13 +325,13 @@ def create_grid(configs: Iterable[Config], seeds: Iterable[int] = (), sections: 
     `sections` limits the grid to those sections, and leaves the rest to the sweep's model.json.'''
 
     configs = list(configs)
-    validation.iterable_nonempty(configs, 'configs for a sweep grid')
+    validation.Iterable(configs, 'configs for a sweep grid').nonempty()
 
     grid = merge_settings([all_settings(config) for config in configs])
 
     if sections is not None:
         sections = list(sections)
-        validation.iterable_elements(sections, grid, 'sweep grid section')
+        validation.Iterable(sections, 'sweep grid section').each(validation.Value().one_of(grid))
         grid = {key: grid[key] for key in sections}
 
     if 'custom' in grid: grid['custom'] = [{'type': name, 'data': data} for name, data in grid['custom'].items()]

@@ -7,6 +7,8 @@ import pytest
 
 import helpers.util as helpers
 
+from tmt.util.base import texts
+
 if TYPE_CHECKING:
     import mlx.core as mx
     from tmt.model.tokenizers import Tokenizer
@@ -57,25 +59,23 @@ def evaluation_model() -> EvaluationModelFactory:
     return create
 
 @pytest.mark.parametrize(('documents', 'windows', 'merges', 'message'), [
-    ([b'ab'], (0,), None, 'positive number > 0 for BPB eval window'),
-    ([b'ab'], (1, 0), None, 'positive number > 0 for BPB eval window'),
-    ([], (), None, 'BPB eval byte pair targets'),
-    ([b''], (), None, 'BPB eval byte pair targets'),
-    ([b'a', b'b'], (), None, 'BPB eval byte pair targets'),
-    ([b'ab'], (), [[97, 98]], 'BPB eval byte pair targets'),
+    ([b'ab'], (0,), None, texts.VAL_NUMBER_POSITIVE('BPB eval window[0]', 0, True)),
+    ([b'ab'], (1, 0), None, texts.VAL_NUMBER_POSITIVE('BPB eval window[1]', 0, True)),
+    ([], (), None, texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets', False)),
+    ([b''], (), None, texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets', False)),
+    ([b'a', b'b'], (), None, texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets', False)),
+    ([b'ab'], (), [[97, 98]], texts.VAL_ITER_NONEMPTY('BPB eval byte pair targets', False)),
 ], ids = ['zero-window', 'mixed-windows', 'no-documents', 'empty', 'single-bytes', 'one-merged-token'])
 def test_bpb_rejects_invalid_before_model_work(
     evaluation_model: EvaluationModelFactory, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
     documents: list[bytes], windows: tuple[int, ...], merges: list[list[int]] | None, message: str
 ):
     from tmt.runtime.benchmark import bpb_score
-    from tmt.util.base.errors import TMTError
-
 
     model = evaluation_model(merges)
     monkeypatch.setattr(model, 'snapshot', forbid_call)
     monkeypatch.setattr(model, 'step', forbid_call)
-    with pytest.raises(TMTError, match = message):
+    with helpers.fails(message):
         bpb_score(model, documents, windows)
 
 def test_bpb_uniform_byte_score(evaluation_model: EvaluationModelFactory):
@@ -212,27 +212,26 @@ def test_cola_preserves_sentence_bytes(mock_workspace: helpers.MockWorkspace):
     assert cola_load(data) == [('  café  '.encode(), 1), (b'beta', 0)]
 
 @pytest.mark.parametrize(('text', 'message'), [
-    ('', 'number within bounds >= 2'),
-    ('\n  \n', 'number within bounds >= 2'),
-    ('src\t1\tx\tone\n', 'number within bounds >= 2'),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\n', 'CoLA row 4 should have 4 tab-separated columns .*, not 3 .in .*cola.tsv'),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\tmore\textra\n', 'CoLA row 4 should have 4 tab-separated columns .*, not 5'),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\tmore\t\n', 'CoLA row 4 should have 4 tab-separated columns .*, not 5'),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\n\tsrc\t1\tx\tmore\n', 'CoLA row 4 should have 4 tab-separated columns .*, not 5'),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t\n', 'CoLA row sentence'),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t   \n', 'CoLA row sentence'),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t2\tx\tthree\n', '(?s)CoLA row label.*cola.tsv'),
-    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\tno\tx\tthree\n', 'CoLA row label'),
-    ('src\t1\tx\tcafé\nsrc\t0\tx\ttwo\n'.encode('latin-1'), 'Received invalid UTF8 text:'),
+    ('', texts.VAL_NUMBER_BOUNDED('CoLA data 4-column row count', 0, '>= 2')),
+    ('\n  \n', texts.VAL_NUMBER_BOUNDED('CoLA data 4-column row count', 0, '>= 2')),
+    ('src\t1\tx\tone\n', texts.VAL_NUMBER_BOUNDED('CoLA data 4-column row count', 1, '>= 2')),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\n', texts.COLA_COLUMNS(4, 3)),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\tmore\textra\n', texts.COLA_COLUMNS(4, 5)),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\tmore\t\n', texts.COLA_COLUMNS(4, 5)),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\n\tsrc\t1\tx\tmore\n', texts.COLA_COLUMNS(4, 5)),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t\n', texts.VAL_ITER_NONEMPTY('CoLA row sentence', False)),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t1\tx\t   \n', texts.VAL_ITER_NONEMPTY('CoLA row sentence', False)),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\t2\tx\tthree\n', texts.VAL_ITER_ELEMENT('CoLA row label', 2, (0, 1), False)),
+    ('src\t1\tx\tone\n\nsrc\t0\tx\ttwo\nsrc\tno\tx\tthree\n', texts.COLA_LABEL('no')),
+    ('src\t1\tx\tcafé\nsrc\t0\tx\ttwo\n'.encode('latin-1'), texts.FILES_INVALID_UTF8('')),
 ], ids=['empty', 'blank-lines', 'one-row', 'three-fields', 'embedded-tab', 'trailing-tab', 'leading-tab', 'empty-sentence', 'blank-sentence', 'label-2', 'label-text', 'latin-1'])
 def test_cola_rejects_malformed_rows(mock_workspace: helpers.MockWorkspace, text: str | bytes, message: str):
     from tmt.runtime.benchmark import cola_load
-    from tmt.util.base.errors import TMTError
 
     data = mock_workspace.get('cola.tsv')
     mock_workspace.write('cola.tsv', text if isinstance(text, bytes) else text.encode('utf-8'))
-    with pytest.raises(TMTError, match = message):
-        cola_load(data)
+    with helpers.fails(message) as error: cola_load(data)
+    if 'CoLA row' in message: assert str(error.value).endswith(f'(in {data})')
 
 def test_cola_missing_file(mock_workspace: helpers.MockWorkspace):
     from tmt.runtime.benchmark import cola_load
@@ -240,15 +239,15 @@ def test_cola_missing_file(mock_workspace: helpers.MockWorkspace):
         cola_load(mock_workspace.get('missing.tsv'))
 
 @pytest.mark.parametrize(('seed', 'epochs', 'split', 'message'), [
-    (-1, 1, 0.5, 'Seed'),
-    (2**64, 1, 0.5, 'Seed'),
-    (11, 0, 0.5, 'Epochs'),
-    (11, -1, 0.5, 'Epochs'),
-    (11, 1, -0.1, 'Split'),
-    (11, 1, 1.1, 'Split'),
-    (11, 1, float('nan'), 'Split'),
-    (11, 0, -0.1, 'Split'),
-    (-1, 0, -0.1, 'Seed'),
+    (-1, 1, 0.5, texts.VAL_NUMBER_SEED('Seed', -1)),
+    (2**64, 1, 0.5, texts.VAL_NUMBER_SEED('Seed', 2**64)),
+    (11, 0, 0.5, texts.VAL_NUMBER_POSITIVE('Epochs', 0, True)),
+    (11, -1, 0.5, texts.VAL_NUMBER_POSITIVE('Epochs', -1, True)),
+    (11, 1, -0.1, texts.VAL_NUMBER_POSITIVE('Split', -0.1, False)),
+    (11, 1, 1.1, texts.VAL_NUMBER_BOUNDED('Split', 1.1, '<= 1')),
+    (11, 1, float('nan'), texts.VAL_NUMBER_POSITIVE('Split', float('nan'), False)),
+    (11, 0, -0.1, texts.VAL_NUMBER_POSITIVE('Split', -0.1, False)),
+    (-1, 0, -0.1, texts.VAL_NUMBER_SEED('Seed', -1)),
 ], ids=['seed-low', 'seed-high', 'epochs-zero', 'epochs-negative', 'split-low', 'split-high', 'split-nan', 'split-before-epochs', 'seed-before-split'])
 def test_benchmark_validates_before_freeze(
     mock_workspace: helpers.MockWorkspace, forbid_call: helpers.ForbidCall,
@@ -256,7 +255,6 @@ def test_benchmark_validates_before_freeze(
 ):
     from types import SimpleNamespace
     from tmt.runtime.benchmark import benchmark
-    from tmt.util.base.errors import TMTError
 
-    with pytest.raises(TMTError, match = message):
+    with helpers.fails(message):
         benchmark(SimpleNamespace(freeze = forbid_call), mock_workspace.get('missing.tsv'), seed, epochs, split)

@@ -9,6 +9,7 @@ import helpers.util as helpers
 from helpers.cli import COLA
 
 from tmt.runtime import runtime
+from tmt.util.base import texts
 
 ## eval ##
 
@@ -28,26 +29,27 @@ def test_eval_empty_targets(
     base_workspace.write('short.bin', b'x')
 
     result = run_cli('bench', 'eval', str(checkpoint), 'missing.json', '--data', 'short.bin')
-    assert result.error('for Byte documents')
+    assert result.fails(texts.VAL_NUMBER_POSITIVE("Byte documents (eval glob 'short.bin', byte budget 8192)", 0, True))
 
     assert not base_workspace.exists('missing.json')
 
-@pytest.mark.parametrize(('extra', 'fragment'), [
-    (('--length', '0'), '--length'), (('--window', '1', '--window', '0'), '--window'),
-    (('--length', '1'), 'Expected positive number > 0 for Byte documents (eval glob \'eval.bin\', byte budget 1)'),
+@pytest.mark.parametrize(('extra', 'message'), [
+    (('--length', '0'), texts.VAL_NUMBER_POSITIVE('--length', 0, True)),
+    (('--window', '1', '--window', '0'), texts.VAL_NUMBER_POSITIVE('--window', 0, True)),
+    (('--length', '1'), texts.VAL_NUMBER_POSITIVE("Byte documents (eval glob 'eval.bin', byte budget 1)", 0, True)),
 ], ids = ['length', 'window', 'budget'])
 def test_eval_invalid_options(
     base_workspace: helpers.MockWorkspace, checkpoint: Path,
     run_cli: helpers.CLIFixture,
     monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    extra: helpers.CLIArgs, fragment: str
+    extra: helpers.CLIArgs, message: str
 ):
     from tmt.runtime import checkpoint as checkpoint_tmt
 
     monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
 
     result = run_cli('bench', 'eval', str(checkpoint), base_workspace.score, '--data', 'eval.bin', *extra)
-    assert result.error(fragment)
+    assert result.fails(message), result.stderr
 
     assert not base_workspace.exists(base_workspace.score)
 
@@ -85,18 +87,18 @@ def test_bench_dispatch(
     assert source['checkpoint'] == str(checkpoint.resolve()) and source['opt_step'] == 0
     assert (source['seed'], source['epochs'], source['split']) == expected[1:]
 
-@pytest.mark.parametrize(('extra', 'fragment'), [
-    (('--epochs', '0'), 'Expected positive number > 0 for --epochs'),
-    (('--split', '-0.1'), 'Expected number within bounds >= 0 for --split'),
-    (('--split', '1.5'), 'Expected number within bounds <= 1 for --split'),
-    (('--split', 'nan'), 'Expected finite number (neither infinity nor NaN) for --split'),
-    (('--data', 'missing.tsv'), 'Received nonexistent path: missing.tsv'),
+@pytest.mark.parametrize(('extra', 'message'), [
+    (('--epochs', '0'), texts.VAL_NUMBER_POSITIVE('--epochs', 0, True)),
+    (('--split', '-0.1'), texts.VAL_NUMBER_BOUNDED('--split', -0.1, '>= 0')),
+    (('--split', '1.5'), texts.VAL_NUMBER_BOUNDED('--split', 1.5, '<= 1')),
+    (('--split', 'nan'), texts.VAL_NUMBER_FINITE('--split', float('nan'))),
+    (('--data', 'missing.tsv'), texts.VAL_PATH_EXISTS('missing.tsv')),
 ], ids = ['epochs', 'split-low', 'split-high', 'split-nan', 'missing-cola'])
 def test_bench_invalid_options(
     base_workspace: helpers.MockWorkspace, checkpoint: Path,
     run_cli: helpers.CLIFixture,
     monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    extra: helpers.CLIArgs, fragment: str
+    extra: helpers.CLIArgs, message: str
 ):
     from tmt.runtime import checkpoint as checkpoint_tmt
 
@@ -107,32 +109,32 @@ def test_bench_invalid_options(
     monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
 
     result = run_cli('bench', 'bench', str(checkpoint), base_workspace.score, '11', *extra)
-    assert result.error(fragment)
+    assert result.fails(message), result.stderr
 
     assert not base_workspace.exists(base_workspace.score)
 
 ## generate ##
 
-@pytest.mark.parametrize(('prompt', 'extra', 'fragment'), [
-    ('', (), 'Expected array which is nonempty for PROMPT'),
-    ('\udcff', (), 'Caught an exception of type UnicodeEncodeError: Received invalid UTF8 text:'),
-    ('prompt', ('--length=-1', ), 'Expected nonnegative number >= 0 for --length'),
-    ('prompt', ('--temp=nan', ), 'Expected finite number (neither infinity nor NaN) for --temp'),
-    ('prompt', ('--temp=inf', ), 'Expected finite number (neither infinity nor NaN) for --temp'),
-    ('prompt', ('--temp=-inf', ), 'Expected finite number (neither infinity nor NaN) for --temp'),
+@pytest.mark.parametrize(('prompt', 'extra', 'message'), [
+    ('', (), texts.VAL_ITER_NONEMPTY('PROMPT', False)),
+    ('\udcff', (), texts.VAL_TRYCATCH(UnicodeEncodeError('utf-8', '', 0, 0, ''), texts.FILES_INVALID_UTF8('PROMPT'))),
+    ('prompt', ('--length=-1', ), texts.VAL_NUMBER_POSITIVE('--length', -1, False)),
+    ('prompt', ('--temp=nan', ), texts.VAL_NUMBER_FINITE('--temp', float('nan'))),
+    ('prompt', ('--temp=inf', ), texts.VAL_NUMBER_FINITE('--temp', float('inf'))),
+    ('prompt', ('--temp=-inf', ), texts.VAL_NUMBER_FINITE('--temp', float('-inf'))),
 ], ids = ['empty', 'utf8', 'length', 'nan', 'inf', '-inf'])
 def test_generate_invalid_options(
     base_workspace: helpers.MockWorkspace, checkpoint: Path,
     run_cli: helpers.CLIFixture,
     monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    prompt: str, extra: helpers.CLIArgs, fragment: str
+    prompt: str, extra: helpers.CLIArgs, message: str
 ):
     from tmt.runtime import checkpoint as checkpoint_tmt
 
     monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
 
     result = run_cli('generate', str(checkpoint), 'out.bin', prompt, '11', *extra)
-    assert result.error(fragment)
+    assert result.fails(message), result.stderr
 
     assert not base_workspace.exists('out.bin')
 

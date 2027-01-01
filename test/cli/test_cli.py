@@ -9,6 +9,7 @@ import helpers.util as helpers
 from helpers.cli import COLA, start_run
 
 from tmt.runtime import runtime, sweep
+from tmt.util.base import texts
 
 ## tokenizer ##
 
@@ -49,20 +50,20 @@ def test_tokenizer_convert(
 
     assert json.loads(mock_workspace.read('merges.json')) == {'merges': [[97, 98]]}
 
-@pytest.mark.parametrize(('format', 'contents', 'fragment'), [
-    ('huggingface', b'{"model": {"type": "WordPiece", "merges": ["a b"]}}', 'instead of unequal objects WordPiece != BPE'),
-    ('huggingface', b'{"model": {"type": "BPE", "merges": []}}', 'for merges in tokenizer file bad, instead of array which is empty'),
-    ('tiktoken', b'not valid ranks', 'Invalid tiktoken rank file'),
-    ('tiktoken', b'\xff\xfe 0\n', 'Received invalid UTF8 text: bad'),
+@pytest.mark.parametrize(('format', 'contents', 'message'), [
+    ('huggingface', b'{"model": {"type": "WordPiece", "merges": ["a b"]}}', texts.VAL_EQUALITY('HF tokenizer type', 'WordPiece', 'BPE', False)),
+    ('huggingface', b'{"model": {"type": "BPE", "merges": []}}', texts.VAL_ITER_NONEMPTY('merges in tokenizer file bad', False)),
+    ('tiktoken', b'not valid ranks', texts.TIKTOKEN_INVALID()),
+    ('tiktoken', b'\xff\xfe 0\n', texts.FILES_INVALID_UTF8('bad')),
 ], ids = ['wordpiece', 'empty', 'ranks', 'binary'])
 def test_tokenizer_convert_invalid(
     mock_workspace: helpers.MockWorkspace, run_cli: helpers.CLIFixture,
-    format: str, contents: bytes, fragment: str
+    format: str, contents: bytes, message: str
 ):
     mock_workspace.write('bad', contents)
 
     result = run_cli('tokenizer', 'convert', format, 'bad', 'out.json')
-    assert result.error(fragment)
+    assert result.fails(message), result.stderr
     assert result.notraceback()
 
     assert not mock_workspace.exists('out.json')
@@ -91,7 +92,7 @@ def test_config_grid(base_workspace: helpers.MockWorkspace, run_cli: helpers.CLI
     grid = json.loads(run_cli('config', 'grid', 'model.json', 'faster.json').stdout)
     assert grid['hparams']['opt']['rate'] == [mock.config.hparams.opt.rate, 0.1]
 
-    assert run_cli('config', 'grid', 'model.json', '--seed', '-1').error('--seed')
+    assert run_cli('config', 'grid', 'model.json', '--seed', '-1').fails(texts.VAL_NUMBER_SEED('--seed', -1))
 
 ## inputs, over several commands ##
 
@@ -125,7 +126,7 @@ def test_cli_missing_glob(
     before = sorted(mock_workspace.rglob('*'))
     
     result = run_cli(*command)
-    assert result.error(f'Received glob {role} with no matching files: data/{role}/**')
+    assert result.fails(texts.VAL_GLOB_NONE(role, f'data/{role}/**'))
 
     assert sorted(mock_workspace.rglob('*')) == before
 
@@ -148,7 +149,7 @@ def test_cli_empty_glob(
     before = sorted(base_workspace.rglob('*'))
 
     result = run_cli(*command, *data)
-    assert result.error(f'Received glob {role} with only empty files: empty/**')
+    assert result.fails(texts.VAL_GLOB_EMPTY(role, 'empty/**'))
 
     assert sorted(base_workspace.rglob('*')) == before
 
@@ -167,7 +168,7 @@ def test_seed_rejected_before_checkpoint_load(
     monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
 
     result = run_cli(*command, '--', str(checkpoint), *rest, seed)
-    assert result.error('seed')
+    assert result.fails(texts.VAL_NUMBER_SEED('Seed', int(seed)))
 
     assert not base_workspace.exists('out')
 
@@ -190,7 +191,7 @@ def test_output_existing_checkpoint(
     monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
 
     result = run_cli(*(str(checkpoint) if part == '{}' else part for part in command))
-    assert result.error('identical source and output paths')
+    assert result.fails(texts.VAL_PATH_OUTPUT(base_workspace.checkpoint))
 
     assert base_workspace.read(base_workspace.checkpoint, binary = True) == original
 
@@ -210,7 +211,7 @@ def test_output_invalid_parent(
     monkeypatch.setattr(checkpoint_tmt, 'load', forbid_call)
     
     result = run_cli(*(str(checkpoint) if part == '{}' else part for part in command))
-    assert result.error('path with invalid parent directory')
+    assert result.fails(texts.VAL_PATH_PARENT(command[command.index('{}') + 1]))
 
 @pytest.mark.parametrize(('command', 'kept'), [
     (('bench', 'eval', '{}', 'eval.bin', '--data', 'eval.*'), 'eval.bin'),
@@ -226,7 +227,7 @@ def test_output_existing_data(
     before = base_workspace.read(kept, binary = True)
 
     result = run_cli(*(str(base_workspace.get('runs/r/model.safetensors')) if part == '{}' else part for part in command))
-    assert result.error('is a data file, which would be overwritten'), result.stderr
+    assert result.fails(texts.OUTPUT_IS_DATA(kept)), result.stderr
 
     assert base_workspace.read(kept, binary = True) == before
 
@@ -237,7 +238,7 @@ def test_output_keeps_a_copy_of_the_training_data(base_workspace: helpers.MockWo
     base_workspace.write('copy.bin', base_workspace.read('train.bin', binary = True))
 
     result = run_cli('generate', 'runs/r/model.safetensors', 'copy.bin', 'x', '11')
-    assert result.error('holds the same bytes as a data file of the checkpoint'), result.stderr
+    assert result.fails(texts.OUTPUT_SAME_BYTES('copy.bin')), result.stderr
     assert base_workspace.read('copy.bin', binary = True) == b'abcd'
 
 def test_generate_damaged_manifest_guards_an_existing_output(

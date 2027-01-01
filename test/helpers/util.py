@@ -82,6 +82,10 @@ class CLIResult(NamedTuple):
     def error(self, err: str, code: int = 1) -> bool:
         '''Shortcut for ```CLIResult.check(CLIResult(code, stderr = err)).```'''
         return self.check(CLIResult(code, stderr = err))
+
+    def fails(self, message: str) -> bool:
+        '''```CLIResult.error``` for a message that a template in texts.py makes.'''
+        return self.error(texts.strip_markup(message))
     
 type CLIFixture = Callable[..., CLIResult]
 

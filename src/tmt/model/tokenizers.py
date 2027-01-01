@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from tmt.util import validation, files
-from tmt.util.base import types
+from tmt.util.base import types, texts
 
 from typing import Any, Iterable, Sequence
 
@@ -146,7 +146,7 @@ class BPEConverter:
         validation.String(config, 'Tiktoken rank file')
         conf: str = config
 
-        with validation.trycatch(ValueError, 'Invalid tiktoken rank file'):
+        with validation.trycatch(ValueError, texts.TIKTOKEN_INVALID()):
             rows = [line.split() for line in conf.splitlines() if line]
             ranked = sorted(
                 (int(rank), base64.b64decode(token, validate = True))

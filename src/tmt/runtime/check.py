@@ -285,7 +285,7 @@ def check(
     config: configs.Config, merges: tokenizers.Merges | None = None, steps: int = 256, traces: bool = False,
     callback: progress.Callback = progress.ignore
 ) -> dict[str, Any]:
-    validation.positive(steps, 'Check steps')
+    validation.Number(steps, 'Check steps').positive()
 
     result: dict[str, Any] = {
         'stack': list(config.stack), 'pattern': list(config.modules.block), 'loss': config.modules.loss, 'findings': []

@@ -187,32 +187,31 @@ def check_training(
     seed: int, intervals: configs.Intervals, sample: configs.Sampling, length: int, steps: int,
     time_limit: float | None = None
 ) -> None:
-    validation.seed(seed)
+    validation.Number(seed, 'Seed').valid_seed()
     if time_limit is not None:
-        validation.finite(time_limit, '--time-limit')
-        validation.positive(time_limit, '--time-limit')
+        validation.Number(time_limit, '--time-limit').finite().positive()
 
-    validation.positive(steps, '--steps')
-    validation.positive(length, '--length')
+    validation.Number(steps, '--steps').positive()
+    validation.Number(length, '--length').positive()
 
-    for part, value in zip(('LOG', 'SAVE', 'EVAL', 'SAMPLE'), intervals): validation.positive(value, f'--intervals {part}')
+    for part, value in zip(('LOG', 'SAVE', 'EVAL', 'SAMPLE'), intervals): validation.Number(value, f'--intervals {part}').positive()
 
     prompt, sample_seed, sample_length = sample
 
-    validation.iterable_nonempty(prompt, '--sample PROMPT')
+    validation.String(prompt, '--sample PROMPT').nonempty()
     files.encode_text(prompt, '--sample PROMPT')
 
-    validation.seed(sample_seed, '--sample SEED')
-    validation.positive(sample_length, '--sample LENGTH')
+    validation.Number(sample_seed, '--sample SEED').valid_seed()
+    validation.Number(sample_length, '--sample LENGTH').positive()
 
 def check_output(output: Path, checkpoint: Path | None = None, data: Iterable[str] = ()) -> None:
     '''Refuses, before any work, an output file that cannot be written or would replace an input.'''
     validation.require(str(output) != '-', 'OUTPUT - stands for stdout, which only generate writes to')
-    validation.path_writable(output)
+    validation.Path(output).writable()
     hashes: set[str] = set()
 
     if checkpoint is not None:
-        validation.path_output(output, checkpoint)
+        validation.Path(output).differs_from(checkpoint)
 
         # the manifest is only read when there is a file that could be lost
         if output.is_file():
@@ -222,36 +221,34 @@ def check_output(output: Path, checkpoint: Path | None = None, data: Iterable[st
     for path in data:
         validation.require(
             not (output.exists() and Path(path).exists() and output.samefile(path)),
-            lambda: f'OUTPUT {texts.escape(output)} is a data file, which would be overwritten'
+            lambda: texts.OUTPUT_IS_DATA(output)
         )
 
     # a moved or copied workspace holds the same data under paths the record does not name
     if hashes and output.stat().st_size:
         validation.require(
             environment.content_hash(output) not in hashes,
-            lambda: f'OUTPUT {texts.escape(output)} holds the same bytes as a data file of the checkpoint, so it is left as it is'
+            lambda: texts.OUTPUT_SAME_BYTES(output)
         )
 
 def check_eval(length: int, window: tuple[int, ...]) -> None:
-    validation.positive(length, '--length')
-    for value in window: validation.positive(value, '--window')
+    validation.Number(length, '--length').positive()
+    for value in window: validation.Number(value, '--window').positive()
 
 def check_bench(seed: int, epochs: int, split: float) -> None:
-    validation.seed(seed)
-    validation.positive(epochs, '--epochs')
+    validation.Number(seed, 'Seed').valid_seed()
+    validation.Number(epochs, '--epochs').positive()
 
-    validation.finite(split, '--split')
-    validation.bounded(split, 'ge', 0, '--split')
-    validation.bounded(split, 'le', 1, '--split')
+    validation.Number(split, '--split').finite().at_least(0).at_most(1)
 
 def check_generate(prompt: str, seed: int, length: int, temp: float) -> None:
-    validation.seed(seed)
+    validation.Number(seed, 'Seed').valid_seed()
 
-    validation.iterable_nonempty(prompt, 'PROMPT')
+    validation.String(prompt, 'PROMPT').nonempty()
     files.encode_text(prompt, 'PROMPT')
 
-    validation.positive(length, '--length', strict = False)
-    validation.finite(temp, '--temp')
+    validation.Number(length, '--length').nonnegative()
+    validation.Number(temp, '--temp').finite()
 
 # status display
 
@@ -382,7 +379,7 @@ def can_write(path: Path, status: Status) -> bool:
     if sys.stdin is not None:  # None when the shell closed it
         with pause_status(status), suppress(EOFError): return Confirm.ask(prompt, console = console(), default = False)
 
-    validation.require(False, lambda: f'No input to answer \'{action} {texts.escape(path)}?\', so it was left as is')
+    validation.require(False, lambda: texts.NO_ANSWER(action, path))
 
 def wipe(folder: Path, status: Status) -> None:
     if folder.is_symlink(): console().print(f'[yellow]Symlink {escape(str(folder))} detected, leaving as is.[/yellow]', soft_wrap = True)

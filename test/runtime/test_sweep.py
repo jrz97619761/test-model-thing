@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from collections.abc import Callable
 
 import pytest
 
@@ -14,7 +14,7 @@ from helpers.blocks import NarrowOutput
 
 from tmt.model.blocks import BLOCKS, TMT0Block
 from tmt.runtime import checkpoint, sweep
-from tmt.util.base import types
+from tmt.util.base import texts, types
 from tmt.util.base.types import Entry
 from tmt.util.base.errors import TMTError
 from tmt.util import configs, progress
@@ -47,22 +47,22 @@ def read_rows(output: Path, name: str = 'results.jsonl') -> list[dict[str, Any]]
     return [json.loads(line) for line in (output / name).read_text().splitlines()]
 
 @pytest.mark.parametrize(('grid', 'message'), [
-    ([], 'Expected type dict for sweep grid'),
-    ({'seed': []}, "sweep grid axis 'seed' must be nonempty"),
-    ({'seed': [-1]}, 'Sweep grid seed'),
-    ({'seed': [2 ** 64]}, 'Sweep grid seed'),
-    ({'seed': [True]}, "Expected type int for Sweep grid seed, instead of type bool"),
-    ({'tokenizer': [None]}, 'sweep grid key \'tokenizer\' is not a model setting'),
-    ({'core': {'dim': [0]}}, "Expected positive number > 0 for config.core.dim"),
-    ({'modules': {'block': [['missing']]}}, "unknown key 'missing'"),
-    ({'modules': {'block': ['tmt0']}}, "axis 'modules\\.block' should hold lists, one per candidate"),
-    ({'modules': {'block': [['tmt0', 'tmt0']]}}, 'config\\.core\\.layers \\(1\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
-    ({'core': {'dim': 4}}, "Expected type list for sweep grid axis 'core.dim'"),
-    ({'core': [4]}, "Expected type dict for sweep grid section 'core'"),
-    ({'core': {'layer': [1]}}, "sweep grid key 'core\\.layer' is not a model setting"),
-    ({'dim': [4]}, "sweep grid key 'dim' is not a model setting"),
-    ({'custom': [{'type': 'tmt0', 'data': {'spred': [1]}}]}, "sweep grid key 'custom\\.tmt0\\.spred' is not a model setting"),
-    ({'custom': [{'type': 'other', 'data': {}}]}, "type 'other' is not in the base config"),
+    ([], texts.VAL_INSTANCE('sweep grid', list, dict)),
+    ({'seed': []}, texts.VAL_ITER_NONEMPTY("sweep grid axis 'seed'", False)),
+    ({'seed': [-1]}, texts.VAL_NUMBER_SEED('Sweep grid seed', -1)),
+    ({'seed': [2 ** 64]}, texts.VAL_NUMBER_SEED('Sweep grid seed', 2 ** 64)),
+    ({'seed': [True]}, texts.VAL_INSTANCE('Sweep grid seed', bool, int | float)),
+    ({'tokenizer': [None]}, texts.CONFIG_SETTING_UNKNOWN('sweep grid key', 'tokenizer')),
+    ({'core': {'dim': [0]}}, texts.VAL_NUMBER_POSITIVE('config.core.dim', 0, True)),
+    ({'modules': {'block': [['missing']]}}, texts.VAL_DICT_KEY('config.modules.block', 'missing', BLOCKS)),
+    ({'modules': {'block': ['tmt0']}}, texts.CONFIG_GRID_LISTS('modules.block', ['tmt0'])),
+    ({'modules': {'block': [['tmt0', 'tmt0']]}}, texts.CONFIG_LAYERS(1, 2)),
+    ({'core': {'dim': 4}}, texts.VAL_INSTANCE("sweep grid axis 'core.dim'", int, list)),
+    ({'core': [4]}, texts.VAL_INSTANCE("sweep grid section 'core'", list, dict)),
+    ({'core': {'layer': [1]}}, texts.CONFIG_SETTING_UNKNOWN('sweep grid key', 'core.layer')),
+    ({'dim': [4]}, texts.CONFIG_SETTING_UNKNOWN('sweep grid key', 'dim')),
+    ({'custom': [{'type': 'tmt0', 'data': {'spred': [1]}}]}, texts.CONFIG_SETTING_UNKNOWN('sweep grid key', 'custom.tmt0.spred')),
+    ({'custom': [{'type': 'other', 'data': {}}]}, texts.CONFIG_GRID_CUSTOM('sweep grid custom[0]', 'other')),
 ], ids = [
     'list', 'empty-axis', 'seed-low', 'seed-high', 'seed-bool', 'tokenizer', 'dim-zero', 'unknown-block',
     'block-string', 'block-layers',
@@ -74,7 +74,7 @@ def test_sweep_invalid_grid_precedes_data_and_output(
 ):
     paths, grid_path, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
     monkeypatch.setattr(sweep.checkpoint, 'ByteFiles', forbid_call)
-    with pytest.raises(TMTError, match = message):
+    with helpers.fails(message):
         run_sweep(paths, grid_path, config, mock_workspace.get('out'))
     assert not mock_workspace.exists('out')
 
@@ -85,7 +85,7 @@ def test_sweep_invalid_name_precedes_file_access(
     name: str
 ):
     monkeypatch.setattr(sweep.checkpoint, 'load_config', forbid_call)
-    with pytest.raises(TMTError, match = 'Received invalid filename:'):
+    with helpers.fails(texts.VAL_STR_FILENAME(name)):
         run_sweep(['missing'] * 3, 'missing', 'missing', mock_workspace.get('sweeps/out'), name = name)
     assert not any(mock_workspace.iterdir())
 
@@ -188,7 +188,7 @@ def test_validate_grid_checks_bound_pairs(opt: dict[str, list[int]], valid: bool
     grid = {'hparams': {'opt': opt}}
     if valid: sweep.validate_grid(grid, settings)
     else:
-        with pytest.raises(TMTError, match = 'upper should be above'): sweep.validate_grid(grid, settings)
+        with helpers.fails(texts.CONFIG_BOUNDS()): sweep.validate_grid(grid, settings)
 
 @pytest.mark.parametrize(('error', 'keep_going', 'status'), [
     (OSError, False, 'failed'), (KeyboardInterrupt, False, 'interrupted'), (KeyboardInterrupt, True, 'interrupted')
@@ -215,9 +215,14 @@ def test_sweep_failure_preserves_completed_row(
     rows = (output / 'results.jsonl').read_bytes()
     assert len(rows.splitlines()) == 1
     assert json.loads(rows)['training']['seed'] == 11
-    with pytest.raises(TMTError, match = 'Received nonempty directory:'):
-        run_sweep(paths, grid, config, output)
+
+    # neither a folder that holds something nor a file is written over
+    mock_workspace.write('file', 'kept')
+    for taken in (output, mock_workspace.get('file')):
+        with helpers.fails(texts.SWEEP_OUTPUT(taken)): run_sweep(paths, grid, config, taken)
+
     assert (output / 'results.jsonl').read_bytes() == rows
+    assert mock_workspace.read('file') == 'kept'
 
 @pytest.mark.parametrize(('scores', 'winner'), [
     ((math.nan, 9.0), 2), ((math.inf, math.nan), None),
@@ -261,7 +266,7 @@ def test_sweep_preflight_stops_before_training(
     grid = {'modules': {'block': [['tmt0'], ['narrow']]}}
     paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
 
-    with pytest.raises(TMTError, match = 'preflight failed for 1 of 2') as error:
+    with helpers.fails(texts.SWEEP_PREFLIGHT(1, 2, '')) as error:
         run_sweep(paths, grid, config, mock_workspace.get('out'))
 
     assert """2 (modules.block=["narrow"], seed=11): Block 'narrow' (layer 0)""" in error.value.plain()
@@ -355,8 +360,9 @@ def test_sweep_resume_names_what_differs(
         original = sweep.environment.source_hash
         monkeypatch.setattr(sweep.environment, 'source_hash', lambda cls: 'sha256:edited' if cls is TMT0Block else original(cls))
 
-    with pytest.raises(TMTError, match = f'these differ: {re.escape(named)}$'):
+    with helpers.fails(texts.SWEEP_DIFFERS(output, [named])) as error:
         run_sweep(paths, grid, config, output, resume = True, **options.get(change, {}))
+    assert str(error.value).endswith(named)  # and nothing else
 
 def test_sweep_resumes_a_moved_workspace(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
@@ -393,20 +399,20 @@ def test_sweep_resume_refuses_an_older_record(
     (output / 'sweep.json').write_text(json.dumps(record))
     monkeypatch.setattr(sweep, 'sweep_run', forbid_call)
 
-    with pytest.raises(TMTError, match = 'made by an older tmt'):
+    with helpers.fails(texts.SWEEP_OLD(output)):
         run_sweep(paths, grid, config, output, resume = True)
 
 # a value of the wrong type nested inside a record that a resume reads
-@pytest.mark.parametrize(('file', 'keys', 'value'), [
-    ('sweep.json', ('environment',), []),
-    ('sweep.json', ('data', 'train', 'files'), [1]),
-    ('sweep.json', ('intervals', 'log'), 'often'),
-    ('results.jsonl', ('eval',), 5),
-    ('results.jsonl', ('run', 'index'), 0)
-])
+@pytest.mark.parametrize(('file', 'keys', 'value', 'message'), [
+    ('sweep.json', ('environment',), [], texts.VAL_INSTANCE('sweep.json environment', list, dict)),
+    ('sweep.json', ('data', 'train', 'files'), [1], texts.VAL_INSTANCE('sweep.json data.train.files', int, str)),
+    ('sweep.json', ('intervals', 'log'), 'often', texts.VAL_INSTANCE('sweep.json.intervals.log', str, int)),
+    ('results.jsonl', ('eval',), 5, texts.SWEEP_DAMAGED),
+    ('results.jsonl', ('run', 'index'), 0, texts.SWEEP_DAMAGED)
+], ids = ['environment', 'files', 'interval', 'eval', 'index'])
 def test_sweep_resume_names_a_record_with_a_wrong_type(
     mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
-    file: str, keys: tuple[str, ...], value: Any
+    file: str, keys: tuple[str, ...], value: Any, message: str | Callable[[Path], str]
 ):
     paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig().seeds([11]))
     output = mock_workspace.get('out')
@@ -419,6 +425,8 @@ def test_sweep_resume_names_a_record_with_a_wrong_type(
     (output / file).write_text(json.dumps(record) + '\n')
     monkeypatch.setattr(sweep, 'sweep_run', forbid_call)
 
-    with pytest.raises(TMTError, match = file):
+    if callable(message): message = message(output)
+    with helpers.fails(message) as error:
         sweep.recorded_sweep_settings(output)
         run_sweep(paths, grid, config, output, resume = True)
+    assert file in str(error.value)
