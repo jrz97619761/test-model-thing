@@ -4,17 +4,15 @@ import glob
 import json
 import os
 import random
-import stat
-import tempfile
 
-from typing import Any, Generator, Iterator, Literal
+from typing import Any, Generator, Iterator, NamedTuple
 from pathlib import Path
 from contextlib import contextmanager
 
-import tmt.util.validation as validation
-import tmt.model.model as model
-import tmt.model.blocks as blocks
-import tmt.model.tokenizers as tokenizers
+from tmt.util import validation, files, configs
+from tmt.util.base import types, texts
+
+from tmt.model import model, tokenizers
 
 # seed
 
@@ -37,165 +35,73 @@ def seed(s: int) -> None:
     random.seed(s)
     mx.random.seed(s)
 
-# defaults
-
-DEFAULT_CONFIG: blocks.Config = {
-    'dim': 512,
-    'layers': 16,
-    'spread': 32,
-
-    'block': 'tmt0',
-    'loss': 'tmt0',
-
-    'temp': 0.75,
-    'lr': (40000, 120000, 0.0005)
-}
-
-DEFAULT_GRID: dict[str, list[Any]] = {
-    'dim': [512, 1024],
-    'layers': [16],
-    'spread': [32],
-
-    'block': ['tmt0'],
-    'loss': ['tmt0'],
-
-    'seed': [11, 22]
-}
-
-CONFIG_VERSION = 2
-
 # config handling
 
-def validate_config(config: blocks.Config) -> None:
-    validation.instance(config, blocks.Config, 'model config')
+def validate_config(config: configs.Config) -> configs.Config:
+    validation.instance(config, configs.Config, 'model config')
+    model.validate(config)
 
-    for key, value in config.items():
-        validation.require(
-            (DEFAULT_CONFIG.get(key) is None) or type(value) == type(DEFAULT_CONFIG[key]),
-            f'model config has type mismatch at key \'{key}\''
-        ) # custom blocks and losses can have custom config params
+    return config
 
-    for key, registry in zip(('block', 'loss'), (blocks.BLOCKS, blocks.LOSSES)): validation.key_exists(config[key], registry)
-    for key in ('dim', 'layers', 'spread'): validation.positive(config[key], f'config key \'{key}\'')
-    validation.positive(config['temp'], 'config key \'temp\'', strict = False)
-
-    for value in config['lr']: validation.positive(value, 'config learning rate key', strict = False)
-    validation.require(config['lr'][1] > config['lr'][0], 'invalid learning rate bounds')
-
-    for value, name in zip((config['temp'], config['lr'][2]), ('temp', 'lr rate')): validation.finite(value, name)
-
-def validate_headers(path: validation.FilePath) -> tuple[blocks.Config, tokenizers.Merges | None]:
-    with validation.trycatch((UnicodeDecodeError, json.JSONDecodeError), 'failed to decode checkpoint header', True):
+def validate_headers(path: types.FilePath) -> tuple[configs.Config, tokenizers.Merges | None]:
+    with validation.trycatch((UnicodeDecodeError, json.JSONDecodeError), 'Failed to decode checkpoint header', True):
         # decode envelope
 
         with open(path, 'rb') as source:
             size = os.fstat(source.fileno()).st_size
 
             length = source.read(8)
-            validation.require(len(length) == 8, 'truncated checkpoint header length')
+            validation.bounded(len(length), 'eq', 8, 'Checkpoint header length (truncated!)')
 
             length = int.from_bytes(length, 'little')
-            validation.require(length != 0 and length <= size - 8, 'invalid checkpoint header length')
+            validation.expectall([
+                lambda: validation.bounded(length, 'ne', 0, 'Checkpoint header length'),
+                lambda: validation.bounded(length, 'le', size - 8, 'Checkpoint header length')
+            ])
 
             raw = source.read(length)
-            validation.require(len(raw) == length, 'truncated checkpoint header')
+            validation.bounded(len(raw), 'eq', length, 'Checkpoint header (truncated!)')
 
         envelope = json.loads(raw.decode('utf-8'))
 
     # validate header
 
-    validation.instance(envelope, dict, 'checkpoint header')
-    validation.require(bool(envelope), 'checkpoint header object must be nonempty')
+    validation.instance(envelope, dict, 'Checkpoint header')
+    validation.iterable_nonempty(envelope, 'Checkpoint header object')
 
     meta = envelope.get('__metadata__')
-    validation.instance(meta, dict, 'checkpoint metadata')
-    validation.instance(meta.get('tmt'), str, 'checkpoint metadata')
+    validation.instance(meta, dict, 'Checkpoint metadata')
+    validation.instance(meta.get('tmt'), str, 'Checkpoint metadata')
 
-    validation.require(any(key != '__metadata__' for key in envelope), 'checkpoint has no tensors')
+    validation.expectall([
+        lambda k = key: validation.equality(k, '__metadata__', 'Checkpoint tensor data', invert = True)
+        for key in envelope
+    ], or_gate = True, msg = 'Checkpoint has no valid tensors')
 
     # validate config
 
-    with validation.trycatch(ValueError, 'checkpoint config is invalid json'):
+    with validation.trycatch(ValueError, 'Checkpoint config is invalid JSON'):
         raw_config: dict[str, Any] = json.loads(meta.get('tmt'))
 
-    validation.instance(raw_config, dict, 'checkpoint config')
-    validation.instance(raw_config.get('model'), dict, 'checkpoint model config')
+    validation.instance(raw_config, dict, 'Checkpoint config')
+    validation.instance(raw_config.get('model'), dict, 'Checkpoint model config')
 
-    validation.instance(raw_config.get('version'), int, 'checkpoint version')
-    validation.require(raw_config.get('version') == CONFIG_VERSION, 'checkpoint version is not 2')
+    validation.instance(raw_config.get('version'), str, 'Checkpoint version')
+    validation.equality(raw_config.get('version'), configs.VERSION, 'Checkpoint version')
 
-    validation.instance(raw_config.get('tokenizer'), dict, 'tokenizer metadata')
+    validation.instance(raw_config.get('tokenizer'), dict, 'Tokenizer metadata')
+    validation.instance(raw_config['tokenizer'].get('merges'), list | None, 'Tokenizer merges')
 
-    return {
-        key: validation.tuplify(value)
-        for key, value in raw_config['model'].items()
-    }, raw_config['tokenizer'].get('merges')
+    config = configs.Config.parse(raw_config['model'], 'Checkpoint model config')
+    validation.none(config.core.vocab, 'core.vocab (Checkpoint model config)', invert = True)
 
-def dump_headers(config: blocks.Config, merges: tokenizers.Merges | None):
-    return json.dumps({'version': CONFIG_VERSION, 'model': config, 'tokenizer': {'merges': merges}})
+    return config, raw_config['tokenizer'].get('merges')
 
-def group_config(config: blocks.Config) -> dict[str, Any]:
-    validate_config(config)
+def dump_headers(config: configs.Config, merges: tokenizers.Merges | None):
+    return json.dumps({'version': configs.VERSION, 'model': config.dump(), 'tokenizer': {'merges': merges}})
 
-    return {
-        'core': {
-            'modules': {
-                'block': config['block'],
-                'loss': config['loss']
-            },
-            'dimensions': {
-                'dim': config['dim'],
-                'layers': config['layers'],
-                'spread': config['spread']
-            }
-        },
-        'hparams': {
-            'opt': {
-                'lower': config['lr'][0],
-                'upper': config['lr'][1],
-                'rate': config['lr'][2]
-            },
-            'temp': config['temp']
-        },
-        'custom': {name: value for name, value in config.items() if name not in DEFAULT_CONFIG}
-    }
-
-def ungroup_config(config: dict[str, Any]) -> blocks.Config:
-    validation.key_difference(config, ['core', 'hparams'], 'grouped config', strict = False)
-
-    validation.key_difference(config['core'], ['modules', 'dimensions'], 'grouped config -> core')
-    validation.key_difference(config['core']['modules'], ['block', 'loss'], 'grouped config -> core -> modules')
-    validation.key_difference(config['core']['dimensions'], ['dim', 'layers', 'spread'], 'grouped config -> core -> dimensions')
-
-    validation.key_difference(config['hparams'], ['opt', 'temp'], 'grouped config -> hparams')
-    validation.key_difference(config['hparams']['opt'], ['lower', 'upper', 'rate'], 'grouped config -> hparams -> opt')
-
-    flattened = {}
-
-    flattened.update(config['core']['modules'])
-    flattened.update(config['core']['dimensions'])
-
-    flattened['temp'] = config['hparams']['temp']
-    flattened['lr'] = (
-        config['hparams']['opt']['lower'], config['hparams']['opt']['upper'], config['hparams']['opt']['rate']
-    )
-
-    for key in config.get('custom', {}):
-        validation.require(key not in flattened, 'custom model config attempts to override base config option')
-
-        value = config['custom'][key]
-        flattened[key] = validation.tuplify(value)
-
-    return flattened
-
-def load_config(path: validation.FilePath) -> blocks.Config:
-    data = read_json(path)
-    validation.instance(data, dict, 'config json')
-
-    config = {**DEFAULT_CONFIG, **ungroup_config(data)}
-    validate_config(config)
-
-    return config
+def load_config(path: types.FilePath) -> configs.Config:
+    return validate_config(configs.Config.parse(files.read_json(path)))
 
 # tree handling
 
@@ -214,10 +120,11 @@ def unflatten(tensors: dict[str, Any], key: str) -> Any:
 
 # save load
 
-def save(path: validation.FilePath, m: model.Model, config: blocks.Config, merges: tokenizers.Merges | None):
+def save(path: types.FilePath, m: model.Model, config: configs.Config, merges: tokenizers.Merges | None):
     import mlx.core as mx
 
     validate_config(config)
+    validation.require(config == m.config, 'saved config does not match the model\'s config')
     meta = dump_headers(config, merges)
 
     m.optimizer.opt.init(m.trainable_parameters())
@@ -226,25 +133,16 @@ def save(path: validation.FilePath, m: model.Model, config: blocks.Config, merge
     m.optimizer.evaluate(m)
 
     path = Path(path)
-    validation.file_parent(path)
+    validation.path_parent(path)
 
-    with tempfile.NamedTemporaryFile(
-        dir = path.parent, prefix = f'.{path.name}.', suffix = '.safetensors', delete = False
-    ) as file: temp = Path(file.name)
-
-    try:
+    with files.atomic_output(path, mode = 0o600, suffix = '.safetensors') as temp:
         mx.save_safetensors(temp, parameters, metadata = {'tmt': meta})
-        with temp.open('rb') as file:
-            try: mode = stat.S_IMODE(path.stat().st_mode)
-            except FileNotFoundError: pass
-            else: temp.chmod(mode)
 
-            os.fsync(file.fileno())
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok = True)
+class Loaded(NamedTuple):
+    model: model.Model
+    config: configs.Config
 
-def load(path: validation.FilePath) -> tuple[model.Model, blocks.Config]:
+def load(path: types.FilePath) -> Loaded:
     import mlx.core as mx
 
     config, merges = validate_headers(path)
@@ -285,34 +183,16 @@ def load(path: validation.FilePath) -> tuple[model.Model, blocks.Config]:
         m.optimizer.compiled = None
 
         m.optimizer.evaluate(m)
-        return m, config
-
-# jsons
-
-def read_json(path: validation.FilePath) -> Any:
-    with open(path) as file:
-        with validation.trycatch(json.JSONDecodeError, f'invalid json in path \'{path}\'', True):
-            return json.load(file)
-
-def write_json(path: validation.FilePath, obj: Any, exclusive: bool = False) -> Any:
-    with open(path, 'x' if exclusive else 'w') as file:
-        json.dump(obj, file, indent = 4)
-        file.write('\n')
-
-    return obj
-
-def append_jsonl(path: validation.FilePath, row: Any) -> Any:
-    with open(path, 'a') as file:
-        file.write(json.dumps(row) + '\n')
-
-    return row
+        return Loaded(m, m.config)
 
 # byte data handling
 
 class ByteFiles:
-    def __init__(self, pattern: validation.FilePath) -> None:
+    def __init__(self, pattern: types.FilePath) -> None:
         self.paths = sorted(glob.glob(pattern, recursive = True))
-        validation.require(self.paths, f'no files matched glob \'{pattern!r}\'')
+        validation.expectall([
+            lambda: validation.iterable_nonempty(self.paths, 'Globs')
+        ], msg = texts.VAL_GLOB_NONE('Globs', str(pattern)))
 
         for path in self.paths:
             if Path(path).is_dir(): continue
@@ -337,10 +217,13 @@ class ByteFiles:
 
             yield data
 
-    def validate(self, size: int = -1) -> ByteFiles:
-        targets = sum(max(len(document), 0) for document in self.get(size))
-        validation.require(targets, 'byte documents require at least 1 byte pair')
+    def validate(self, size: int = -1, role: str | None = None) -> ByteFiles:
+        # a document of n bytes holds n - 1 byte pairs, so a 1-byte budget has none
+        targets = sum(max(len(document) - 1, 0) for document in self.get(size))
 
+        where = '' if role is None else f' ({role} glob {self.pattern!r}, byte budget {size})'
+        validation.positive(targets, f'Byte documents{where}')
+        
         return self
 
     def shuffle(self, seed: int) -> ByteFiles:
@@ -350,24 +233,14 @@ class ByteFiles:
         return self
 
     def filenames(self) -> list[str]:
-        return [str(Path(path).resolve()) for path in self.paths]
+        return [str(Path(path).resolve()) for path in self.paths if not Path(path).is_dir()]
 
     @staticmethod
-    def load(pattern: validation.FilePath, size: int = -1) -> Iterator[bytes]:
+    def load(pattern: types.FilePath, size: int = -1) -> Iterator[bytes]:
         yield from ByteFiles(pattern).get(size)
 
 class DummyByteFiles:
-    def __init__(self, pattern: validation.FilePath) -> None:
+    def __init__(self, pattern: types.FilePath) -> None:
         self.pattern = pattern
         
     def filenames(self) -> list[str]: return []
-
-# other
-
-def stamp(mode: Literal['iso', 'file']):
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc)
-
-    match mode:
-        case 'iso': return now.isoformat()
-        case 'file': return now.strftime('%Y%m%dT%H%M%S.%fZ')

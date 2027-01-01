@@ -1,3 +1,4 @@
+from __future__ import annotations
 import json
 import math
 import random
@@ -6,35 +7,45 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from collections.abc import Callable
 
 import pytest
 
-from tmt.runtime import checkpoint, runtime
-from tmt.util.validation import ValidationError
+import helpers.util as helpers
 
-def rows(path):
+from tmt.runtime import checkpoint, runtime
+from tmt.util.base.errors import TMTError
+from tmt.util import files, configs, validation
+
+type MakeRun = Callable[..., runtime.TrainingRun]
+
+SAMPLING = configs.Sampling('A', 7, 2)
+
+def rows(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 @pytest.fixture
-def make_run(tmp_path, model_settings):
-    def create(*, name = 'run', data = b'abcdef', updates = 3,
-               intervals = (2, 100, 100, 100), resume = False, seed = 11, max_bytes = 4):
-        train = tmp_path / 'train.bin'
-        held = tmp_path / 'held.bin'
-        if not train.exists(): train.write_bytes(data)
-        if not held.exists(): held.write_bytes(b'WXYZ')
-        path = tmp_path / name / 'model.safetensors'
+def make_run(mock_workspace: helpers.MockWorkspace) -> MakeRun:
+    def create(
+        *, name: str = 'run', data: bytes = b'abcdef', updates: int = 3,
+        intervals: tuple[int, ...] = (2, 100, 100, 100), resume: bool = False, seed: int = 11, max_bytes: int = 4
+    ) -> runtime.TrainingRun:
+        if not mock_workspace.exists('train.bin'): mock_workspace.write('train.bin', data)
+        if not mock_workspace.exists('held.bin'): mock_workspace.write('held.bin', b'WXYZ')
+        path = mock_workspace.get(f'{name}/model.safetensors')
         return runtime.TrainingRun(
-            path, str(train), str(held), None if resume else model_settings,
-            None, seed, updates, intervals, ('A', 7, 2), resume, max_bytes
+            path, str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')),
+            None if resume else helpers.MockConfig().config,
+            None, seed, updates, configs.Intervals(*intervals), SAMPLING, resume, max_bytes
         )
 
     return create
 
-def manifest(run):
+def manifest(run: runtime.TrainingRun) -> dict[str, Any]:
     return json.loads((run.manifest_dir / 'manifest.json').read_text())
 
-def train_inputs(run, monkeypatch):
+def train_inputs(run: runtime.TrainingRun, monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int, bool]]:
     inputs_seen = []
     original = run.model.train_step
 
@@ -48,7 +59,9 @@ def train_inputs(run, monkeypatch):
 
     return inputs_seen
 
-def test_byte_pairs_resume_and_archives(make_run, monkeypatch, model_snapshot):
+def test_byte_pairs_resume_and_archives(
+    make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, model_snapshot: helpers.SnapshotModel
+):
     first = make_run(data = bytes((0, 255, 65, 10)), updates = 4)
     seen = train_inputs(first, monkeypatch)
     assert seen == [(0, 255, False), (255, 65, False), (65, 10, False), (10, 256, True)]
@@ -65,51 +78,54 @@ def test_byte_pairs_resume_and_archives(make_run, monkeypatch, model_snapshot):
     assert rows(resumed.manifest_dir / 'loss.jsonl')[:len(prior_rows)] == prior_rows
     assert manifest(resumed)['progress'] == {'completed': 2, 'opt': {'initial': 4, 'current': 6}}
 
-def test_save_cadence_and_manifest(make_run, tmp_path, monkeypatch, model_settings):
+def test_save_cadence_and_manifest(
+    make_run: MakeRun, mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch
+):
     run = make_run(updates = 5, intervals = (3, 2, 100, 100))
     records = []
-    original_write = checkpoint.write_json
+    original_write = files.write_json
     def capture(path, value):
         if Path(path).name == 'manifest.json': records.append(value)
         return original_write(path, value)
-    monkeypatch.setattr(checkpoint, 'write_json', capture)
+    monkeypatch.setattr(files, 'write_json', capture)
     run.run()
     assert [(r['run']['status'], r['progress']['completed'], r['progress']['opt']['current']) for r in records] == [
         ('running', 0, 0), ('running', 2, 2), ('running', 4, 4), ('running', 5, 5), ('complete', 5, 5)]
     final = manifest(run)
     assert final == records[-1]
-    assert final['model'] == checkpoint.group_config(model_settings)
+    # the run records the config its model holds, with core.vocab filled in from the tokenizer
+    assert final['model'] == helpers.MockConfig().config.replace('core', vocab = 257).dump()
     assert final['intervals'] == {'log': 3, 'save': 2, 'eval': 100, 'sample': 100}
     assert final['sampling'] == {'prompt': 'A', 'seed': 7, 'length': 2}
     assert final['training'] == {'seed': 11, 'updates': 5, 'resume': False}
-    assert final['data']['train']['files'] == [str((tmp_path / 'train.bin').resolve())]
-    assert final['data']['eval']['files'] == [str((tmp_path / 'held.bin').resolve())]
+    assert final['data']['train']['files'] == [str(mock_workspace.resolve('train.bin'))]
+    assert final['data']['eval']['files'] == [str(mock_workspace.resolve('held.bin'))]
     assert final['data']['eval']['max_bytes'] == 4
     assert datetime.fromisoformat(final['run']['start']).utcoffset() is not None
     assert final['run']['checkpoint'] == str(run.checkpoint.resolve())
     assert final['run']['error'] is None and run.checkpoint.is_file()
 
-def test_resume_order_uses_local_seed(make_run, tmp_path):
+def test_resume_order_uses_local_seed(make_run: MakeRun, mock_workspace: helpers.MockWorkspace):
     run = make_run(updates = 1)
     run.run()
-    data = tmp_path / 'files'; data.mkdir()
-    for i in range(8): (data / f'{i}.bin').write_bytes(b'ab')
-    expected = sorted(str(p) for p in data.iterdir())
+    mock_workspace.mkdir('files')
+    for i in range(8): mock_workspace.write(f'files/{i}.bin', b'ab')
+    expected = sorted(str(p) for p in mock_workspace.iterdir('files'))
     random.Random(19).shuffle(expected)
     state = random.getstate()
     try:
         for unrelated in (7, 37):
             random.seed(unrelated)
             before = random.getstate()
-            resumed = runtime.TrainingRun(run.checkpoint, str(data / '*'), str(tmp_path / 'held.bin'),
-                                          None, None, 19, 1, (2, 2, 2, 2), ('A', 7, 2), True, 4)
+            resumed = runtime.TrainingRun(run.checkpoint, str(mock_workspace.get('files/*')), str(mock_workspace.get('held.bin')),
+                                          None, None, 19, 1, configs.Intervals(2, 2, 2, 2), SAMPLING, True, 4)
             assert resumed.files.paths == expected
             assert resumed.files.filenames() == [str(Path(p).resolve()) for p in expected]
             assert random.getstate() == before
     finally:
         random.setstate(state)
 
-def test_worker_thread_does_not_register_signals(make_run, monkeypatch):
+def test_worker_thread_does_not_register_signals(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     run = make_run(updates = 1)
     def forbidden(*args): pytest.fail('worker registered signal handler')
     monkeypatch.setattr(signal, 'signal', forbidden)
@@ -118,7 +134,10 @@ def test_worker_thread_does_not_register_signals(make_run, monkeypatch):
     assert run.opt_step == 1
 
 @pytest.mark.parametrize(('error', 'resume'), [(OSError, False), (KeyboardInterrupt, True)], ids=['failure', 'interrupt'])
-def test_failed_run_finalizes_progress(make_run, monkeypatch, error, resume):
+def test_failed_run_finalizes_progress(
+    make_run: MakeRun, monkeypatch: pytest.MonkeyPatch,
+    error: type[BaseException], resume: bool
+):
     if resume:
         initial = make_run(updates = 2)
         initial.run()
@@ -144,18 +163,20 @@ def test_failed_run_finalizes_progress(make_run, monkeypatch, error, resume):
     if resume: assert run.checkpoint.read_bytes() == saved
     else: assert not run.checkpoint.exists()
 
-def test_empty_and_one_byte_documents(make_run, tmp_path, monkeypatch):
+def test_empty_and_one_byte_documents(
+    make_run: MakeRun, mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch
+):
     empty = make_run(data = b'', updates = 1)
-    with pytest.raises(ValidationError, match='failed to locate valid training targets'): empty.run()
+    with pytest.raises(TMTError, match = 'Failed to locate valid training targets'): empty.run()
     assert manifest(empty)['run']['status'] == 'failed'
     assert manifest(empty)['progress']['completed'] == 0
     assert not empty.checkpoint.exists()
-    (tmp_path / 'train.bin').write_bytes(b'x')
+    mock_workspace.write('train.bin', b'x')
     single = make_run(name = 'single', updates = 1)
     assert train_inputs(single, monkeypatch) == [(120, 256, True)]
     assert single.opt_step == 1
 
-def test_actions_follow_each_update(make_run, monkeypatch):
+def test_actions_follow_each_update(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
     run = make_run(updates = 2, intervals = (1, 1, 1, 1))
     events = []
     for name in ('report_loss', 'report_eval', 'report_sample', 'save'):
@@ -170,7 +191,7 @@ def test_actions_follow_each_update(make_run, monkeypatch):
             (name, step, step) for name in ('report_loss', 'report_eval', 'report_sample', 'save')}
     assert max(i for i, e in enumerate(events) if e[1] == 1) < min(i for i, e in enumerate(events) if e[1] == 2)
 
-def test_sampling_and_evaluation_schedule_preserve_training(make_run, model_snapshot):
+def test_sampling_and_evaluation_schedule_preserve_training(make_run: MakeRun, model_snapshot: helpers.SnapshotModel):
     monitored = make_run(updates = 3, intervals = (10, 100, 2, 2))
     plain = make_run(name = 'plain', updates = 3, intervals = (10, 100, 100, 100))
     monitored.run(); plain.run()
@@ -188,41 +209,76 @@ def test_sampling_and_evaluation_schedule_preserve_training(make_run, model_snap
     assert [(r['completed'], r['opt_step']) for r in rows(resumed.manifest_dir / 'samples.jsonl')] == [(2, 2), (1, 4)]
     assert [r['completed'] for r in rows(resumed.manifest_dir / 'eval.jsonl')] == [2, 3, 1]
 
+def test_failed_run_records_plain_error(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch):
+    run = make_run()
+    monkeypatch.setattr(run.model, 'train_step', lambda *args, **kwargs: validation.positive(-1, 'Loss'))
+
+    with pytest.raises(TMTError): run.run()
+    assert manifest(run)['run']['error'] == {
+        'type': 'TMTError', 'msg': 'Expected positive number > 0 for Loss, instead of nonpositive number -1'
+    }
+
 @pytest.mark.parametrize(('seed', 'updates', 'intervals', 'sampling'), [
     (-1, 1, (1, 1, 1, 1), ('A', 7, 1)),
     (2**64, 1, (1, 1, 1, 1), ('A', 7, 1)),
     (11, 1, (1, 1, 1, 1), ('A', -1, 1)),
     (11, 1, (1, 1, 1, 1), ('', 7, 1)),
+    (11, 1, (1, 1, 1, 1), ('\udcff', 7, 1)),
     (11, 0, (1, 1, 1, 1), ('A', 7, 1)),
     (11, 1, (1, 1, 1, 1), ('A', 7, 0)),
     *[(11, 1, tuple(0 if i == j else 1 for i in range(4)), ('A', 7, 1)) for j in range(4)],
-], ids=['seed-low', 'seed-high', 'sample-seed', 'prompt', 'updates', 'length', 'log', 'save', 'eval', 'sample'])
-def test_training_validation_before_file_work(tmp_path, monkeypatch, forbid_call, seed, updates, intervals, sampling):
+], ids=['seed-low', 'seed-high', 'sample-seed', 'prompt', 'prompt-utf8', 'updates', 'length', 'log', 'save', 'eval', 'sample'])
+def test_training_validation_before_file_work(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    seed: int, updates: int, intervals: tuple[int, ...], sampling: tuple[str, int, int]
+):
     monkeypatch.setattr(checkpoint, 'ByteFiles', forbid_call)
-    with pytest.raises(ValidationError):
-        runtime.TrainingRun(tmp_path / 'model.safetensors', 'missing', 'missing', None, None,
-                            seed, updates, intervals, sampling)
-    assert not list(tmp_path.iterdir())
+    with pytest.raises(TMTError):
+        runtime.TrainingRun(mock_workspace.get(mock_workspace.checkpoint), 'missing', 'missing', None, None,
+                            seed, updates, configs.Intervals(*intervals), configs.Sampling(*sampling))
+    assert not list(mock_workspace.iterdir())
+
+@pytest.mark.parametrize(('held', 'merges', 'max_bytes', 'message'), [
+    (b'WXYZ', None, 1, r"Expected positive number > 0 for Byte documents \(eval glob '.*held.bin', byte budget 1\)"),
+    (b'AB', [[65, 66]], 2, r"Eval glob '.*held.bin' has no next-token target within the byte budget 2 after tokenization"),
+], ids = ['byte', 'bpe'])
+def test_eval_budget_without_target_before_folders(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    held: bytes, merges: list[list[int]] | None, max_bytes: int, message: str
+):
+    mock_workspace.write('train.bin', b'ABABC')
+    mock_workspace.write('held.bin', held)
+    if merges is None: monkeypatch.setattr(runtime.model, 'Model', forbid_call)
+    path = mock_workspace.get('runs/r/model.safetensors')
+    with pytest.raises(TMTError, match = message):
+        runtime.TrainingRun(
+            path, str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')), helpers.MockConfig().config, merges, 11, 1,
+            configs.Intervals(1, 1, 1, 1), configs.Sampling('A', 1, 2), max_bytes = max_bytes
+        )
+    assert not mock_workspace.exists('runs')
 
 @pytest.mark.parametrize('resume', [False, True], ids = ['fresh', 'resume'])
 @pytest.mark.parametrize('phase', ['update', 'sample', 'eval', 'save'])
-def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, model_settings, model_snapshot, assert_snapshots_match, resume, phase):
-    train = tmp_path / 'train.bin'
-    held = tmp_path / 'eval.bin'
-    train.write_bytes(b'ABC')
-    held.write_bytes(b'ABC')
-    saved = tmp_path / 'model.safetensors'
-    expected = model_init()
+def test_interrupt_saves_completed_update(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, model_create: helpers.CreateModel,
+    model_snapshot: helpers.SnapshotModel, assert_snapshots_match: helpers.AssertSnapshots,
+    resume: bool, phase: str
+):
+    train = mock_workspace.get('train.bin')
+    held = mock_workspace.get('eval.bin')
+    for name in ('train.bin', 'eval.bin'): mock_workspace.write(name, b'ABC')
+    saved = mock_workspace.get(mock_workspace.checkpoint)
+    expected = model_create()
     if resume:
         expected.train_step((65, 66, False))
         checkpoint.save(saved, expected, expected.config, None)
         expected.reset()
     expected.train_step((65, 66, False))
 
-    intervals = (5, 1 if phase == 'save' else 5, 1 if phase == 'eval' else 5, 1 if phase == 'sample' else 5)
+    intervals = configs.Intervals(5, 1 if phase == 'save' else 5, 1 if phase == 'eval' else 5, 1 if phase == 'sample' else 5)
     training = runtime.TrainingRun(
-        saved, str(train), str(held), None if resume else model_settings, None, 11, 3,
-        intervals, ('A', 11, 1), resume = resume, max_bytes = 8
+        saved, str(train), str(held), None if resume else helpers.MockConfig().config, None, 11, 3,
+        intervals, SAMPLING._replace(seed = 11, length = 1), resume = resume, max_bytes = 8
     )
     target, name = {
         'update': (training.model, 'train_step'), 'sample': (training, 'report_sample'),
@@ -244,11 +300,11 @@ def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, mod
     assert interrupted
     assert all(signal.getsignal(sig) is handler for sig, handler in handlers.items())
 
-    manifest = json.loads((tmp_path / 'manifest/model/manifest.json').read_text())
+    manifest = json.loads(mock_workspace.read('manifest/model/manifest.json'))
     assert manifest['run']['status'] == 'interrupted'
     step = 2 if resume else 1
     assert manifest['progress'] == {'completed': 1, 'opt': {'initial': step - 1, 'current': step}}
-    losses = [json.loads(line) for line in (tmp_path / 'manifest/model/loss.jsonl').read_text().splitlines()]
+    losses = [json.loads(line) for line in mock_workspace.read('manifest/model/loss.jsonl').splitlines()]
     assert [row['opt_step'] for row in losses] == [step]
     loaded, _ = checkpoint.load(saved)
     assert_snapshots_match(model_snapshot(loaded), model_snapshot(expected))
@@ -257,15 +313,19 @@ def test_interrupt_saves_completed_update(tmp_path, monkeypatch, model_init, mod
     ([b'ABCD', b'EFG'], None, 7, 5, None),
     ([b'ABABC'], [[65, 66]], 3, 3, [257, 67, 256]),
 ], ids = ['byte', 'bpe'])
-def test_train_bpb(tmp_path, monkeypatch, model_settings, docs, merges, updates, scored_bytes, targets):
-    data = tmp_path / 'train'; data.mkdir()
-    for i, doc in enumerate(docs): (data / f'{i:03d}.bin').write_bytes(doc)
-    held = tmp_path / 'eval'; held.mkdir(); (held / 'a.bin').write_bytes(b'ABC')
-    path = tmp_path / 'runs' / 'r' / 'model.safetensors'
+def test_train_bpb(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch,
+    docs: list[bytes], merges: list[list[int]] | None, updates: int, scored_bytes: int,
+    targets: list[int] | None
+):
+    for role in ('train', 'eval'): mock_workspace.mkdir(role)
+    for i, doc in enumerate(docs): mock_workspace.write(f'train/{i:03d}.bin', doc)
+    mock_workspace.write('eval/a.bin', b'ABC')
+    path = mock_workspace.get('runs/r/model.safetensors')
 
     training = runtime.TrainingRun(
-        path, str(data / '*'), str(held / '*'), model_settings, merges, 11, updates,
-        (updates, 10_000, 10_000, 10_000), ('A', 1, 4), max_bytes = 64
+        path, str(mock_workspace.get('train/*')), str(mock_workspace.get('eval/*')), helpers.MockConfig().config, merges, 11, updates,
+        configs.Intervals(updates, 10_000, 10_000, 10_000), configs.Sampling('A', 1, 4), max_bytes = 64
     )
 
     calls = []
@@ -289,11 +349,17 @@ def test_train_bpb(tmp_path, monkeypatch, model_settings, docs, merges, updates,
 @pytest.mark.parametrize(('updates', 'interval', 'ends'), [
     (1, 2, [1]), (2, 2, [2]), (5, 2, [2, 4, 5]),
 ], ids=['partial', 'exact', 'multiple'])
-def test_loss_report_values(tmp_path, monkeypatch, model_settings, updates, interval, ends):
-    data = tmp_path / 'train.bin'; data.write_bytes(b'abcdef')
-    held = tmp_path / 'held.bin'; held.write_bytes(b'WXYZ')
-    run = runtime.TrainingRun(tmp_path / 'model.safetensors', str(data), str(held), model_settings, None,
-                      11, updates, (interval, 100, 100, 100), ('A', 7, 1), max_bytes=4)
+def test_loss_report_values(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch,
+    updates: int, interval: int, ends: list[int]
+):
+    mock_workspace.write('train.bin', b'abcdef')
+    mock_workspace.write('held.bin', b'WXYZ')
+    run = runtime.TrainingRun(
+        mock_workspace.get(mock_workspace.checkpoint), str(mock_workspace.get('train.bin')), str(mock_workspace.get('held.bin')),
+        helpers.MockConfig().config, None, 11, updates,
+        configs.Intervals(interval, 100, 100, 100), SAMPLING._replace(length = 1), max_bytes = 4
+    )
     losses, components = [], []
     original = run.model.train_step
     def capture(inputs, metrics=None):

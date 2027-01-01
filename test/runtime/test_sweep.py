@@ -4,61 +4,105 @@ import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+import helpers.util as helpers
+
 from tmt.runtime import checkpoint, runtime
-from tmt.util.validation import ValidationError
+from tmt.util.base import types
+from tmt.util.base.errors import TMTError
+from tmt.util import configs
 
-def setup_sweep(tmp_path, model_settings, grid):
-    config = tmp_path / 'model.json'
-    config.write_text(json.dumps(checkpoint.group_config(model_settings)))
-    grid_path = tmp_path / 'grid.json'
-    grid_path.write_text(json.dumps(grid))
-    paths = [tmp_path / f'{name}.bin' for name in ('train', 'eval', 'dev')]
-    for path in paths:
-        path.write_bytes(b'abcd')
-    return paths, grid_path, config
+def setup_sweep(workspace: helpers.MockWorkspace, mock: helpers.MockConfig) -> tuple[list[Path], Path, Path]:
+    workspace.write(workspace.config, json.dumps(checkpoint.validate_config(mock.config).dump()))
+    workspace.write(workspace.grid, json.dumps(mock.grid))
 
-def run_sweep(paths, grid, config, output, seed = 11):
+    names = [f'{name}.bin' for name in ('train', 'eval', 'dev')]
+    for name in names: workspace.write(name, b'abcd')
+
+    return [workspace.get(name) for name in names], workspace.get(workspace.grid), workspace.get(workspace.config)
+
+def run_sweep(
+    paths: list[types.FilePath], grid: types.FilePath, config: types.FilePath, output: Path,
+    seed: int = 11, name: str = 'run'
+) -> dict[str, Any]:
     return runtime.sweep(*(str(path) for path in paths), grid, config, output,
-                         'run', seed, 1, (1, 10, 10, 10), ('a', 11, 1), 4)
+                         name, seed, 1, configs.Intervals(1, 10, 10, 10), configs.Sampling('a', 11, 1), 4)
 
-@pytest.mark.parametrize('grid', [[], {'seed': []}, {'seed': [-1]},
-                                 {'seed': [2 ** 64]}, {'tokenizer': [None]},
-                                 {'dim': [0]}, {'block': ['missing']}, {'dim': 4}])
-def test_sweep_invalid_grid_precedes_data_and_output(tmp_path, model_settings, monkeypatch, forbid_call, grid):
-    paths, grid_path, config = setup_sweep(tmp_path, model_settings, grid)
+@pytest.mark.parametrize(('grid', 'message'), [
+    ([], 'Expected type dict for sweep grid'),
+    ({'seed': []}, "sweep grid axis 'seed' must be nonempty"),
+    ({'seed': [-1]}, 'Sweep grid seed'),
+    ({'seed': [2 ** 64]}, 'Sweep grid seed'),
+    ({'seed': [True]}, "Expected type int for Sweep grid seed, instead of type bool"),
+    ({'tokenizer': [None]}, 'sweep grid key \'tokenizer\' is not a model setting'),
+    ({'core': {'dim': [0]}}, "Expected positive number > 0 for config.core.dim"),
+    ({'modules': {'block': [['missing']]}}, "unknown key 'missing'"),
+    ({'modules': {'block': ['tmt0']}}, "axis 'modules\\.block' should hold lists, one per candidate"),
+    ({'modules': {'block': [['tmt0', 'tmt0']]}}, 'config\\.core\\.layers \\(1\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
+    ({'core': {'dim': 4}}, "Expected type list for sweep grid axis 'core.dim'"),
+    ({'core': [4]}, "Expected type dict for sweep grid section 'core'"),
+    ({'core': {'layer': [1]}}, "sweep grid key 'core\\.layer' is not a model setting"),
+    ({'dim': [4]}, "sweep grid key 'dim' is not a model setting"),
+    ({'custom': [{'type': 'tmt0', 'data': {'spred': [1]}}]}, "sweep grid key 'custom\\.tmt0\\.spred' is not a model setting"),
+    ({'custom': [{'type': 'other', 'data': {}}]}, "type 'other' is not in the base config"),
+], ids = [
+    'list', 'empty-axis', 'seed-low', 'seed-high', 'seed-bool', 'tokenizer', 'dim-zero', 'unknown-block',
+    'block-string', 'block-layers',
+    'axis-scalar', 'section-list', 'misspelled', 'flat-key', 'custom-misspelled', 'custom-type'
+])
+def test_sweep_invalid_grid_precedes_data_and_output(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    grid: Any, message: str
+):
+    paths, grid_path, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
     monkeypatch.setattr(runtime.checkpoint, 'ByteFiles', forbid_call)
-    with pytest.raises(ValidationError):
-        run_sweep(paths, grid_path, config, tmp_path / 'out')
-    assert not (tmp_path / 'out').exists()
+    with pytest.raises(TMTError, match = message):
+        run_sweep(paths, grid_path, config, mock_workspace.get('out'))
+    assert not mock_workspace.exists('out')
+
+@pytest.mark.parametrize('name', ['', '.', '..', '../esc', 'a/b', 'a\\b'],
+                         ids = ['empty', 'dot', 'dot-dot', 'parent', 'slash', 'backslash'])
+def test_sweep_invalid_name_precedes_file_access(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    name: str
+):
+    monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
+    with pytest.raises(TMTError, match = 'Received invalid filename:'):
+        run_sweep(['missing'] * 3, 'missing', 'missing', mock_workspace.get('sweeps/out'), name = name)
+    assert not any(mock_workspace.iterdir())
 
 @pytest.mark.parametrize('seed', [-1, 2 ** 64])
-def test_sweep_invalid_seed_precedes_file_access(tmp_path, monkeypatch, forbid_call, seed):
+def test_sweep_invalid_seed_precedes_file_access(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
+    seed: int
+):
     monkeypatch.setattr(runtime.checkpoint, 'load_config', forbid_call)
-    with pytest.raises(ValidationError):
-        run_sweep(['missing'] * 3, 'missing', 'missing', tmp_path / 'out', seed)
-    assert not (tmp_path / 'out').exists()
+    with pytest.raises(TMTError):
+        run_sweep(['missing'] * 3, 'missing', 'missing', mock_workspace.get('out'), seed)
+    assert not mock_workspace.exists('out')
 
 @pytest.mark.parametrize('index', [1, 2])
-def test_sweep_missing_held_out_data_precedes_output(tmp_path, model_settings, index):
-    paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11]})
-    paths[index] = tmp_path / 'missing'
-    with pytest.raises(ValidationError):
-        run_sweep(paths, grid, config, tmp_path / 'out')
-    assert not (tmp_path / 'out').exists()
+def test_sweep_missing_held_out_data_precedes_output(mock_workspace: helpers.MockWorkspace, index: int):
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig().seeds([11]))
+    paths[index] = mock_workspace.get('missing')
+    with pytest.raises(TMTError):
+        run_sweep(paths, grid, config, mock_workspace.get('out'))
+    assert not mock_workspace.exists('out')
 
-def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
-    paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11, 22]})
-    output = tmp_path / 'out'
+def test_sweep_runs_grid_and_records_results(mock_workspace: helpers.MockWorkspace):
+    mock = helpers.MockConfig()
+    paths, grid, config = setup_sweep(mock_workspace, mock)
+    output = mock_workspace.get('out')
     best = run_sweep(paths, grid, config, output)
     rows = [json.loads(line) for line in (output / 'results.jsonl').read_text().splitlines()]
     assert [row['training']['seed'] for row in rows] == [11, 22]
     assert best == min(rows, key = lambda row: row['eval']['full']['bpb'])
     record = json.loads((output / 'sweep.json').read_text())
     assert record['grid'] == {'seed': [11, 22]}
-    assert record['model'] == checkpoint.group_config(model_settings)
+    assert record['model'] == mock.config.dump()
     assert record['training'] == {'seed': 11, 'updates': 1}
     assert record['progress'] == {'completed': 2, 'current': 2}
     assert record['run']['status'] == 'complete'
@@ -79,16 +123,71 @@ def test_sweep_runs_grid_and_records_results(tmp_path, model_settings):
         assert manifest['run']['status'] == 'complete'
         assert manifest['training']['seed'] == row['training']['seed']
 
+def test_sweep_varies_nested_settings(mock_workspace: helpers.MockWorkspace):
+    grid = {
+        'core': {'dim': [4, 8]}, 'hparams': {'temp': [1]},
+        'custom': [{'type': 'tmt0', 'data': {'spread': [2]}}]
+    }
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig(grid = grid))
+    output = mock_workspace.get('out')
+    run_sweep(paths, grid, config, output)
+    rows = [json.loads(line) for line in (output / 'results.jsonl').read_text().splitlines()]
+    assert [row['model']['core']['dim'] for row in rows] == [4, 8]
+    assert [row['model']['hparams']['temp'] for row in rows] == [1.0, 1.0]
+    assert [row['model']['custom'] for row in rows] == [[{'type': 'tmt0', 'data': {'spread': 2}}]] * 2
+    assert [row['model']['hparams']['opt'] for row in rows] == [helpers.MockConfig().config.dump()['hparams']['opt']] * 2
+
+def test_sweep_candidate_overrides_paths():
+    settings = helpers.MockConfig().config
+    axes = runtime.validate_grid({'core': {'dim': [8]}, 'custom': [{'type': 'tmt0', 'data': {'spread': [2]}}], 'seed': [22]}, settings)
+    assert list(axes) == [('core', 'dim'), ('custom', 'tmt0', 'spread'), ('seed', )]
+
+    index, seed, candidate = runtime.sweep_candidate(1, 11, list(axes), (8, 2, 22), settings)
+    assert (index, seed) == (1, 22)
+    assert candidate.core == configs.Core(dim = 8, layers = 1)
+    assert candidate.custom == (configs.TMT0Config(spread = 2), )
+    assert (candidate.hparams, candidate.modules) == (settings.hparams, settings.modules)
+
+def test_sweep_candidate_block_patterns():
+    settings = helpers.MockConfig().config
+    grid = {'core': {'layers': [2]}, 'modules': {'block': [['tmt0'], ['tmt0', 'tmt0']]}}
+    axes = runtime.validate_grid(grid, settings)
+    assert axes[('modules', 'block')] == [['tmt0'], ['tmt0', 'tmt0']]
+
+    candidates = [runtime.sweep_candidate(1, 11, list(axes), (2, block), settings).config for block in axes[('modules', 'block')]]
+    assert [candidate.modules.block for candidate in candidates] == [('tmt0', ), ('tmt0', 'tmt0')]
+    assert [candidate.stack for candidate in candidates] == [('tmt0', 'tmt0')] * 2
+
+def test_sweep_candidate_whole_number_temperature_is_float():
+    settings = helpers.MockConfig().config
+    axes = runtime.validate_grid({'hparams': {'temp': [1]}}, settings)
+    candidate = runtime.sweep_candidate(1, 11, list(axes), (1, ), settings).config
+    assert type(candidate.hparams.temp) is float and candidate.hparams.temp == 1.0
+
+@pytest.mark.parametrize(('opt', 'valid'), [
+    ({'lower': [1], 'upper': [2]}, True),
+    ({'lower': [50000], 'upper': [45000]}, False),
+], ids = ['valid-pair', 'invalid-pair'])
+def test_validate_grid_checks_bound_pairs(opt: dict[str, list[int]], valid: bool):
+    settings = helpers.MockConfig().config
+    grid = {'hparams': {'opt': opt}}
+    if valid: runtime.validate_grid(grid, settings)
+    else:
+        with pytest.raises(TMTError, match = 'upper should be above'): runtime.validate_grid(grid, settings)
+
 @pytest.mark.parametrize(('error', 'status'), [(OSError, 'failed'), (KeyboardInterrupt, 'interrupted')])
-def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeypatch, error, status):
-    paths, grid, config = setup_sweep(tmp_path, model_settings, {'seed': [11, 22]})
-    output = tmp_path / 'out'
+def test_sweep_failure_preserves_completed_row(
+    mock_workspace: helpers.MockWorkspace, monkeypatch: pytest.MonkeyPatch,
+    error: type[BaseException], status: str
+):
+    paths, grid, config = setup_sweep(mock_workspace, helpers.MockConfig())
+    output = mock_workspace.get('out')
     calls = []
     def run(candidate, *args):
         calls.append(candidate)
         if len(calls) == 2:
             raise error('injected failure')
-        return SimpleNamespace(count = lambda: 7), output / 'first.safetensors', {'full': {'bpb': 8.0}}
+        return runtime.SweepRun(SimpleNamespace(count = lambda: 7), output / 'first.safetensors', {'full': {'bpb': 8.0}})
     monkeypatch.setattr(runtime, 'sweep_run', run)
     with pytest.raises(error):
         run_sweep(paths, grid, config, output)
@@ -99,6 +198,6 @@ def test_sweep_failure_preserves_completed_row(tmp_path, model_settings, monkeyp
     rows = (output / 'results.jsonl').read_bytes()
     assert len(rows.splitlines()) == 1
     assert json.loads(rows)['training']['seed'] == 11
-    with pytest.raises(ValidationError, match = 'not empty'):
+    with pytest.raises(TMTError, match = 'Received nonempty directory:'):
         run_sweep(paths, grid, config, output)
     assert (output / 'results.jsonl').read_bytes() == rows

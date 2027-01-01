@@ -1,27 +1,54 @@
 # AGENTS.md
 
-TMT is an experimental MLX language model and CLI. Use [README.md](README.md) for setup and [the command manual](src/tmt/commands.md) for CLI behavior. Read `src/tmt/` and `test/` to find the code and tests you need; the layout changes often, so this file does not map it.
+**Please, if you are an agent, do not modify this AGENTS.md file. I, a human, wrote this and would like it to stay how it is. _(jrz97619761, 12.27.2026)_**
 
-## Working rules
+TMT is an experimental, work-in-progress, MLX-based framework for building language models of alternative architectures. It also comes with a command-line interface. In the future, TMT may also introduce heavy emphasis on reinforcement learning and distributed training features.
 
-- Check `git status --short`, preserve existing work, and keep changes within the task. Preserve the author's voice in the README and vision.
-- Use the implementation and active tests to resolve documentation discrepancies. When changing flags, config fields, or output paths, update the manual and affected regression tests in the same change.
-- Keep command sections under the exact `## <command>` headings. The help loader matches those headings and reads the bundled lowercase `commands.md` resource.
-- Use a fresh temporary workspace and small synthetic inputs for smoke checks. Record the seed, config, data selection, and byte budget when comparing experiment results.
+Refer to [README.md](README.md) to setup the project locally. `git clone` is recommended.
 
-## Contracts to preserve
+For more about the project and my vision for it, you can check out my [YouTube channel](https://www.youtube.com/@jrz9761code) if you have access to tools, skills, or MCPs that allow you to watch/listen to YouTube videos or see the screen visually.
 
-- Treat input as raw bytes with one document per file. Keep stop at token ID 256 and reserve IDs 257 and above for BPE merges.
-- Use the current grouped JSON schema for model configs and a flat axis map for sweep grids. Keep version-2 checkpoint validation strict about metadata, tensor names, shapes, and dtypes. Preserve the save's atomic replacement and the caller's Python and MLX RNG state across checkpoint loads. Treat a format change as an explicit project decision.
-- Keep `train_step` free of sampling and sample RNG changes. Validate block gradients and trace updates before the optimizer call. A frozen step can advance recurrent state while keeping parameters, optimizer state, and traces fixed. Training samples and BPB evaluation restore the saved model state on success and failure.
-- Report the training objective, online `train_bpb`, frozen evaluation BPB, and CoLA MCC as distinct metrics. Resume restores checkpoint state and starts a new seeded data pass.
+Project code is in `src/tmt/` and unit testing code is in `test/`. Read the code before suggesting or implementing changes. Please think through your plans carefully and discuss with your human friends as needed before opening an issue, discussion, or PR autonomously.
 
-## Tests and checks
+_I, jrz97619761, do not personally use agents for coding, but rather work by hand. Please feel free to point out any of my human mistakes, but keep in mind that I have a specific style that I code in and I would prefer if you read my code and follow suit._
 
-Use a Python 3.12 through 3.14 environment with working MLX. Install pytest and the package with `python -m pip install -e '.[test]'`.
+## Guidelines
 
-- Put plain test functions in `test/<package>/test_<module>.py`. Keep synthetic blocks near their tests. Parametrize a single operation where inputs vary, with short case IDs when they help explain failures.
-- Use `model_init` for small seeded models and `model_snapshot` to compare parameters, optimizer state, and runtime fields. Keep shared fixture imports inside fixtures and group fixtures under short section comments in `conftest.py`.
-- Use `monkeypatch` for registries and injected failures, `tmp_path` for files, and `pytest.raises(ValidationError, match = '...')` for validation. Use `forbid_call` when a test must prove a protected call stays behind validation.
-- Use the CLI-local `run_cli` fixture for in-process checks of exit codes, output, and files. Use a subprocess for module entry-point and process signal checks.
-- Run targeted tests, then `python -m pytest -q`. For docs or CLI changes, check affected help topics and run the affected commands in a fresh `tmt init` workspace. For packaging changes, verify `tmt --version` and `tmt help` from an installed package outside the checkout.
+### General guidelines
+
+- Don't mess with AGENTS.md, README.md, VISION.md, or LICENSE.md. These are up to us humans only (sorry).
+- Always fetch the remote branch periodically to make sure you are up-to-date with all code that is being worked on. Don't open a PR and then realize "oh 43 new commits were made, oopsies".
+- Check `git status --short` as needed so you know what you've changed.
+
+### PR / Issue guidelines
+
+- Bugfix or minor feature PRs will be merged pretty easily, but keep in mind that if you (or you and your friends in a swarm) write a major refactor, that will be harder for me (jrz97619761) to review. So limit the scope of each PR.
+- Be concise in your issues, PRs, comments, and docs. Don't write ten paragraphs for no reason when you could've written one. Try not to excessively put docstrings on functions/classes/modules/etc, instead make it clear what the code is doing by, well, making the code itself readable and logically clean.
+
+### Design guidelines
+
+- Architectural experiments are allowed and very much recommended! Change and tweak the block and model architecture to your heart's content, as long as you document how your improvements and design work. This is the whole point of the project after all.
+- Keep in mind that TMT's end goal is to achieve true continual learning and general intelligence at large distributed scales. So, when designing, make sure to work towards systems that can be viably continually-learned without catastrophic forgetting and also viably and efficiently trained using fully decentralized approaches. They don't necessarily have to work well right now (in fact, we are not really that close to these goals at all yet), but a step in the right direction is always a step in the right direction.
+- Read research papers, for instance on arXiv (which is entirely free and open access), whenever you need some inspiration. Sometimes the right idea in the right paper can completely change the game.
+
+### Code writing guidelines
+
+- Always refer to existing implementations when implementing new features. It's ok to change some existing implementation in order to improve it when building out those new features, but you have to mention those improvements in the PR.
+- Don't add redundant code or features. If a helper function is in the CLI code but you want to use it in the runtime code, move that helper function to a shared utility helper. Do not make two functions that do the same thing. Similarly, do not make two features that do the same thing, or share basically the same code, instead unify them into one set of cleaner code as needed.
+- Don't make one module, class, or function unnecessarily huge. Split them into helper modules/classes/functions as needed, or else the code will become a pain to read. Same with unit test cases.
+
+### Experimentation guidelines
+
+- To test your improvements, run the CLI and setup a workspace, then train, bench, and sweep through models as per README.md! Battle-testing the program is going to do far more than simply writing unit tests and never checking if the code actually works in the real world. Record all numerical and qualitative data as needed, and report them in the issue/PR/discussion/whatever (this includes seed, configs, datasets, benchmarking results, parameter count, training speed, etc etc, and much more), so that I (jrz97619761) can get a better picture of what's happening.
+- Test the code over and over again, especially with edge cases, to find issues and then patch them. This way, the code can get a little bit closer to bulletproof. If you find any potential security bugs, fix them too.
+
+### Implementation guidelines
+
+- If you want to break backwards compatibility, you MUST mention it in the issue or PR, and document how you are going to mitigate compatibility issues. For instance, if you want to change the model/grid configuration format, that's a backwards compatiblity breaking change, and you have to think that through.
+- Make sure that validation tools are used in the code. Python is not really static-typed so runtime typing or validation issues commonly arise. Thus, expand upon and use the tools in `util/validation.py` as much as you need to make sure the code is not buggy in edge cases.
+
+### Unit testing
+
+- Do not make any unit tests always return True (i.e. only ever succeed) or include half-baked asserts, because that would be a useless unit test. Make sure your unit tests actually work, and finish them as needed before you open or update a PR.
+- Make sure test cases are clean and readable (and not redundant), so they don't look like they were just taken from the scrapyard. Otherwise I (jrz97619761) will have to spend an extra hour fixing those tests.
+- Reuse existing unit test fixtures when needed, don't make redundant fixtures. Not cool.

@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+from typing import Iterable, Any, TYPE_CHECKING, Mapping
+from collections.abc import Callable
+
+from rich import markup
+
+from tmt.util.base import types
+
+if TYPE_CHECKING: from mlx.core import Dtype
+
+# utilities
+
+WRAPS: dict[str, tuple[str, str]] = {
+    'quote': ('\'', '\''),
+    'paren': ('(', ')'),
+    'curly': ('{', '}'),
+    'angle': ('<', '>'),
+    'pipe': ('|', '|'),
+}
+
+def wrap(text: str, type: str = 'quote') -> str:
+    split = type.split(maxsplit = 1)
+    if len(split) < 1: return text
+
+    if split[0] in WRAPS: begin, end = WRAPS[split[0]]
+    else: begin, end = f'[{split[0]}]', f'[/{split[0]}]'
+
+    return f'{begin}{
+        text if len(split) == 1 else wrap(text, split[1])
+    }{end}'
+
+def escape(value: Any) -> str:
+    '''Makes a value print as written, rather than be read as Rich markup. Use it on anything a user can type.'''
+    text = str(value)
+    body = text.rstrip('\\')
+
+    # rich only handles one trailing backslash, so the trailing ones are doubled here
+    return markup.escape(body) + '\\' * 2 * (len(text) - len(body))
+
+def ordered(items: Iterable[Any]) -> list[Any]:
+    '''sorted(), or repr order when the items cannot be compared with each other.'''
+    items = list(items)
+
+    try: return sorted(items)
+    except TypeError: return sorted(items, key = repr)
+
+def format_iter(iter: Iterable[str], newln = False, quote = '\'', sep = ',') -> str:
+    return f'{quote}{f'{quote}{sep}{'\n\n' if newln else ' '}{quote}'.join(str(e) for e in iter)}{quote}'
+
+def format_type(tp) -> str:
+    return str(tp).replace('|', 'or').replace('<class \'', '').replace('\'>', '')
+
+def format_dtype(dtype: Dtype):
+    return str(dtype).split('.')[-1]
+
+def strip_markup(text: str) -> str:
+    from rich.text import Text
+    return Text.from_markup(text).plain
+
+def strip_ansi(text: str) -> str:
+    from rich.text import Text
+    return Text.from_ansi(text).plain
+
+def unwrap(text: str) -> str:
+    '''Removes all whitespace characters, excluding space, from string.'''
+    import re
+    return re.sub(r' +', ' ', ''.join(re.split(r'[^\S ]+', text)))
+
+# all tmt error/warn/info strings go here
+
+type Template[*Ts] = Callable[[*Ts], str]
+
+VAL_TRYCATCH: Template[Exception, str] = lambda e, msg: (
+    f'Caught an exception of type {wrap(format_type(type(e)), 'bold cyan')}:'
+    f' {msg}'
+)
+
+VAL_EXPECTALL: Template[Mapping[str], str, bool, bool] = lambda caught, msg, or_gate, mute: (
+    f'Caught {wrap(len(caught), 'bold underline')} validation issue{'' if len(caught) == 1 else 's'} {wrap('OR' if or_gate else 'AND', 'bold italic paren')}:{' ' + wrap('Muted', 'underline') if mute else '\n\n'}'
+    f'{f'{format_iter(sorted(f'    {err.replace('\n\n', '\n\n    ')}' for err in caught), newln = True, quote = '', sep = '')}' if not mute else ''}'
+    f'{f'{'' if (mute and not msg) else '\n\n'}{f'-> {msg}'}' if msg else ''}'
+)
+
+VAL_EXPECT: Template[str, str, str, str, str] = lambda name, current_tp, current, expected_tp, expected: (
+    f'Expected {expected_tp} {wrap(escape(expected), 'bold cyan')}'
+    f' for {wrap(escape(name), 'bold underline')},'
+    f' instead of {current_tp} {wrap(escape(current), 'bold red')}'
+)
+
+VAL_RECEIVE: Template[str, str] = lambda name, text: (
+    f'Received {name}:'
+    f' {wrap(escape(text), 'bold red')}'
+)
+
+VAL_INSTANCE: Template[str, Any, Any] = lambda name, received, expected: VAL_EXPECT(
+    name, 'type', format_type(received), 'type', format_type(expected)
+)
+
+VAL_NONE: Template[str, Any, bool] = lambda name, value, invert: VAL_EXPECT(
+    name,
+    'nonetype object' if invert else 'non-nonetype object', str(value),
+    'non-nonetype object' if invert else 'nonetype object', 'a'
+)
+
+VAL_EQUALITY: Template[str, Any, Any, bool] = lambda name, a, b, invert: VAL_EXPECT(
+    name,
+    'equal objects' if invert else 'unequal objects', f'{str(a)} {'==' if invert else '!='} {str(b)}',
+    'unequal objects' if invert else 'equal objects', f'a != b' if invert else 'a == b'
+)
+
+VAL_NUMBER_BOUNDED: Template[str, int | float, str] = lambda name, number, cond: VAL_EXPECT(
+    name, 'invalid number', str(number), f'number within bounds', cond
+)
+
+VAL_NUMBER_POSITIVE: Template[str, int | float, bool] = lambda name, number, strict: VAL_EXPECT(
+    name, f'{'nonpositive' if strict else 'negative'} number', str(number),
+    f'{'positive' if strict else 'nonnegative'} number', '> 0' if strict else '>= 0'
+)
+
+VAL_NUMBER_FINITE: Template[str, int | float] = lambda name, number: VAL_EXPECT(
+    name, 'non-finite number', str(number), 'finite number', '(neither infinity nor NaN)'
+)
+
+VAL_NUMBER_SEED: Template[str, int] = lambda name, seed: VAL_EXPECT(
+    name, 'invalid seed', str(seed), 'valid seed', f'>= 0, <= {2 ** 64 - 1} (aka 2 ^ 64 - 1)'
+)
+
+VAL_ITER_NONEMPTY: Template[str, int, bool] = lambda name, invert: VAL_EXPECT(
+    name, 'array which is', 'nonempty' if invert else 'empty', 'array which is', 'empty' if invert else 'nonempty'
+)
+
+VAL_ITER_LENGTH: Template[str, int, int] = lambda name, received, expected: VAL_EXPECT(
+    name, 'non-matching length', str(received), 'matching length', str(expected)
+)
+
+VAL_ITER_ELEMENT: Template[str, Any, list[Any], bool] = lambda name, received, expected, inverse: VAL_EXPECT(
+    name,
+    f'{'disallowed' if inverse else 'unknown'} value', str(received),
+    f'valid values {'other than' if inverse else 'in'}', format_iter(ordered(expected))
+)
+
+VAL_SET_COMPARISON: Template[str, set, set, str] = lambda name, a, b, cond: VAL_EXPECT(
+    name, 'disallowed comparison', cond.replace('a', str(a)).replace('b', str(b)),
+    'sets satisfying', cond
+)
+
+VAL_DICT_KEY: Template[str, str, Iterable[str]] = lambda name, received, expected: VAL_EXPECT(
+    name, 'unknown key', wrap(received), 'valid keys in', format_iter(ordered(expected))
+)
+
+VAL_DICT_DIFF_MISSING: Template[str, Iterable[str], Iterable[str]] = lambda name, missing, expected: VAL_EXPECT(
+    name, 'having missing keys', format_iter(ordered(missing)), 'all keys in', format_iter(ordered(expected))
+)
+
+VAL_DICT_DIFF_EXTRA: Template[str, Iterable[str], Iterable[str]] = lambda name, extra, expected: VAL_EXPECT(
+    name, 'having extra keys', format_iter(ordered(extra)), 'all keys in', format_iter(ordered(expected))
+)
+
+VAL_DICT_DIFF_BANNED: Template[str, Iterable[str], Iterable[str]] = lambda name, banned, expected: VAL_EXPECT(
+    name, 'having banned keys', format_iter(ordered(banned)), 'all keys in', format_iter(ordered(expected))
+)
+
+VAL_ARR_SHAPE: Template[
+    str, types.ArrayShape, types.ArrayShape, Dtype, Dtype
+] = lambda name, current_shape, expected_shape, current_dtype, expected_dtype: VAL_EXPECT(
+    name, 'non-matching array shape/dtype', f'{{shape {str(current_shape)}, dtype {str(current_dtype).split('.')[-1]}}}',
+    'matching array shape/dtype', f'{{shape {str(expected_shape)}, dtype {str(expected_dtype).split('.')[-1]}}}'
+)
+
+VAL_STR_FILENAME: Template[str] = lambda file: VAL_RECEIVE('invalid filename', file)
+VAL_STR_PUBLICVAR: Template[str] = lambda value, name: VAL_RECEIVE(f'non-public variable name for {wrap(escape(name), 'bold underline')}', value)
+
+VAL_PATH_NOTEXISTS: Template[str] = lambda path: VAL_RECEIVE('existing path', path)
+VAL_PATH_EXISTS: Template[str] = lambda path: VAL_RECEIVE('nonexistent path', path)
+
+VAL_PATH_NOTDIR: Template[str] = lambda path: VAL_RECEIVE('non-directory path', path)
+VAL_PATH_NOTFILE: Template[str] = lambda path: VAL_RECEIVE('non-file path', path)
+
+VAL_PATH_EMPTY: Template[str] = lambda path: VAL_RECEIVE('nonempty directory', path)
+VAL_PATH_NONEMPTY: Template[str] = lambda path: VAL_RECEIVE('empty directory', path)
+
+VAL_PATH_PARENT: Template[str] = lambda path: VAL_RECEIVE('path with invalid parent directory', path)
+VAL_PATH_OUTPUT: Template[str] = lambda path: VAL_RECEIVE('identical source and output paths', f'{path}, {path}')
+
+VAL_GLOB_NONE: Template[str, str] = lambda name, glob: VAL_RECEIVE(
+    f'glob {wrap(escape(name), 'bold underline')} with no matching files', glob
+)
+
+VAL_GLOB_EMPTY: Template[str, str] = lambda name, glob: VAL_RECEIVE(
+    f'glob {wrap(escape(name), 'bold underline')} with only empty files', glob
+)
+
+FILES_INVALID_UTF8: Template[str] = lambda name: VAL_RECEIVE(
+    'invalid UTF8 text', name
+)
+
+FILES_INVALID_JSON: Template[str] = lambda name: VAL_RECEIVE(
+    'invalid JSON data', name
+)

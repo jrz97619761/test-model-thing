@@ -1,50 +1,68 @@
 from __future__ import annotations
 import pytest
 
+from pathlib import Path
+from typing import Any
+
+import helpers.util as helpers
+
 # general
 
 @pytest.fixture
-def forbid_call():
+def forbid_call() -> helpers.ForbidCall:
     def fail(*args, **kwargs): pytest.fail('unexpected call before input validation')
     return fail
+
+# cli
+
+@pytest.fixture(autouse = True)
+def plain_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tmt.util.base import errors
+
+    monkeypatch.setattr(errors.TMTError, 'show', errors.TMTError.show_plain)
+
+@pytest.fixture
+def mock_workspace(tmp_path: Path) -> helpers.MockWorkspace:
+    return helpers.MockWorkspace(tmp_path)
+
+@pytest.fixture
+def mock_workspace_factory(tmp_path_factory: pytest.TempPathFactory) -> helpers.MockWorkspaceFactory:
+    def create(name: str) -> helpers.MockWorkspace:
+        return helpers.MockWorkspace(tmp_path_factory.mktemp(name))
+
+    return create
 
 # model
 
 @pytest.fixture
-def model_settings():
-    from tmt.runtime.checkpoint import DEFAULT_CONFIG
-    return {**DEFAULT_CONFIG, 'dim': 4, 'layers': 1, 'spread': 4}
-
-@pytest.fixture
-def model_init(model_settings):
+def model_create() -> helpers.CreateModel:
     from tmt.runtime.checkpoint import preserve_seed, seed
     from tmt.model.model import Model
-    from tmt.model.blocks import Config
 
-    def create(overrides: Config = {}, model_seed = 11):
+    def create(overrides: dict[str, Any] = {}, model_seed: int = 11) -> Model:
         with preserve_seed():
             seed(model_seed)
-            return Model({**model_settings, **overrides})
+            return Model(helpers.MockConfig().override(overrides).config)
 
     return create
 
 @pytest.fixture
-def model_snapshot():
+def model_snapshot() -> helpers.SnapshotModel:
     from mlx.utils import tree_flatten
     from tmt.model.model import Model
 
-    def take(model: Model):
-        tree = {
+    def take(model: Model) -> dict[str, Any]:
+        return {name: value.tolist() for name, value in tree_flatten({
             'parameters': model.trainable_parameters(),
             'optimizer': model.optimizer.opt.state,
             'runtime': model.snapshot(),
-        }
-        return {name: value.tolist() for name, value in tree_flatten(tree)}
+        })}
 
     return take
 
 @pytest.fixture
-def assert_snapshots_match():
+def assert_snapshots_match() -> helpers.AssertSnapshots:
+    ### assert snapshots match contributed by willowwf ###
     import mlx.core as mx
 
     # Outside Metal, MLX can round the same float32 training step differently depending on
@@ -54,11 +72,11 @@ def assert_snapshots_match():
     # 1e-6 of that scale. On Metal, snapshots must match bit for bit.
     metal = mx.default_device() == mx.gpu and mx.metal.is_available()
 
-    def flat(value):
+    def flat(value: Any) -> list[Any]:
         if isinstance(value, list): return [item for part in value for item in flat(part)]
         return [value]
 
-    def check(actual, expected):
+    def check(actual: dict[str, Any], expected: dict[str, Any]) -> None:
         if metal:
             assert actual == expected
             return
