@@ -1,13 +1,25 @@
 from __future__ import annotations
 from typing import NamedTuple, Any, NoReturn, TYPE_CHECKING, Generator
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tmt.util.base import types
+import pytest
+
+from tmt.util.base import types, texts
+from tmt.util.base.errors import TMTError
 from tmt.util import configs
 
 if TYPE_CHECKING: from tmt.model.model import Model
+
+# errors
+
+@contextmanager
+def fails(message: str) -> Generator[pytest.ExceptionInfo[TMTError], None, None]:
+    '''Expects a TMTError that holds the given text, which a template in texts.py makes.'''
+    with pytest.raises(TMTError) as info: yield info
+    assert texts.strip_markup(message) in str(info.value)
 
 # cli result
 

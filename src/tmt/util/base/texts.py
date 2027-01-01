@@ -176,7 +176,7 @@ VAL_ARR_SHAPE: Template[
     'matching array shape/dtype', f'{{shape {str(expected_shape)}, dtype {str(expected_dtype).split('.')[-1]}}}'
 )
 
-VAL_STR_FILENAME: Template[str] = lambda file: VAL_RECEIVE('invalid filename', one_line(file))
+VAL_STR_FILENAME: Template[str, str] = lambda file, why = '': VAL_RECEIVE('invalid filename', one_line(file)) + (f' ({why})' if why else '')
 VAL_STR_PUBLICVAR: Template[str] = lambda value, name: VAL_RECEIVE(f'non-public variable name for {wrap(escape(name), 'bold underline')}', value)
 
 VAL_PATH_NOTEXISTS: Template[str] = lambda path: VAL_RECEIVE('existing path', path)
@@ -191,6 +191,8 @@ VAL_PATH_NONEMPTY: Template[str] = lambda path: VAL_RECEIVE('empty directory', p
 VAL_PATH_PARENT: Template[str] = lambda path: VAL_RECEIVE('path with invalid parent directory', path)
 VAL_PATH_UNWRITABLE: Template[str] = lambda path: VAL_RECEIVE('unwritable output directory', path)
 VAL_PATH_OUTPUT: Template[str] = lambda path: VAL_RECEIVE('identical source and output paths', f'{path}, {path}')
+
+VAL_PATH_CHECKPOINT: Template[str, str] = lambda path, belongs: f'{escape(path)} is a checkpoint, where {belongs} belongs'
 
 VAL_GLOB_NONE: Template[str, str] = lambda name, glob: VAL_RECEIVE(
     f'glob {wrap(escape(name), 'bold underline')} with no matching files', glob
@@ -207,3 +209,27 @@ FILES_INVALID_UTF8: Template[str] = lambda name: VAL_RECEIVE(
 FILES_INVALID_JSON: Template[str] = lambda name: VAL_RECEIVE(
     'invalid JSON data', name
 )
+
+CONFIG_BOUNDS: Template[()] = lambda: 'config.hparams.opt.upper should be above config.hparams.opt.lower'
+
+CONFIG_LAYERS: Template[int, int] = lambda layers, pattern: (
+    f'config.core.layers ({layers}) should be a multiple of the length of config.modules.block ({pattern})'
+)
+
+CONFIG_CUSTOM_UNKNOWN: Template[str, str, Iterable[str]] = lambda name, received, known: (
+    f'{name} {escape(repr(received))} is not a known custom format, known: {', '.join(sorted(known))}'
+)
+
+CONFIG_CUSTOM_DUPLICATE: Template[()] = lambda: 'config.custom should hold each type at most once'
+CONFIG_CUSTOM_MISSING: Template[str, str] = lambda name, format: f'{name} needs a config.custom entry of type {format!r}'
+
+CONFIG_VOCAB: Template[int, int] = lambda vocab, size: f'config.core.vocab is {vocab}, but the tokenizer has {size} tokens'
+
+CONFIG_SETTING_UNKNOWN: Template[str, str] = lambda source, setting: f'{source} {escape(repr(setting))} is not a model setting'
+CONFIG_GRID_CUSTOM: Template[str, str] = lambda name, received: (
+    f'{name} type {escape(repr(received))} is not in the base config; add it to the base config\'s custom list first'
+)
+
+CONFIG_SET_FORM: Template[str] = lambda entry: f'--set takes PATH=VALUE, such as core.dim=64, not {escape(repr(entry))}'
+CONFIG_SET_SECTION: Template[str] = lambda name: f'--set {escape(repr(name))} names a section, not a setting'
+CONFIG_SET_JSON: Template[str, str, str] = lambda name, example, text: escape(f'--set {name} takes a JSON value, such as {example}, not {text!r}')

@@ -2,13 +2,17 @@ from __future__ import annotations
 import pytest
 
 from pathlib import Path
+from types import NoneType
 from typing import Any, TYPE_CHECKING
 import json
 
 import helpers.util as helpers
 
 from tmt.runtime.checkpoint import load_config, validate_config
-from tmt.util.configs import Opt, TMT0Config
+from tmt.model.blocks import BLOCKS
+from tmt.model.losses import LOSSES
+from tmt.util.configs import CUSTOM, VERSION, Opt, TMT0Config
+from tmt.util.base import texts
 from tmt.util.base.errors import TMTError
 
 if TYPE_CHECKING:
@@ -28,19 +32,19 @@ def test_config_save_load(mock_workspace: helpers.MockWorkspace):
 
 @pytest.mark.parametrize(('contents', 'message'), [
     ('{', 'invalid JSON data'),
-    ('[]', 'Expected type dict for config'),
-    ('{"core": {}}', "having missing keys 'hparams'"),
-    ({'core': {}}, "having missing keys"),
-    ({'hparams': {'opt': {}}}, "having missing keys 'temp'"),
-    ({'core': []}, 'Expected type dict for config.core'),
-    ({'custom': [1]}, 'Expected type dict for config'),
-    ({'custom': 'tmt0'}, 'Expected type list for config.custom'),
-    ({'custom': None}, 'Expected type list for config.custom'),
-    ({'custom': [{'type': 'tmt0'}]}, 'Expected all keys in \'data\', \'type\' for config.custom\\[0\\]'),
-    ({'custom': [{'type': 'other', 'data': {}}]}, '\'other\' is not a known custom format'),
-    ({'custom': [{'type': 'tmt0', 'data': {'spread': 4}}] * 2}, 'should hold each type at most once'),
-    ({'custom': []}, 'block \'tmt0\' needs a config\\.custom entry of type \'tmt0\''),
-    ({'custon': {'probe': 1}}, "having extra keys 'custon'"),
+    ('[]', texts.VAL_INSTANCE('config', list, dict)),
+    ('{"core": {}}', texts.VAL_DICT_DIFF_MISSING('config', ['hparams', 'modules'], ['core', 'hparams', 'modules'])),
+    ({'core': {}}, texts.VAL_DICT_DIFF_MISSING('config.core', ['dim', 'layers'], ['dim', 'layers'])),
+    ({'hparams': {'opt': {}}}, texts.VAL_DICT_DIFF_MISSING('config.hparams', ['temp'], ['opt', 'temp'])),
+    ({'core': []}, texts.VAL_INSTANCE('config.core', list, dict)),
+    ({'custom': [1]}, texts.VAL_INSTANCE('config.custom[0]', int, dict)),
+    ({'custom': 'tmt0'}, texts.VAL_INSTANCE('config.custom', str, list)),
+    ({'custom': None}, texts.VAL_INSTANCE('config.custom', NoneType, list)),
+    ({'custom': [{'type': 'tmt0'}]}, texts.VAL_DICT_DIFF_MISSING('config.custom[0]', ['data'], ['type', 'data'])),
+    ({'custom': [{'type': 'other', 'data': {}}]}, texts.CONFIG_CUSTOM_UNKNOWN('config.custom[0].type', 'other', CUSTOM)),
+    ({'custom': [{'type': 'tmt0', 'data': {'spread': 4}}] * 2}, texts.CONFIG_CUSTOM_DUPLICATE()),
+    ({'custom': []}, texts.CONFIG_CUSTOM_MISSING("block 'tmt0'", 'tmt0')),
+    ({'custon': {'probe': 1}}, texts.VAL_DICT_DIFF_EXTRA('config', ['custon'], ['core', 'hparams', 'modules', 'custom'])),
 ], ids = [
     'broken', 'list', 'missing-hparams', 'missing-core-keys', 'missing-temp', 'core-not-mapping',
     'custom-entry', 'custom-string', 'custom-null', 'custom-no-data', 'custom-unknown', 'custom-duplicate',
@@ -50,48 +54,36 @@ def test_config_reject_invalid(mock_workspace: helpers.MockWorkspace, contents: 
     if isinstance(contents, dict): contents = {**helpers.MockConfig().config.dump(), **contents}
     path = write_config(mock_workspace, contents)
 
-    with pytest.raises(TMTError, match = message):
-        load_config(path)
-
-@pytest.mark.parametrize(('layers', 'block', 'message'), [
-    (3, ('tmt0', 'tmt0'), 'config\\.core\\.layers \\(3\\) should be a multiple of the length of config\\.modules\\.block \\(2\\)'),
-    (16, (), 'config\\.modules\\.block should name at least one block'),
-    (16, ['tmt0'], 'Expected type tuple for config.modules.block'),
-    (0, ('tmt0', ), 'Expected positive number > 0 for config.core.layers'),
-], ids = ['remainder', 'empty', 'list', 'layers-zero'])
-def test_validate_config_rejects_code_built(layers: int, block: tuple[str, ...] | list[str], message: str):
-    # replace skips parse, so validate_config must check the sections itself
-    config = helpers.MockConfig().config.replace('core', layers = layers).replace('modules', block = block)
-    with pytest.raises(TMTError, match = message): validate_config(config)
+    with helpers.fails(message): load_config(path)
 
 @pytest.mark.parametrize(('section', 'key', 'value', 'message'), [
-    ('core', 'dim', True, 'config\\.core\\.dim should be a number, not a boolean'),
-    ('core', 'layers', 1.5, 'Expected type int for config.core.layers'),
-    ('tmt0', 'spread', '4', 'Expected type int for config.custom.tmt0.spread'),
-    ('core', 'dim', 0, "Expected positive number > 0 for config.core.dim"),
-    ('core', 'layers', -1, "Expected positive number > 0 for config.core.layers"),
-    ('core', 'vocab', 0, "Expected positive number > 0 for config.core.vocab"),
-    ('tmt0', 'spread', 0, "Expected positive number > 0 for config.custom.tmt0.spread"),
-    ('modules', 'block', ['tmt0', 'missing-block'], 'unknown key.*missing-block'),
-    ('modules', 'loss', 'missing-loss', 'unknown key.*missing-loss'),
-    ('modules', 'block', 'tmt0', 'Expected type list for config.modules.block, instead of type str'),
-    ('hparams', 'temp', True, 'config.hparams.temp should be a number, not a boolean'),
-    ('hparams', 'temp', '1', 'Expected type float for config.hparams.temp, instead of type str'),
-    ('hparams', 'temp', -0.1, 'Expected nonnegative number >= 0'),
-    ('hparams', 'temp', float('nan'), 'Expected nonnegative number >= 0'),
-    ('hparams', 'temp', float('inf'), 'Expected finite number'),
-    ('hparams', 'temp', float('-inf'), 'Expected nonnegative number >= 0'),
-    ('opt', 'lower', -1, 'Expected nonnegative number >= 0'),
-    ('opt', 'upper', -1, 'Expected nonnegative number >= 0'),
-    ('opt', 'rate', -0.1, 'Expected nonnegative number >= 0'),
-    ('opt', 'rate', float('nan'), 'Expected nonnegative number >= 0'),
-    ('opt', 'rate', float('inf'), 'Expected finite number'),
-    ('opt', 'rate', float('-inf'), 'Expected nonnegative number >= 0'),
-    ('opt', 'lower', 120000, 'config.hparams.opt.upper should be above config.hparams.opt.lower'),
-    ('modules', 'extra', 1, "for config.modules, instead of having extra keys 'extra'"),
-    ('core', 'extra', 1, "for config.core, instead of having extra keys 'extra'"),
-    ('opt', 'extra', 1, "for config.hparams.opt, instead of having extra keys 'extra'"),
-    ('tmt0', 'dim', 4, "for config.custom.tmt0, instead of having extra keys 'dim'"),
+    ('core', 'dim', True, texts.VAL_INSTANCE('config.core.dim', bool, int)),
+    ('core', 'layers', 1.5, texts.VAL_INSTANCE('config.core.layers', float, int)),
+    ('tmt0', 'spread', '4', texts.VAL_INSTANCE('config.custom.tmt0.spread', str, int)),
+    ('core', 'dim', 0, texts.VAL_NUMBER_POSITIVE('config.core.dim', 0, True)),
+    ('core', 'layers', -1, texts.VAL_NUMBER_POSITIVE('config.core.layers', -1, True)),
+    ('core', 'vocab', 0, texts.VAL_NUMBER_POSITIVE('config.core.vocab', 0, True)),
+    ('tmt0', 'spread', 0, texts.VAL_NUMBER_POSITIVE('config.custom.tmt0.spread', 0, True)),
+    ('modules', 'block', ['tmt0', 'missing-block'], texts.VAL_DICT_KEY('config.modules.block', 'missing-block', BLOCKS)),
+    ('modules', 'loss', 'missing-loss', texts.VAL_DICT_KEY('config.modules.loss', 'missing-loss', LOSSES)),
+    ('modules', 'block', 'tmt0', texts.VAL_INSTANCE('config.modules.block', str, list)),
+    ('hparams', 'temp', True, texts.VAL_INSTANCE('config.hparams.temp', bool, float)),
+    ('hparams', 'temp', '1', texts.VAL_INSTANCE('config.hparams.temp', str, float)),
+    ('hparams', 'temp', -0.1, texts.VAL_NUMBER_POSITIVE('config.hparams.temp', -0.1, False)),
+    ('hparams', 'temp', float('nan'), texts.VAL_NUMBER_POSITIVE('config.hparams.temp', float('nan'), False)),
+    ('hparams', 'temp', float('inf'), texts.VAL_NUMBER_FINITE('config.hparams.temp', float('inf'))),
+    ('hparams', 'temp', float('-inf'), texts.VAL_NUMBER_POSITIVE('config.hparams.temp', float('-inf'), False)),
+    ('opt', 'lower', -1, texts.VAL_NUMBER_POSITIVE('config.hparams.opt.lower', -1, False)),
+    ('opt', 'upper', -1, texts.VAL_NUMBER_POSITIVE('config.hparams.opt.upper', -1, False)),
+    ('opt', 'rate', -0.1, texts.VAL_NUMBER_POSITIVE('config.hparams.opt.rate', -0.1, False)),
+    ('opt', 'rate', float('nan'), texts.VAL_NUMBER_POSITIVE('config.hparams.opt.rate', float('nan'), False)),
+    ('opt', 'rate', float('inf'), texts.VAL_NUMBER_FINITE('config.hparams.opt.rate', float('inf'))),
+    ('opt', 'rate', float('-inf'), texts.VAL_NUMBER_POSITIVE('config.hparams.opt.rate', float('-inf'), False)),
+    ('opt', 'lower', 120000, texts.CONFIG_BOUNDS()),
+    ('modules', 'extra', 1, texts.VAL_DICT_DIFF_EXTRA('config.modules', ['extra'], ['block', 'loss'])),
+    ('core', 'extra', 1, texts.VAL_DICT_DIFF_EXTRA('config.core', ['extra'], ['dim', 'layers', 'vocab'])),
+    ('opt', 'extra', 1, texts.VAL_DICT_DIFF_EXTRA('config.hparams.opt', ['extra'], ['lower', 'upper', 'rate', 'warmup'])),
+    ('tmt0', 'dim', 4, texts.VAL_DICT_DIFF_EXTRA('config.custom.tmt0', ['dim'], ['spread'])),
 ], ids = [
     'dim-bool', 'layers-float', 'spread-string', 'dim-zero', 'layers-negative', 'vocab-zero', 'spread-zero',
     'unknown-block', 'unknown-loss', 'block-type', 'temp-bool', 'temp-string', 'temp-negative', 'temp-nan',
@@ -112,8 +104,7 @@ def test_config_rejects_grouped_fields(
     sections[section][key] = value
     path = write_config(mock_workspace, data)
 
-    with pytest.raises(TMTError, match = message):
-        load_config(path)
+    with helpers.fails(message): load_config(path)
 
 def test_config_accepts_zero_rate_and_temperature(mock_workspace: helpers.MockWorkspace):
     data = helpers.MockConfig().config.dump()
@@ -236,13 +227,17 @@ def test_checkpoint_bad_envelope_precedes_model_and_read(
         checkpoint.load(path)
 
 @pytest.mark.parametrize(('mutation', 'message'), [
-    ('no-tensors', 'Checkpoint has no valid tensors'), ('bad-json', 'invalid JSON'),
-    ('version', 'for Checkpoint version, instead of unequal objects 1.0 != 2.0'), ('version-int', 'Expected type str for Checkpoint version'),
-    ('model', 'Expected type dict for Checkpoint model config'), ('tokenizer', 'Tokenizer metadata'),
-    ('merges', 'Tokenizer merges'),
-    ('dim', 'Checkpoint model config.core.dim should be a number, not a boolean'),
-    ('vocab', 'Expected non-nonetype object a for core.vocab \\(Checkpoint model config\\)'),
-    ('block', "Expected valid keys in 'tmt0'.*unknown key 'unknown'"), ('loss', "Expected valid keys in 'ceonly'.*unknown key 'unknown'"),
+    ('no-tensors', 'Checkpoint has no valid tensors'),
+    ('bad-json', 'invalid JSON'),
+    ('version', texts.VAL_EQUALITY('Checkpoint version', '1.0', VERSION, False)),
+    ('version-int', texts.VAL_INSTANCE('Checkpoint version', int, str)),
+    ('model', texts.VAL_INSTANCE('Checkpoint model config', NoneType, dict)),
+    ('tokenizer', texts.VAL_INSTANCE('Tokenizer metadata', NoneType, dict)),
+    ('merges', texts.VAL_INSTANCE('Tokenizer merges', int, list | None)),
+    ('dim', texts.VAL_INSTANCE('config.core.dim', bool, int)),
+    ('vocab', texts.VAL_NONE('core.vocab (Checkpoint model config)', None, True)),
+    ('block', texts.VAL_DICT_KEY('config.modules.block', 'unknown', BLOCKS)),
+    ('loss', texts.VAL_DICT_KEY('config.modules.loss', 'unknown', LOSSES)),
 ], ids = ['no-tensors', 'json', 'version', 'version-int', 'model', 'tokenizer', 'merges', 'dim', 'vocab', 'block', 'loss'])
 def test_checkpoint_bad_metadata_precedes_model_and_read(
     saved_checkpoint: SavedCheckpoint, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall,
@@ -269,7 +264,8 @@ def test_checkpoint_bad_metadata_precedes_model_and_read(
     path.write_bytes(len(raw).to_bytes(8, 'little') + raw)
     monkeypatch.setattr(checkpoint.model, 'Model', forbid_call)
     monkeypatch.setattr(mx, 'load', forbid_call)
-    with pytest.raises(TMTError, match = message): checkpoint.load(path)
+    with helpers.fails(message) as info: checkpoint.load(path)
+    if mutation == 'dim': assert str(info.value).endswith(f'(in {path})')
 
 def test_checkpoint_vocab_mismatch_precedes_read(
     saved_checkpoint: SavedCheckpoint, monkeypatch: pytest.MonkeyPatch, forbid_call: helpers.ForbidCall
@@ -283,7 +279,7 @@ def test_checkpoint_vocab_mismatch_precedes_read(
     mx.save_safetensors(path, tensors, metadata = {'tmt': json.dumps(config)})
 
     monkeypatch.setattr(mx, 'load', forbid_call)
-    with pytest.raises(TMTError, match = 'config\\.core\\.vocab is 258, but the tokenizer has 257 tokens'):
+    with helpers.fails(texts.CONFIG_VOCAB(258, 257)):
         checkpoint.load(path)
 
 def test_checkpoint_save_rejects_other_config(

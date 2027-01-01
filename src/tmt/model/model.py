@@ -10,16 +10,14 @@ import math
 from tmt.model import blocks, losses, tokenizers
 
 from tmt.util import validation, configs
-from tmt.util.base import types, errors
+from tmt.util.base import types, errors, texts
 
 from typing import NamedTuple
 
 # config
 
 def validate(config: configs.Config) -> None:
-    '''Checks what parsing cannot: the whole config, that its modules exist, and that each one's custom format is in config.custom.'''
-
-    config.check()
+    '''Checks what a config cannot by itself: that its modules exist, and that each one's custom format is in config.custom.'''
 
     for name in config.modules.block:
         validation.key_exists(name, blocks.BLOCKS, 'config.modules.block')
@@ -114,7 +112,7 @@ class Model(nn.Module):
         if config.core.vocab is None: config = config.replace('core', vocab = self.tokenizer.size)
         validation.require(
             config.core.vocab == self.tokenizer.size,
-            f'config.core.vocab is {config.core.vocab}, but the tokenizer has {self.tokenizer.size} tokens'
+            lambda: texts.CONFIG_VOCAB(config.core.vocab, self.tokenizer.size)
         )
 
         validate(config)

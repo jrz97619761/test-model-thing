@@ -7,7 +7,7 @@ import math
 from typing import Any
 
 from tmt.model.model import Model
-from tmt.util.base.errors import TMTError
+from tmt.util.base import texts
 
 import helpers.util as helpers
 
@@ -65,11 +65,11 @@ def test_optimizer_warmup_training(model_create: helpers.CreateModel):
     assert int(model.optimizer.opt.state['step'].item()) == 1
 
 @pytest.mark.parametrize(('warmup', 'message'), [
-    (8, 'Expected number within bounds < 8'),
-    (-1, 'Expected nonnegative number >= 0'),
-    (True, 'boolean'),
-    (2.5, 'Expected type int or None'),
+    (8, texts.VAL_NUMBER_BOUNDED('config.hparams.opt.warmup', 8, '< 8')),
+    (-1, texts.VAL_NUMBER_POSITIVE('config.hparams.opt.warmup', -1, False)),
+    (True, texts.VAL_INSTANCE('config.hparams.opt.warmup', bool, int | None)),
+    (2.5, texts.VAL_INSTANCE('config.hparams.opt.warmup', float, int | None)),
 ], ids = ['at-end', 'negative', 'boolean', 'non-integer'])
 def test_optimizer_invalid_warmup(model_create: helpers.CreateModel, warmup: int | float, message: str):
-    with pytest.raises(TMTError, match = message):
+    with helpers.fails(message):
         model_create(set_config((4, 8, 1.0, warmup)))

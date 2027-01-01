@@ -92,7 +92,7 @@ def validate_headers(path: types.FilePath) -> tuple[configs.Config, tokenizers.M
     validation.instance(raw_config.get('tokenizer'), dict, 'Tokenizer metadata')
     validation.instance(raw_config['tokenizer'].get('merges'), list | None, 'Tokenizer merges')
 
-    config = configs.Config.parse(raw_config['model'], 'Checkpoint model config')
+    with validation.from_file(path): config = configs.Config.parse(raw_config['model'])
     validation.none(config.core.vocab, 'core.vocab (Checkpoint model config)', invert = True)
 
     return config, raw_config['tokenizer'].get('merges')
