@@ -30,7 +30,7 @@ class TMTError(click.ClickException):
         group = [Text.from_markup(f'[white]{self.clean(self.format_message())}[/white]')]
 
         if self.__cause__ is not None:
-            group.append(Text.from_markup('\n\n[bold italic][====Traceback====][/bold italic]\n'))
+            group.append(Text.from_markup(''))
             group.append(
                 Traceback.from_exception(
                     type(self.__cause__),
